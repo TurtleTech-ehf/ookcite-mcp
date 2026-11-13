@@ -27,6 +27,7 @@ mod oidc_resource;
 mod overrides;
 mod plaintext;
 mod policy;
+mod providers;
 mod resolve_helpers;
 mod ridley_library;
 mod server;
