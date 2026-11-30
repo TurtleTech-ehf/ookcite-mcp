@@ -1,0 +1,26 @@
+[workspace]
+name = "ookcite-mcp"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+# No toolchain pin in the repo; this tracks a recent stable series that
+# covers the edition. cargo, clippy and rustfmt come from the rust
+# package; the compilers are the linker and C toolchain the build
+# scripts call.
+# dbus and pkg-config back the secret-service keyring on Linux.
+[dependencies]
+rust = "1.100.*"
+c-compiler = "*"
+cxx-compiler = "*"
+pkg-config = "*"
+
+[tasks]
+test = "cargo test --locked --all-targets"
+clippy = "cargo clippy --locked --all-targets -- -D warnings"
+fmt-check = "cargo fmt --check"
+
+[target.linux-64.dependencies]
+dbus = "*"
+
+[target.linux-aarch64.dependencies]
+dbus = "*"
