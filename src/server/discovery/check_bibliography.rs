@@ -1470,7 +1470,12 @@ mod tests {
         fn production(source: &str) -> &str {
             source.split("\n#[cfg(test)]\nmod tests").next().unwrap()
         }
-        let server = production(include_str!("../../server.rs"));
+        let server = [
+            production(include_str!("../../server.rs")),
+            production(include_str!("../providers_io.rs")),
+            production(include_str!("../probes.rs")),
+        ]
+        .join("\n");
         let audit = production(include_str!("../../bib_audit.rs"));
         let check = production(include_str!("check_bibliography.rs"));
         assert_eq!(

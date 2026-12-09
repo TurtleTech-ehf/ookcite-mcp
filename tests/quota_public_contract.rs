@@ -1,7 +1,10 @@
+use ookcite_mcp::pricing_contract::{
+    ACADEMIC_INLINE_PRICE, ANON_DAILY_LOOKUPS, BUSINESS_INLINE_PRICE, FORBIDDEN_STALE_CLAIMS,
+    FREE_DAILY_LOOKUPS, OOKCITE_SIGNUP_URL, PUBLIC_PLANS,
+};
+
 #[test]
 fn public_quota_claims_match_the_runtime_contract() {
-    const OOKCITE_SIGNUP_URL: &str =
-        "https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp";
     let readme = include_str!("../README.md");
     let npm_readme = include_str!("../npm/README.md");
     let cli = include_str!("../src/cli.rs");
@@ -9,6 +12,8 @@ fn public_quota_claims_match_the_runtime_contract() {
     let constants = include_str!("../src/constants.rs");
     let batch_limits = include_str!("../src/batch_limits.rs");
     let server = include_str!("../src/server.rs");
+    let providers_io = include_str!("../src/server/providers_io.rs");
+    let probes = include_str!("../src/server/probes.rs");
 
     for (path, contents) in [
         ("README.md", readme),
@@ -17,16 +22,10 @@ fn public_quota_claims_match_the_runtime_contract() {
         ("src/setup.rs", setup),
         ("src/constants.rs", constants),
         ("src/batch_limits.rs", batch_limits),
+        ("src/server/providers_io.rs", providers_io),
+        ("src/server/probes.rs", probes),
     ] {
-        for stale in [
-            "10 lookups/day",
-            "30 lookups/day",
-            "30/day with a free account",
-            "~10/day anonymous",
-            "IP daily limit ~10",
-            "$4/month",
-            "$12/month",
-        ] {
+        for stale in FORBIDDEN_STALE_CLAIMS {
             assert!(
                 !contents.contains(stale),
                 "{path} contains stale OokCite quota claim: {stale}"
@@ -64,23 +63,18 @@ fn public_quota_claims_match_the_runtime_contract() {
             .collect::<Vec<_>>()
     };
 
-    let anon = declared_u32(constants, "ANON_DAILY_LOOKUPS").to_string();
-    let free = declared_u32(constants, "FREE_DAILY_LOOKUPS").to_string();
-    assert_eq!(
-        plan_row("Anonymous"),
-        ["Anonymous", "Free", anon.as_str(), "--", "0", "--"]
+    assert_eq!(declared_u32(constants, "ANON_DAILY_LOOKUPS"), ANON_DAILY_LOOKUPS);
+    assert_eq!(declared_u32(constants, "FREE_DAILY_LOOKUPS"), FREE_DAILY_LOOKUPS);
+    for plan in PUBLIC_PLANS {
+        assert_eq!(plan_row(plan.tier), plan.cells());
+    }
+    assert!(
+        readme.contains(ACADEMIC_INLINE_PRICE),
+        "README.md must qualify Academic price as excl. VAT"
     );
-    assert_eq!(
-        plan_row("Free"),
-        ["Free", "Free", free.as_str(), "--", "4", "200"]
-    );
-    assert_eq!(
-        plan_row("Academic"),
-        ["Academic", "EUR 4/mo", "20,000", "10,000", "10", "1,000"]
-    );
-    assert_eq!(
-        plan_row("Business"),
-        ["Business", "EUR 10/mo", "20,000", "40,000", "20", "4,000"]
+    assert!(
+        readme.contains(BUSINESS_INLINE_PRICE),
+        "README.md must qualify Business price as excl. VAT"
     );
     assert!(readme.contains("Sharing is available to signed-in accounts"));
     assert!(readme.contains("Free accounts can import and batch-add"));

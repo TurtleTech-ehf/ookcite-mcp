@@ -768,7 +768,7 @@ mod registration_tests {
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
-    use crate::server::ProviderBases;
+    use crate::providers::ProviderBases;
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
