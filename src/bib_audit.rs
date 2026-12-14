@@ -116,6 +116,11 @@ pub enum DoiOutcome {
         metadata: Value,
         provider: Option<Value>,
         provider_error: Option<String>,
+        /// Notices (or an empty list for verified-clean) returned by
+        /// OokCite's local canonical corpus via `GET /api/v1/library/flags`.
+        /// `Some(_)` means retraction/withdrawal/concern status was checked
+        /// locally without calling Crossref or DataCite.
+        corpus_notices: Option<Vec<PublisherNotice>>,
     },
 }
 
@@ -550,6 +555,67 @@ fn brace_depth_returns_to_zero(value: &str) -> bool {
     false
 }
 
+/// Parse a `GET /api/v1/library/flags` JSON payload into normalized DOI keys
+/// checked by OokCite's local canonical corpus.
+///
+/// Entries in `items` map to their parsed publisher notices. Entries in
+/// `clean` map to an empty notice list (unless already flagged in `items`).
+/// Anything in `unchecked` or unrecognized is omitted so the caller falls
+/// back to external registration and publisher checks.
+pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>> {
+    let mut out: HashMap<String, Vec<PublisherNotice>> = HashMap::new();
+    if let Some(items) = body.get("items").and_then(Value::as_array) {
+        for item in items {
+            let Some(doi) = item.get("id").and_then(Value::as_str).and_then(clean_doi) else {
+                continue;
+            };
+            let mut notices = Vec::new();
+            if let Some(raw_notices) = item.get("notices").and_then(Value::as_array) {
+                for notice in raw_notices {
+                    let Some(kind) = notice
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .and_then(notice_kind)
+                    else {
+                        continue;
+                    };
+                    notices.push(PublisherNotice {
+                        kind,
+                        doi: notice
+                            .get("doi")
+                            .and_then(Value::as_str)
+                            .and_then(clean_doi),
+                        date: notice
+                            .get("date")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        from_title: false,
+                    });
+                }
+            }
+            if let Some(title_kind) = item
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(title_mark)
+            {
+                notices.push(title_notice(title_kind));
+            }
+            out.insert(doi, dedup_notices(notices));
+        }
+    }
+    if let Some(clean) = body.get("clean").and_then(Value::as_array) {
+        for entry in clean {
+            let Some(doi) = entry.as_str().and_then(clean_doi) else {
+                continue;
+            };
+            out.entry(doi).or_default();
+        }
+    }
+    out
+}
+
 pub fn notices_from_provider(provider: Option<&Value>) -> Vec<PublisherNotice> {
     let Some(provider) = provider else {
         return Vec::new();
@@ -849,6 +915,7 @@ fn row_for(entry: &BibEntry, outcomes: &HashMap<String, DoiOutcome>) -> Row {
             metadata,
             provider,
             provider_error,
+            corpus_notices,
         } => resolved_row(
             entry,
             key,
@@ -856,6 +923,7 @@ fn row_for(entry: &BibEntry, outcomes: &HashMap<String, DoiOutcome>) -> Row {
             metadata,
             provider.as_ref(),
             provider_error.as_deref(),
+            corpus_notices.as_deref(),
         ),
     }
 }
@@ -867,17 +935,32 @@ fn resolved_row(
     metadata: &Value,
     provider: Option<&Value>,
     provider_error: Option<&str>,
+    corpus_notices: Option<&[PublisherNotice]>,
 ) -> Row {
-    let notices = notices_from_provider(provider);
+    let mut notices = notices_from_provider(provider);
+    if let Some(local) = corpus_notices {
+        notices.extend(local.iter().cloned());
+        if provider.is_none() {
+            if let Some(kind) = metadata
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(title_mark)
+            {
+                notices.push(title_notice(kind));
+            }
+        }
+    }
+    let notices = dedup_notices(notices);
     let verdict = claim_verdict(metadata, &entry.claim());
-    let retraction_checked = provider.is_some() && provider_error.is_none();
+    let retraction_checked =
+        (provider.is_some() && provider_error.is_none()) || corpus_notices.is_some();
     let (status, mut details) = classify(&notices, &verdict, retraction_checked);
     if let Some(note) = manuscript_title_note(entry.title.as_deref(), &notices) {
         details.push(note);
     }
     if let Some(error) = provider_error {
         details.push(format!("retraction unchecked: {error}"));
-    } else if provider.is_none() {
+    } else if !retraction_checked {
         details.push("retraction unchecked: no Crossref or DataCite record was read".to_string());
     }
     let title = metadata
@@ -1599,6 +1682,7 @@ mod tests {
                 metadata: json!({"title": "Left", "doi": "10.1/x"}),
                 provider: None,
                 provider_error: None,
+                corpus_notices: None,
             },
         );
         let report = render_audit(&bib, &outcomes);
@@ -1610,11 +1694,68 @@ mod tests {
         assert!(!report.contains("| OK |"), "{report}");
     }
 
+    #[test]
+    fn local_corpus_notices_satisfy_retraction_check_without_provider_record() {
+        let bib = parse_bibtex(
+            "@article{ok, title={Left}, doi={10.1/ok}}\n\
+             @article{bad, title={Pulled}, doi={10.1/bad}}",
+        )
+        .unwrap();
+        let flags = parse_library_flags(&json!({
+            "items": [{
+                "id": "doi:10.1/bad",
+                "title": "Pulled",
+                "notices": [{
+                    "kind": "retraction",
+                    "doi": "10.5555/ret-1",
+                    "date": "2024-05-01"
+                }]
+            }],
+            "clean": ["doi:10.1/ok"],
+            "unchecked": ["doi:10.1/missing"]
+        }));
+        assert!(flags.contains_key("10.1/ok"));
+        assert!(flags.contains_key("10.1/bad"));
+        assert!(!flags.contains_key("10.1/missing"));
+
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/ok".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/ok"}),
+                provider: None,
+                provider_error: None,
+                corpus_notices: flags.get("10.1/ok").cloned(),
+            },
+        );
+        outcomes.insert(
+            "10.1/bad".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Pulled", "doi": "10.1/bad"}),
+                provider: None,
+                provider_error: None,
+                corpus_notices: flags.get("10.1/bad").cloned(),
+            },
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("ok | OK | doi:10.1/ok | Left"), "{report}");
+        assert!(
+            report.contains("bad | RETRACTED | doi:10.1/bad | Pulled"),
+            "{report}"
+        );
+        assert!(
+            report.contains("retracted by doi:10.5555/ret-1 on 2024-05-01"),
+            "{report}"
+        );
+        assert!(!report.contains("retraction unchecked"), "{report}");
+    }
+
     fn resolved(metadata: Value, provider: Value) -> DoiOutcome {
         DoiOutcome::Resolved {
             metadata,
             provider: Some(provider),
             provider_error: None,
+            corpus_notices: None,
         }
     }
 

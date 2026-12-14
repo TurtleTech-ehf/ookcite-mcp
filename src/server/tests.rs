@@ -5291,6 +5291,173 @@ async fn audit_bibliography_rejects_an_empty_file_and_ris() {
 }
 
 #[tokio::test]
+async fn audit_bibliography_uses_local_library_flags_first_without_calling_external_providers() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_audit_local_first");
+    let mock = MockServer::start().await;
+    let clean = "10.1038/187493a0";
+    let retracted = "10.1000/retracted.local";
+    let unchecked = "10.9999/not-in-local";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "authenticated": true,
+            "plan": "academic",
+            "lookups_remaining": 500,
+            "lookups_limit": 500
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/library/flags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{
+                "id": format!("doi:{retracted}"),
+                "title": "A locally retracted paper",
+                "notices": [{
+                    "kind": "retraction",
+                    "doi": "10.5555/local-ret-notice",
+                    "date": "2024-03-15"
+                }]
+            }],
+            "clean": [format!("doi:{clean}")],
+            "unchecked": [format!("doi:{unchecked}")]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Local-corpus hits must NEVER dial doi.org, Crossref, or DataCite.
+    for doi in [clean, retracted] {
+        Mock::given(method("GET"))
+            .and(path(doi_http_path("/handles", doi)))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(doi_http_path("/works", doi)))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(doi_http_path("/dois", doi)))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+    }
+
+    // Only the unchecked DOI falls back to doi.org handles check.
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/handles", unchecked)))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "responseCode": 100
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    mount_doi_lookup(&mock, clean, "Stimulated Optical Radiation in Ruby", 1960).await;
+    mount_doi_lookup(&mock, retracted, "A locally retracted paper", 2020).await;
+
+    let bib = r#"
+@article{clean,
+  title = {Stimulated Optical Radiation in Ruby},
+  year = {1960},
+  doi = {10.1038/187493a0}
+}
+@article{pulled,
+  title = {A locally retracted paper},
+  year = {2020},
+  doi = {10.1000/retracted.local}
+}
+@article{ghost,
+  title = {Never registered},
+  year = {2024},
+  doi = {10.9999/not-in-local}
+}
+"#;
+    let result = test_server(&mock.uri())
+        .with_providers(mock.uri())
+        .audit_bibliography(Parameters(AuditBibliographyArgs { content: bib.into() }))
+        .await;
+
+    assert!(
+        result.starts_with("Audited 3 entries, 3 with a DOI.\n1 OK, 1 RETRACTED, 1 BROKEN."),
+        "{result}"
+    );
+    assert!(
+        result.contains("clean | OK | doi:10.1038/187493a0 | Stimulated Optical Radiation in Ruby"),
+        "{result}"
+    );
+    assert!(
+        result.contains("retracted by doi:10.5555/local-ret-notice on 2024-03-15"),
+        "{result}"
+    );
+    assert!(
+        result.contains("ghost | BROKEN | doi:10.9999/not-in-local | not registered at doi.org"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn audit_bibliography_falls_back_cleanly_when_library_flags_is_unavailable() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_audit_flags_503");
+    let mock = MockServer::start().await;
+    let doi = "10.1038/187493a0";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "authenticated": true,
+            "plan": "academic",
+            "lookups_remaining": 100,
+            "lookups_limit": 500
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/library/flags"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    mount_registered(&mock, doi).await;
+    mount_doi_lookup(&mock, doi, "Stimulated Optical Radiation in Ruby", 1960).await;
+    mount_crossref(
+        &mock,
+        doi,
+        crossref_article(
+            doi,
+            "Stimulated Optical Radiation in Ruby",
+            "Maiman",
+            1960,
+            "Nature",
+        ),
+    )
+    .await;
+
+    let result = test_server(&mock.uri())
+        .with_providers(mock.uri())
+        .audit_bibliography(Parameters(AuditBibliographyArgs {
+            content: "@article{clean, title={Stimulated Optical Radiation in Ruby}, author={Maiman, Theodore H.}, year={1960}, journal={Nature}, doi={10.1038/187493a0}}".into(),
+        }))
+        .await;
+
+    assert!(
+        result.starts_with("Audited 1 entries, 1 with a DOI.\n1 OK."),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn test_verify_references_retries_transient_lookup_failure() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))

@@ -413,6 +413,43 @@ impl Server {
             .map(|lookup| lookup.metadata)
     }
 
+    /// Maximum identifiers per `GET /api/v1/library/flags` batch.
+    const LIBRARY_FLAGS_BATCH_CAP: usize = 32;
+
+    /// Check retraction, withdrawal, correction, and expression-of-concern
+    /// flags against OokCite's local canonical corpus in chunks of 32 DOIs.
+    ///
+    /// Returns only DOIs that the local corpus actively checked (`items` or
+    /// `clean`). Unchecked DOIs, non-2xx responses, and transport errors are
+    /// omitted so the caller falls back to `doi.org`, Crossref, and DataCite
+    /// without ever marking an unverified entry clean.
+    async fn fetch_local_corpus_flags(
+        &self,
+        dois: &[String],
+    ) -> HashMap<String, Vec<crate::bib_audit::PublisherNotice>> {
+        let mut checked = HashMap::new();
+        for chunk in dois.chunks(Self::LIBRARY_FLAGS_BATCH_CAP) {
+            let query: Vec<(&str, String)> = chunk
+                .iter()
+                .map(|doi| ("id", format!("doi:{doi}")))
+                .collect();
+            let resp = match self
+                .request(endpoints::LIBRARY_FLAGS, &[])
+                .query(&query)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp,
+                _ => continue,
+            };
+            let Ok(body) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            checked.extend(crate::bib_audit::parse_library_flags(&body));
+        }
+        checked
+    }
+
     /// Registration, one OokCite lookup, and one publisher record.
     ///
     /// A 404 from OokCite is not by itself a broken DOI: the publisher record
@@ -420,6 +457,51 @@ impl Server {
     /// stops the entry. The process cache is not used, so a retraction read
     /// for this audit is not a metadata copy from an earlier tool call.
     async fn inspect_doi(&self, doi: &str) -> DoiOutcome {
+        self.inspect_doi_with_local_flags(doi, None).await
+    }
+
+    /// Inspect a DOI using OokCite's local canonical corpus first when
+    /// `local_notices` was already confirmed by `GET /api/v1/library/flags`.
+    ///
+    /// When the local corpus confirms both notice status and canonical
+    /// metadata via `/api/v1/lookup/doi`, external calls to `doi.org`,
+    /// Crossref, and DataCite are skipped entirely. Any corpus miss falls
+    /// back to the external registration + publisher path.
+    async fn inspect_doi_with_local_flags(
+        &self,
+        doi: &str,
+        local_notices: Option<Vec<crate::bib_audit::PublisherNotice>>,
+    ) -> DoiOutcome {
+        if let Some(notices) = local_notices {
+            let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
+            match lookup {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(metadata) = resp.json::<serde_json::Value>().await {
+                        if metadata.is_object() {
+                            return DoiOutcome::Resolved {
+                                metadata,
+                                provider: None,
+                                provider_error: None,
+                                corpus_notices: Some(notices),
+                            };
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let failure = classify_lookup_doi_failure(resp, doi).await;
+                    if upstream_failure_report(&failure).is_some() {
+                        return DoiOutcome::Upstream(failure);
+                    }
+                }
+                Err(error) => {
+                    return DoiOutcome::Upstream(format!(
+                        "ERROR {doi} : {}",
+                        policy::scrub_error(&error)
+                    ));
+                }
+            }
+        }
+
         if self.providers.is_some() {
             match self.registration_status(doi).await {
                 Ok(false) => {
@@ -474,6 +556,7 @@ impl Server {
             metadata,
             provider,
             provider_error,
+            corpus_notices: None,
         }
     }
 
@@ -1895,13 +1978,29 @@ impl Server {
             return "REFUSED: the API key could not be checked, so this audit did not call doi.org."
                 .into();
         }
+        let flag_chunks =
+            u32::try_from(unique.len().div_ceil(Self::LIBRARY_FLAGS_BATCH_CAP)).unwrap_or(u32::MAX);
+        let mut local_flags = if access.has_key
+            && access.checked
+            && !unique.is_empty()
+            && access
+                .remaining
+                .is_none_or(|rem| rem >= metered.saturating_add(flag_chunks))
+        {
+            self.fetch_local_corpus_flags(&unique).await
+        } else {
+            HashMap::new()
+        };
         let conc = read_only_concurrency();
         let futs: Vec<_> = unique
             .into_iter()
             .map(|doi| {
                 let server = self.clone();
+                let local_notices = local_flags.remove(&doi);
                 async move {
-                    let outcome = server.inspect_doi(&doi).await;
+                    let outcome = server
+                        .inspect_doi_with_local_flags(&doi, local_notices)
+                        .await;
                     (doi, outcome)
                 }
             })

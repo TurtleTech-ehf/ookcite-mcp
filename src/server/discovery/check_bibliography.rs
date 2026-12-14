@@ -322,6 +322,7 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
         DoiOutcome::Resolved {
             provider,
             provider_error,
+            corpus_notices,
             ..
         } => {
             if let Some(error) = provider_error
@@ -330,13 +331,17 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
             {
                 return DoiState::Upstream(first_line(error));
             }
-            let unread = match (provider, provider_error) {
-                (Some(_), None) => None,
-                (_, Some(error)) => Some(first_line(error)),
-                (None, None) => Some("no Crossref or DataCite record was read".to_string()),
+            let unread = match (provider, provider_error, corpus_notices) {
+                (Some(_), None, _) | (_, None, Some(_)) => None,
+                (_, Some(error), _) => Some(first_line(error)),
+                (None, None, None) => Some("no Crossref or DataCite record was read".to_string()),
             };
+            let mut notices = notices_from_provider(provider.as_ref());
+            if let Some(local) = corpus_notices {
+                notices.extend(local.iter().cloned());
+            }
             DoiState::Read(DoiFacts {
-                notices: notices_from_provider(provider.as_ref()),
+                notices,
                 preprint: provider
                     .as_ref()
                     .and_then(|record| preprint_facts(record, doi)),

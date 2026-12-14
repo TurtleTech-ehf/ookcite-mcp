@@ -119,8 +119,13 @@ pub const INGEST_ORCID: Endpoint = Endpoint::new("POST", "/api/v1/ingest/orcid")
 /// `OOKCITE_CONTRACT_KEY` is set, and skips when the key is unset.
 pub const RIDLEY_INBOX: Endpoint = Endpoint::new("POST", "/api/v1/ridley/libraries/{id}/inbox");
 
+/// Local-corpus retraction, withdrawal, correction, and expression-of-concern
+/// flags for up to 32 identifiers per request. Kept out of [`ALL`] until
+/// `./contract/regen.sh` encrypts a spec that declares this path.
+pub const LIBRARY_FLAGS: Endpoint = Endpoint::new("GET", "/api/v1/library/flags");
+
 /// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
-pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[RIDLEY_INBOX];
+pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[RIDLEY_INBOX, LIBRARY_FLAGS];
 
 /// Endpoints checked against `contract/openapi.json.age`.
 pub const ALL: &[Endpoint] = &[
