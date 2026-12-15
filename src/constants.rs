@@ -25,7 +25,7 @@ pub const DOI_CACHE_TTL_SECS: u64 = 600;
 
 /// Anonymous daily cap. The sold catalogue owns the number; this constant
 /// is the public crate's copy, and the catalogue crate checks it.
-pub const ANON_DAILY_LOOKUPS: u32 = 40;
+pub const ANON_DAILY_LOOKUPS: u32 = 20;
 
 /// Free-account daily cap. Same source rule as [`ANON_DAILY_LOOKUPS`].
 pub const FREE_DAILY_LOOKUPS: u32 = 60;
@@ -34,7 +34,7 @@ pub const FREE_DAILY_LOOKUPS: u32 = 60;
 /// The daily cap is [`ANON_DAILY_LOOKUPS`].
 /// An audit also uses this cap when `/me` succeeds but omits
 /// `lookups_remaining`. A failed `/me` refuses the audit instead.
-pub const ANON_BATCH_SOFT_CAP: u32 = 40;
+pub const ANON_BATCH_SOFT_CAP: u32 = 20;
 
 /// Largest provider response body the audit will read. A larger body is
 /// refused while it is still streaming, not after it has been buffered.
@@ -259,10 +259,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anonymous_catalogue_client_pin_is_40_60_40() {
+    fn anonymous_catalogue_client_pin_is_20_60_20() {
         assert_eq!(
             (ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, ANON_BATCH_SOFT_CAP,),
-            (40, 60, 40),
+            (20, 60, 20),
             "anonymous daily, free daily, and anonymous batch soft cap"
         );
     }

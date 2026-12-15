@@ -38,8 +38,8 @@ An existing API key remains supported:
 npx @turtletech/ookcite-mcp setup --key YOUR_API_KEY
 ```
 
-No API key required for basic usage (40 lookups/day): `format_citation` and a
-small plaintext `import_bibliography` (omit `collection`, up to 40 items).
+No API key required for basic usage (20 lookups/day): `format_citation` and a
+small plaintext `import_bibliography` (omit `collection`, up to 20 items).
 [Sign up](https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp) for more.
 
 ### Paste a list to BibTeX
@@ -701,7 +701,7 @@ demo/mcp_tools_demo.py --tool check_bibliography | demo/ansi_to_png.py out.png
 
 | Tier      | Price     | Lookups/day | API calls/month | Collections | Entries/collection |
 | --------- | --------- | ----------- | --------------- | ----------- | ------------------ |
-| Anonymous | Free      | 40          | --              | 0           | --                 |
+| Anonymous | Free      | 20          | --              | 0           | --                 |
 | Free      | Free      | 60          | --              | 4           | 200                |
 | Academic  | EUR 4/mo excl. VAT  | 20,000      | 10,000          | 10          | 1,000              |
 | Business  | EUR 10/mo excl. VAT | 20,000      | 40,000          | 20          | 4,000              |

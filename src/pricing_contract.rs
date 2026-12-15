@@ -9,7 +9,7 @@ pub const OOKCITE_SIGNUP_URL: &str =
     "https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp";
 
 /// Anonymous daily lookup cap.
-pub const ANON_DAILY_LOOKUPS: u32 = 40;
+pub const ANON_DAILY_LOOKUPS: u32 = 20;
 
 /// Free-account daily lookup cap.
 pub const FREE_DAILY_LOOKUPS: u32 = 60;
@@ -44,7 +44,7 @@ pub const PUBLIC_PLANS: &[PublicPlanRow] = &[
     PublicPlanRow {
         tier: "Anonymous",
         price: "Free",
-        daily_lookups: "40",
+        daily_lookups: "20",
         monthly_lookups: "--",
         collections: "0",
         entries_per_collection: "--",
