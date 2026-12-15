@@ -1,0 +1,13 @@
+name: Commit Lint
+
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  cog:
+    uses: TurtleTech-ehf/ttech-dev-standards/.github/workflows/reusable-commit-lint.yml@main

@@ -1,0 +1,7 @@
+# Canonical TurtleTech Clippy configuration (managed via ttech-dev-standards)
+
+# Prevent cancel-safety connection state leaks on async SQLx pools.
+disallowed-methods = [
+    { path = "sqlx::Pool::begin_with", reason = "Not cancel-safe across await points; wrap connection transaction setup safely." },
+    { path = "sqlx::Connection::begin_with", reason = "Not cancel-safe across await points; wrap connection transaction setup safely." },
+]
