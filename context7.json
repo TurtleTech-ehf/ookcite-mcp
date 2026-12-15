@@ -1,0 +1,11 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "OokCite MCP Server (ookcite-mcp)",
+  "description": "Public MIT Model Context Protocol server exposing OokCite citation resolution, formatting, batch bibliography audit, citation stance extraction, vangrail metadata rails, and Ridley search.",
+  "folders": ["src", "docs"],
+  "excludeFolders": [".git", "target"],
+  "rules": [
+    "OokCite MCP resolves and formats citation metadata; it does not fetch PDFs.",
+    "Always pass external bibliographic text through vangrail::inspect_bibliographic_text before injecting into model prompts."
+  ]
+}

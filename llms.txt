@@ -1,0 +1,9 @@
+# ookcite-mcp
+
+> Public MIT Model Context Protocol server for OokCite (`https://ookcite.turtletech.us`).
+
+## Key Capabilities
+- Batch DOI resolution, citation formatting, retraction/correction/preprint audit (`verify_references`, `audit_bibliography`).
+- Citation intent/stance extraction (`src/stance.rs`).
+- Deterministic `vangrail`-protocol prompt-injection input rails on untrusted bibliographic metadata (`src/vangrail.rs`).
+- Remote OIDC JWKS verification using `jsonwebtoken 11` (`rust_crypto` + `use_pem`).

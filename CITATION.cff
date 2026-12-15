@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+title: "ookcite-mcp: Model Context Protocol Server for Scholarly Citations"
+message: "If you use ookcite-mcp in academic or agentic workflows, please cite it using this metadata."
+type: software
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    affiliation: "TurtleTech ehf"
+repository-code: "https://github.com/TurtleTech-ehf/ookcite-mcp"
+url: "https://ookcite.turtletech.us"
+license: MIT

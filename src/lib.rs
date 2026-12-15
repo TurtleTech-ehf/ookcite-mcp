@@ -42,3 +42,5 @@ pub mod connect;
 pub mod credentials;
 pub mod endpoints;
 pub mod pricing_contract;
+pub mod stance;
+pub mod vangrail;
