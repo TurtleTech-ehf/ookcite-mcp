@@ -84,6 +84,13 @@ fn format_author_list(meta: &Value) -> String {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
+            .or_else(|| {
+                author
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
         {
             names.push(literal.to_string());
         }
@@ -111,7 +118,24 @@ pub fn format_validate_doi(
         .map(|authors| {
             authors
                 .iter()
-                .filter_map(|author| author["family"].as_str())
+                .filter_map(|author| {
+                    author["family"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| {
+                            author["literal"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                        })
+                        .or_else(|| {
+                            author["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                        })
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -399,10 +423,7 @@ fn author_relation(claimed: &[String], meta: &Value) -> Relation {
     }
     let absent: Vec<&str> = claimed
         .iter()
-        .filter(|name| {
-            let family = family_of(name);
-            !record.iter().any(|have| have.norm == family)
-        })
+        .filter(|name| !claimed_matches_any_family(name, &record))
         .map(String::as_str)
         .collect();
     if absent.is_empty() {
@@ -422,7 +443,107 @@ fn author_relation(claimed: &[String], meta: &Value) -> Relation {
 
 struct Family {
     norm: String,
+    full_norm: String,
     display: String,
+}
+
+fn is_corporate_author_name(name: &str) -> bool {
+    let decoded = decode_latex_accents(name);
+    let words: Vec<String> = decoded
+        .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .map(fold_alnum_token)
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    matches!(
+        words.last().map(String::as_str),
+        Some(
+            "collaboration"
+                | "consortium"
+                | "group"
+                | "team"
+                | "committee"
+                | "organization"
+                | "organisation"
+                | "institute"
+                | "society"
+                | "association"
+                | "initiative"
+                | "project"
+                | "network"
+                | "panel"
+                | "board"
+                | "council"
+                | "commission"
+                | "foundation"
+                | "agency"
+                | "authority"
+                | "center"
+                | "centre"
+                | "workinggroup"
+        )
+    )
+}
+
+fn claimed_matches_any_family(claimed: &str, record: &[Family]) -> bool {
+    let full = norm_token(claimed);
+    if is_corporate_author_name(claimed) {
+        return !full.is_empty() && record.iter().any(|have| have.full_norm == full);
+    }
+    let family = family_of(claimed);
+    record.iter().any(|have| {
+        (!family.is_empty() && (have.norm == family || have.full_norm == family))
+            || (!full.is_empty() && have.full_norm == full)
+    })
+}
+
+fn family_from_author_value(author: &Value) -> Option<Family> {
+    let family_field = author["family"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_given = author["given"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let (display, corporate) = if let Some(family) = family_field {
+        (
+            family.to_string(),
+            !has_given && is_corporate_author_name(family),
+        )
+    } else if let Some(literal) = author["literal"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (literal.to_string(), true)
+    } else if let Some(name) = author["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (name.to_string(), true)
+    } else {
+        let raw = author.as_str().map(str::trim).filter(|v| !v.is_empty())?;
+        (raw.to_string(), is_corporate_author_name(raw))
+    };
+    let full_norm = norm_token(&display);
+    let norm = if corporate {
+        full_norm.clone()
+    } else {
+        family_of(&display)
+    };
+    if norm.is_empty() && full_norm.is_empty() {
+        None
+    } else {
+        Some(Family {
+            norm,
+            full_norm,
+            display,
+        })
+    }
 }
 
 fn record_families(meta: &Value) -> Vec<Family> {
@@ -431,29 +552,20 @@ fn record_families(meta: &Value) -> Vec<Family> {
         .map(|authors| {
             authors
                 .iter()
-                .filter_map(|author| {
-                    let display = author["family"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|family| !family.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| author.as_str().map(|name| name.to_string()))?;
-                    let norm = family_of(&display);
-                    if norm.is_empty() {
-                        None
-                    } else {
-                        Some(Family { norm, display })
-                    }
-                })
+                .filter_map(family_from_author_value)
                 .collect()
         })
         .unwrap_or_default()
 }
 
 fn family_of(name: &str) -> String {
-    let trimmed = name.trim();
+    let decoded = decode_latex_accents(name);
+    let trimmed = decoded.trim();
     if let Some((family, _)) = trimmed.split_once(',') {
         return norm_token(family);
+    }
+    if is_corporate_author_name(trimmed) {
+        return norm_token(trimmed);
     }
     trimmed
         .split_whitespace()
@@ -462,12 +574,361 @@ fn family_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn norm_token(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(|ch| ch.to_lowercase())
+/// Diacritic- and LaTeX-folded surname key for author matching across tools.
+pub(crate) fn surname_key(name: &str) -> String {
+    family_of(name)
+}
+
+/// Diacritic- and LaTeX-folded alphanumeric words for title overlap and
+/// duplicate-title comparison.
+pub(crate) fn folded_words(text: &str) -> Vec<String> {
+    let decoded = decode_latex_accents(text);
+    decoded
+        .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .map(fold_alnum_token)
+        .filter(|word| !word.is_empty())
         .collect()
+}
+
+/// True when `claimed` matches any author object in `listed` (checking
+/// `family`, `literal`, and `name`, with diacritic and LaTeX accent folding).
+/// Returns `true` if `claimed` has no sortable tokens or `listed` has none.
+pub(crate) fn author_matches_record_list(claimed: &str, listed: &[Value]) -> bool {
+    let families: Vec<Family> = listed.iter().filter_map(family_from_author_value).collect();
+    if families.is_empty() || (family_of(claimed).is_empty() && norm_token(claimed).is_empty()) {
+        return true;
+    }
+    claimed_matches_any_family(claimed, &families)
+}
+
+/// Normalize a surname or bibliographic token for diacritic-insensitive
+/// comparison: decodes LaTeX accent escapes and protective braces, strips
+/// Unicode combining diacritical marks, folds precomposed Latin diacritics
+/// and ligatures/strokes to ASCII lowercase, and preserves non-Latin letters
+/// lowercased so Cyrillic/Greek/CJK surnames remain distinct.
+fn norm_token(value: &str) -> String {
+    let decoded = decode_latex_accents(value);
+    fold_alnum_token(&decoded)
+}
+
+fn fold_alnum_token(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if is_combining_mark(ch) {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if let Some(folded) = fold_latin_char(ch) {
+            out.push_str(folded);
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Decode common BibTeX/LaTeX accent escapes (`\'e`, `\'{e}`, `\c{s}`, `\v c`,
+/// `\"{o}`, `{\o}`, `{\l}`, `\'{\i}`) and strip protective braces `{`/`}`
+/// while preserving inner text.
+pub(crate) fn decode_latex_accents(input: &str) -> String {
+    if !input.contains('\\') && !input.contains('{') && !input.contains('}') {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' || ch == '}' {
+            i += 1;
+            continue;
+        }
+        if ch != '\\' {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            break;
+        }
+        let next = chars[i + 1];
+        // Symbol accent commands: \', \`, \^, \", \~, \=, \.
+        if matches!(next, '\'' | '`' | '^' | '"' | '~' | '=' | '.') {
+            i += 2;
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            i = consume_latex_accent_arg(&chars, i, &mut out);
+            continue;
+        }
+        if next.is_ascii_alphabetic() {
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            let cmd: String = chars[start..end].iter().collect();
+            // Single-letter accent commands: \c{s}, \v{c}, \u{g}, \H{o}, \d{h}, \b{b}, \r{a}, \k{a}, \t{oo}
+            if matches!(
+                cmd.as_str(),
+                "c" | "v" | "u" | "H" | "d" | "b" | "r" | "k" | "t"
+            ) {
+                let mut arg_pos = end;
+                let had_space = arg_pos < chars.len() && chars[arg_pos].is_whitespace();
+                while arg_pos < chars.len() && chars[arg_pos].is_whitespace() {
+                    arg_pos += 1;
+                }
+                if arg_pos < chars.len()
+                    && (chars[arg_pos] == '{' || had_space || chars[arg_pos] == '\\')
+                {
+                    i = consume_latex_accent_arg(&chars, arg_pos, &mut out);
+                    continue;
+                }
+            }
+            // Special letter macros
+            if let Some(replacement) = latex_letter_macro(&cmd) {
+                out.push_str(replacement);
+                i = end;
+                // A single space terminating a LaTeX macro (\o rensen, \l ukasiewicz) is not a word break.
+                if i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Unknown macro: skip the control sequence name, keep following text.
+            i = end;
+            continue;
+        }
+        // Escaped punctuation (e.g. \-, \&, \_)
+        out.push(next);
+        i += 2;
+    }
+    out
+}
+
+fn consume_latex_accent_arg(chars: &[char], mut i: usize, out: &mut String) -> usize {
+    if i >= chars.len() {
+        return i;
+    }
+    if chars[i] == '{' {
+        i += 1;
+        let mut depth = 1usize;
+        let start = i;
+        while i < chars.len() && depth > 0 {
+            if chars[i] == '{' {
+                depth += 1;
+            } else if chars[i] == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let inner: String = chars[start..i].iter().collect();
+        out.push_str(&decode_latex_accents(&inner));
+        if i < chars.len() && chars[i] == '}' {
+            i += 1;
+        }
+        return i;
+    }
+    if chars[i] == '\\' && i + 1 < chars.len() {
+        let start = i + 1;
+        let mut end = start;
+        while end < chars.len() && chars[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        let cmd: String = chars[start..end].iter().collect();
+        if let Some(replacement) = latex_letter_macro(&cmd) {
+            out.push_str(replacement);
+            return end;
+        }
+    }
+    out.push(chars[i]);
+    i + 1
+}
+
+fn latex_letter_macro(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "i" => Some("i"),
+        "j" => Some("j"),
+        "l" => Some("l"),
+        "L" => Some("L"),
+        "o" => Some("o"),
+        "O" => Some("O"),
+        "aa" => Some("a"),
+        "AA" => Some("A"),
+        "ae" => Some("ae"),
+        "AE" => Some("AE"),
+        "oe" => Some("oe"),
+        "OE" => Some("OE"),
+        "ss" => Some("ss"),
+        "SS" => Some("SS"),
+        "dh" | "dj" => Some("d"),
+        "DH" | "DJ" => Some("D"),
+        "th" => Some("th"),
+        "TH" => Some("TH"),
+        "ng" => Some("ng"),
+        "NG" => Some("NG"),
+        "ij" => Some("ij"),
+        "IJ" => Some("IJ"),
+        _ => None,
+    }
+}
+
+/// Map precomposed Latin characters (Latin-1 Supplement, Latin Extended-A,
+/// Latin Extended-B, and Latin Extended Additional) to their lowercase ASCII
+/// base letters.
+fn fold_latin_char(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        // A
+        'À'..='Å'
+        | 'à'..='å'
+        | 'Ā'..='ą'
+        | 'Ǎ'
+        | 'ǎ'
+        | 'Ǟ'..='ǡ'
+        | 'Ǻ'
+        | 'ǻ'
+        | 'Ȁ'..='ȃ'
+        | 'Ȧ'
+        | 'ȧ'
+        | 'Ⱥ'
+        | 'Ḁ'
+        | 'ḁ'
+        | 'ẚ'
+        | 'Ạ'..='ặ' => "a",
+        'Æ' | 'æ' | 'Ǣ' | 'ǣ' | 'Ǽ' | 'ǽ' => "ae",
+        // B
+        'ƀ'..='ƅ' | 'Ḃ'..='ḇ' => "b",
+        // C
+        'Ç' | 'ç' | 'Ć'..='č' | 'Ƈ' | 'ƈ' | 'Ȼ' | 'ȼ' | 'Ḉ' | 'ḉ' => "c",
+        // D
+        'Ð' | 'ð' | 'Ď'..='đ' | 'Ɖ'..='ƌ' | 'ȡ' | 'Ḋ'..='ḓ' => "d",
+        'Ǆ'..='ǆ' | 'Ǳ'..='ǳ' => "dz",
+        // E
+        'È'..='Ë'
+        | 'è'..='ë'
+        | 'Ē'..='ě'
+        | 'Ǝ'..='Ɛ'
+        | 'Ȅ'..='ȇ'
+        | 'Ȩ'
+        | 'ȩ'
+        | 'Ɇ'
+        | 'ɇ'
+        | 'Ḕ'..='ḝ'
+        | 'Ẹ'..='ệ' => "e",
+        // F
+        'Ƒ' | 'ƒ' | 'Ḟ' | 'ḟ' => "f",
+        'ﬀ' => "ff",
+        'ﬁ' => "fi",
+        'ﬂ' => "fl",
+        'ﬃ' => "ffi",
+        'ﬄ' => "ffl",
+        'ﬅ' | 'ﬆ' => "st",
+        // G
+        'Ĝ'..='ģ' | 'Ɠ' | 'Ǥ'..='ǧ' | 'Ǵ' | 'ǵ' | 'Ḡ' | 'ḡ' => "g",
+        // H
+        'Ĥ'..='ħ' | 'Ȟ' | 'ȟ' | 'Ḣ'..='ḫ' | 'ẖ' => "h",
+        // I
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='ı' | 'Ɨ' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ḭ'..='ḯ' | 'Ỉ'..='ị' => {
+            "i"
+        }
+        'Ĳ' | 'ĳ' => "ij",
+        // J
+        'Ĵ' | 'ĵ' | 'ǰ' | 'ȷ' | 'Ɉ' | 'ɉ' => "j",
+        // K
+        'Ķ'..='ĸ' | 'Ƙ' | 'ƙ' | 'Ǩ' | 'ǩ' | 'Ḱ'..='ḵ' => "k",
+        // L
+        'Ĺ'..='ł' | 'ƚ' | 'Ƚ' | 'ȴ' | 'Ḷ'..='ḽ' => "l",
+        'Ǉ'..='ǉ' => "lj",
+        // M
+        'Ḿ'..='ṃ' => "m",
+        // N
+        'Ñ' | 'ñ' | 'Ń'..='ŉ' | 'Ɲ' | 'ƞ' | 'Ǹ' | 'ǹ' | 'ȵ' | 'Ṅ'..='ṋ' => "n",
+        'Ŋ' | 'ŋ' => "ng",
+        'Ǌ'..='ǌ' => "nj",
+        // O
+        'Ò'..='Ö'
+        | 'Ø'
+        | 'ò'..='ö'
+        | 'ø'
+        | 'Ō'..='ő'
+        | 'Ɵ'..='ơ'
+        | 'Ǒ'
+        | 'ǒ'
+        | 'Ǫ'..='ǭ'
+        | 'Ǿ'
+        | 'ǿ'
+        | 'Ȍ'..='ȏ'
+        | 'Ȫ'..='ȱ'
+        | 'Ṍ'..='ṓ'
+        | 'Ọ'..='ợ' => "o",
+        'Œ' | 'œ' => "oe",
+        // P
+        'Ƥ' | 'ƥ' | 'Ṕ'..='ṗ' => "p",
+        // R
+        'Ŕ'..='ř' | 'Ȑ'..='ȓ' | 'Ɍ' | 'ɍ' | 'Ṙ'..='ṟ' => "r",
+        // S
+        'Ś'..='š' | 'ſ' | 'Ș' | 'ș' | 'ȿ' | 'Ṡ'..='ṩ' | 'ẛ' => "s",
+        'ß' | 'ẞ' => "ss",
+        // T
+        'Ţ'..='ŧ' | 'ƫ'..='Ʈ' | 'Ț' | 'ț' | 'Ⱦ' | 'ȶ' | 'Ṫ'..='ṱ' | 'ẗ' => "t",
+        'Þ' | 'þ' => "th",
+        // U
+        'Ù'..='Ü'
+        | 'ù'..='ü'
+        | 'Ũ'..='ų'
+        | 'Ư'
+        | 'ư'
+        | 'Ǔ'..='ǜ'
+        | 'Ȕ'..='ȗ'
+        | 'Ʉ'
+        | 'Ṳ'..='ṻ'
+        | 'Ụ'..='ự' => "u",
+        // V
+        'Ʋ' | 'Ṽ'..='ṿ' => "v",
+        // W
+        'Ŵ' | 'ŵ' | 'Ẁ'..='ẉ' | 'ẘ' => "w",
+        // X
+        'Ẋ'..='ẍ' => "x",
+        // Y
+        'Ý'
+        | 'ý'
+        | 'ÿ'
+        | 'Ŷ'..='Ÿ'
+        | 'Ƴ'
+        | 'ƴ'
+        | 'Ȳ'
+        | 'ȳ'
+        | 'Ɏ'
+        | 'ɏ'
+        | 'Ẏ'
+        | 'ẏ'
+        | 'ẙ'
+        | 'Ỳ'..='ỹ' => "y",
+        // Z
+        'Ź'..='ž' | 'Ƶ' | 'ƶ' | 'Ȥ' | 'ȥ' | 'ɀ' | 'Ẑ'..='ẓ' => "z",
+        _ => return None,
+    })
 }
 
 fn journal_relation(claimed: &str, record: &str) -> Relation {
@@ -511,10 +972,11 @@ fn iso4_align(short: &str, long: &str) -> bool {
 }
 
 fn iso4_tokens(value: &str) -> Vec<String> {
-    value
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+    let decoded = decode_latex_accents(value);
+    decoded
+        .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .map(fold_alnum_token)
         .filter(|token| !token.is_empty())
-        .map(|token| token.to_ascii_lowercase())
         .filter(|token| {
             !matches!(
                 token.as_str(),
@@ -558,12 +1020,13 @@ fn journal_key(value: &str) -> String {
 }
 
 fn journal_tokens(value: &str) -> Vec<String> {
+    let decoded = decode_latex_accents(value);
     let mut tokens = Vec::new();
-    for raw in value.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-        if raw.is_empty() {
+    for raw in decoded.split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch)) {
+        let lower = fold_alnum_token(raw);
+        if lower.is_empty() {
             continue;
         }
-        let lower = raw.to_ascii_lowercase();
         let expanded = match lower.as_str() {
             "the" | "of" | "and" | "a" | "an" | "for" | "in" => continue,
             "j" | "jour" | "jrnl" | "journal" => "journal",
@@ -621,10 +1084,11 @@ fn title_relation(claimed: &str, record: &str) -> Relation {
 }
 
 fn content_tokens(value: &str) -> Vec<String> {
-    value
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+    let decoded = decode_latex_accents(value);
+    decoded
+        .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .map(fold_alnum_token)
         .filter(|token| token.len() > 2)
-        .map(|token| token.to_ascii_lowercase())
         .filter(|token| {
             !matches!(
                 token.as_str(),
@@ -842,5 +1306,153 @@ mod tests {
                 "{abbreviation} vs {record}: {line}"
             );
         }
+    }
+
+    #[test]
+    fn author_comparison_folds_diacritics_combining_marks_and_latex_accents() {
+        // Repro cases plus Scandinavian/Slavic/Germanic/LaTeX/NFD forms.
+        let cases: &[(&str, &str)] = &[
+            ("Joldes", "Joldeş"),
+            ("Joldes", "Joldeș"),
+            ("Joldes", "Joldes\u{0327}"),
+            (r"Jolde\c{s}", "Joldeş"),
+            (r"Jolde{\c{s}}", "Joldes"),
+            (r"Mioara Jolde\c s", "Joldeş"),
+            ("Lefevre", "Lefèvre"),
+            (r"Lef\`{e}vre", "Lefèvre"),
+            (r"Lef{\`e}vre", "Lefevre"),
+            ("Pelissier", "Pélissier"),
+            (r"P\'{e}lissier", "Pélissier"),
+            ("Sorensen", "Sørensen"),
+            (r"S{\o}rensen", "Sørensen"),
+            ("Lukasiewicz", "Łukasiewicz"),
+            (r"{\L}ukasiewicz", "Łukasiewicz"),
+            ("Cech", "Čech"),
+            (r"\v{C}ech", "Čech"),
+            ("Muller", "Müller"),
+            (r#"M\"{u}ller"#, "Müller"),
+            ("Csanyi", "Csányi"),
+            ("Jonsson", "Jónsson"),
+            ("Guillen", "Guillén"),
+            ("Strass", "Straß"),
+            ("Asgeirsson", "Ásgeirsson"),
+            ("Gaia Collaboration", "Gaia Collaboration"),
+        ];
+        for (claimed, record_family) in cases {
+            let meta = json!({
+                "title": "Diacritic test paper",
+                "authors": [{"family": record_family}],
+                "date": {"year": 2024}
+            });
+            let claim = BibliographicClaim {
+                authors: Some(vec![(*claimed).to_string()]),
+                ..BibliographicClaim::default()
+            };
+            let line = format_verify_line("10.1/diacritic", &meta, Some(&claim));
+            assert!(
+                line.starts_with("VALID "),
+                "claimed={claimed:?} vs record={record_family:?}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn author_comparison_still_rejects_distinct_surnames_and_preserves_non_latin() {
+        // Distinct surname must still report MISMATCH.
+        let meta = json!({
+            "title": "Multi-objective optimization",
+            "authors": [{"family": "Guillén"}],
+            "date": {"year": 2006}
+        });
+        let claim = BibliographicClaim {
+            authors: Some(vec!["Guillen-Gosalbez".into()]),
+            ..BibliographicClaim::default()
+        };
+        let line = format_verify_line("10.1016/j.compchemeng.2005.10.015", &meta, Some(&claim));
+        assert!(line.starts_with("MISMATCH "), "{line}");
+
+        // Non-Latin surnames stay distinct rather than collapsing to empty string.
+        let cyrillic_meta = json!({
+            "title": "Cyrillic record",
+            "authors": [{"family": "Иванов"}],
+            "date": {"year": 2020}
+        });
+        let match_claim = BibliographicClaim {
+            authors: Some(vec!["Иванов".into()]),
+            ..BibliographicClaim::default()
+        };
+        let mismatch_claim = BibliographicClaim {
+            authors: Some(vec!["Петров".into()]),
+            ..BibliographicClaim::default()
+        };
+        assert!(
+            format_verify_line("10.1/cyr", &cyrillic_meta, Some(&match_claim))
+                .starts_with("VALID ")
+        );
+        assert!(
+            format_verify_line("10.1/cyr", &cyrillic_meta, Some(&mismatch_claim))
+                .starts_with("MISMATCH ")
+        );
+    }
+
+    #[test]
+    fn title_comparison_folds_diacritics_and_latex_accents() {
+        let meta = json!({
+            "title": "Schrödinger equation for Lévy processes",
+            "authors": [{"family": "Lévy"}],
+            "date": {"year": 2020}
+        });
+        let claim = BibliographicClaim {
+            title: Some(r#"Schr\"{o}dinger equation for Levy processes"#.into()),
+            authors: Some(vec!["Levy".into()]),
+            ..BibliographicClaim::default()
+        };
+        let line = format_verify_line("10.1/title-fold", &meta, Some(&claim));
+        assert!(line.starts_with("VALID "), "{line}");
+    }
+
+    #[test]
+    fn validate_doi_and_verify_line_render_corporate_authors() {
+        let meta = json!({
+            "doi": "10.1051/0004-6361/202243940",
+            "title": "Gaia Data Release 3",
+            "authors": [
+                {"name": "Gaia Collaboration"},
+                {"family": "Vallenari", "given": "A."}
+            ],
+            "date": {"year": 2023},
+            "journal": "Astronomy & Astrophysics"
+        });
+        let validate = format_validate_doi(
+            "10.1051/0004-6361/202243940",
+            &meta,
+            &BibliographicClaim::default(),
+        );
+        assert!(
+            validate.contains("Authors: Gaia Collaboration, Vallenari"),
+            "{validate}"
+        );
+        let verify = format_verify_line_with_authors("10.1051/0004-6361/202243940", &meta, None);
+        assert!(
+            verify.contains("Gaia Collaboration, Vallenari, A."),
+            "{verify}"
+        );
+
+        let same_corp = BibliographicClaim {
+            authors: Some(vec!["Gaia Collaboration".into()]),
+            ..BibliographicClaim::default()
+        };
+        assert!(
+            format_verify_line("10.1051/0004-6361/202243940", &meta, Some(&same_corp))
+                .starts_with("VALID ")
+        );
+        let other_corp = BibliographicClaim {
+            authors: Some(vec!["CMS Collaboration".into()]),
+            ..BibliographicClaim::default()
+        };
+        assert!(
+            format_verify_line("10.1051/0004-6361/202243940", &meta, Some(&other_corp))
+                .starts_with("MISMATCH ")
+        );
     }
 }

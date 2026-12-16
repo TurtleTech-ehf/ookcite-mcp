@@ -209,10 +209,7 @@ pub(super) fn parse_ris(content: &str) -> Result<Vec<BibEntry>, String> {
 // ------------------------------------------------------ text matching
 
 fn words(text: &str) -> Vec<String> {
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    crate::bibliographic::folded_words(text)
 }
 
 pub(super) fn title_overlap(left: &str, right: &str) -> f64 {
@@ -227,15 +224,7 @@ pub(super) fn title_overlap(left: &str, right: &str) -> f64 {
 }
 
 fn family_name(author: &str) -> String {
-    let author = author.trim();
-    match author.split_once(',') {
-        Some((family, _)) => family.trim().to_lowercase(),
-        None => author
-            .split_whitespace()
-            .last()
-            .unwrap_or("")
-            .to_lowercase(),
-    }
+    crate::bibliographic::surname_key(author)
 }
 
 fn title_key(title: &str) -> String {
@@ -400,12 +389,7 @@ pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
     }
     if let (Some(first), Some(listed)) = (entry.authors.first(), answer["authors"].as_array()) {
         let wanted = family_name(first);
-        let families: Vec<String> = listed
-            .iter()
-            .filter_map(|author| author["family"].as_str())
-            .map(str::to_lowercase)
-            .collect();
-        if !wanted.is_empty() && !families.is_empty() && !families.contains(&wanted) {
+        if !crate::bibliographic::author_matches_record_list(first, listed) {
             return Found::Rejected(format!(
                 "closest record doi:{doi} does not list {wanted} among its authors"
             ));
@@ -2070,6 +2054,53 @@ mod tests {
             accept_title_match(&entry, &json!({"title": "x"})),
             Found::Missing(_)
         ));
+    }
+
+    #[test]
+    fn title_match_and_duplicate_groups_fold_diacritics_and_latex_accents() {
+        let entry = parse_bibtex(
+            r"@article{j, title={Sollya: An Environment for the Development of Numerical Codes}, author={Jolde\c{s}, Mioara}, year={2010}}",
+        )
+        .unwrap()
+        .remove(0);
+        let answer = json!({
+            "doi": "10.1007/978-3-642-15582-6_5",
+            "title": "Sollya: An Environment for the Development of Numerical Codes",
+            "date": {"year": 2010},
+            "authors": [{"family": "Chevillard"}, {"family": "Joldeş"}, {"family": "Lauter"}]
+        });
+        assert!(matches!(
+            accept_title_match(&entry, &answer),
+            Found::FromTitle { .. }
+        ));
+
+        let corp = parse_bibtex(
+            "@article{g, title={Gaia Data Release 3 summary of the content and survey properties}, author={Gaia Collaboration}, year={2023}}",
+        )
+        .unwrap()
+        .remove(0);
+        let corp_answer = json!({
+            "doi": "10.1051/0004-6361/202243940",
+            "title": "Gaia Data Release 3 summary of the content and survey properties",
+            "date": {"year": 2023},
+            "authors": [{"name": "Gaia Collaboration"}, {"family": "Vallenari"}]
+        });
+        assert!(matches!(
+            accept_title_match(&corp, &corp_answer),
+            Found::FromTitle { .. }
+        ));
+
+        let entries = parse_bibtex(
+            r#"@article{a, title={Schr\"{o}dinger equation for Levy processes}, year={2020}, author={L\'{e}vy, Paul and S{\o}rensen, M. R. and Pober{\v{z}}nik, Matic}}
+               @article{b, title={Schrödinger equation for Lévy processes}, year={2020}, author={Paul Levy and M. R. Sørensen and Matic Poberžnik}}"#,
+        )
+        .unwrap();
+        assert_eq!(entries[0].authors[1], "Sorensen, M. R.");
+        assert_eq!(entries[0].authors[2], "Poberznik, Matic");
+        let none = vec![None; entries.len()];
+        let groups = duplicate_groups(&entries, &none, &HashMap::new());
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].0, vec![0, 1]);
     }
 
     #[test]

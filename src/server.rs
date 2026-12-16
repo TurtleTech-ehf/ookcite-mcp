@@ -4142,6 +4142,12 @@ impl Server {
                 let data: serde_json::Value = r.json().await.unwrap_or_default();
                 format_enhanced_search(&data)
             }
+            Ok(r) if r.status().as_u16() == 401 => {
+                let base = failure_text(r, "Enhanced search failed").await;
+                format!(
+                    "{base} Rotate OOKCITE_API_KEY (or unset the revoked key to use anonymous search) and run `doctor`."
+                )
+            }
             Ok(r) => failure_text(r, "Enhanced search failed").await,
             Err(e) => format!("Enhanced search failed: {}", policy::scrub_error(&e)),
         }

@@ -2941,6 +2941,38 @@ async fn enhanced_search_refuses_an_unknown_sort_before_making_a_request() {
 }
 
 #[tokio::test]
+async fn enhanced_search_401_explains_key_rotation_and_anonymous_fallback() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/search/enhanced"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "API key revoked. Create a new key on the dashboard."
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .enhanced_search(Parameters(crate::tool_args::EnhancedSearchArgs {
+            q: "rgsafemath".into(),
+            limit: 10,
+            offset: 0,
+            include_authors: false,
+            include_categories: false,
+            include_citation_stats: false,
+            created_after: None,
+            published_after: None,
+            container: None,
+            doi_prefix: None,
+            sort: None,
+        }))
+        .await;
+
+    assert!(text.contains("401"), "{text}");
+    assert!(text.contains("OOKCITE_API_KEY"), "{text}");
+    assert!(text.contains("anonymous search"), "{text}");
+}
+
+#[tokio::test]
 async fn test_reverse_lookup_success() {
     let mock = MockServer::start().await;
     // reverse_lookup prefers /api/v1/reverse (bare array of candidates).

@@ -340,6 +340,11 @@ impl DoiResponseCache {
     /// provider record. A later cache hit then rebuilds the structured
     /// record with every provenance tag and warning a fresh lookup
     /// would have produced, instead of stranding the provider fields.
+    ///
+    /// Refuses identity mismatches and uncorroborated partial journal
+    /// articles (journal article missing `volume`, or missing both `issue`
+    /// and `pages`/`eid`, when no live provider record corroborated it) so
+    /// a transient corpus/provider gap is never pinned in the client cache.
     pub fn put_full_if_identity_ok(
         &self,
         requested_doi: &str,
@@ -348,7 +353,9 @@ impl DoiResponseCache {
         provider_record: Option<serde_json::Value>,
     ) -> Option<Instant> {
         let key = normalize_doi_token(requested_doi);
-        if !metadata_doi_matches_json(&meta, &key) {
+        if !metadata_doi_matches_json(&meta, &key)
+            || (provider_record.is_none() && metadata_is_partial_article_json(&meta))
+        {
             return None;
         }
         let retrieved_at = Instant::now();
@@ -372,6 +379,35 @@ impl DoiResponseCache {
     pub fn len_for_test(&self) -> usize {
         self.inner.lock().map(|g| g.len()).unwrap_or(0)
     }
+}
+
+fn non_empty_meta_str<'a>(meta: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    meta.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// True when `meta` is a journal article with an incomplete bibliographic
+/// locator: `volume` is absent, or both `issue` and `pages`/`eid` are absent.
+///
+/// Mirrors `ttech-cite`'s `metadata_is_partial_article` gate so the MCP client
+/// cache does not pin volume-less or locator-less article rows over later
+/// complete reads. A classic article such as *Nature* `187, 493-494` carries
+/// `volume` and `pages` with no `issue`, so it is complete (`false`).
+pub fn metadata_is_partial_article_json(meta: &serde_json::Value) -> bool {
+    let is_article = non_empty_meta_str(meta, "entry_type").is_none_or(|entry_type| {
+        entry_type.eq_ignore_ascii_case("article")
+            || entry_type.eq_ignore_ascii_case("journal-article")
+    });
+    if !is_article || non_empty_meta_str(meta, "journal").is_none() {
+        return false;
+    }
+    let has_volume = non_empty_meta_str(meta, "volume").is_some();
+    let has_issue = non_empty_meta_str(meta, "issue").is_some();
+    let has_pages =
+        non_empty_meta_str(meta, "pages").is_some() || non_empty_meta_str(meta, "eid").is_some();
+    !has_volume || (!has_issue && !has_pages)
 }
 
 /// Embedded `meta.doi` must normalize equal to `requested_key` (already normalized or not).
@@ -564,6 +600,93 @@ mod tests {
         let meta = serde_json::json!({"doi": "DOI:10.1038/187493A0"});
         assert!(metadata_doi_matches_json(&meta, "10.1038/187493a0"));
         assert!(!metadata_doi_matches_json(&meta, "10.1/x"));
+    }
+
+    #[test]
+    fn partial_article_cache_gate_rejects_missing_volume_or_missing_issue_and_pages() {
+        let cache = DoiResponseCache::new(600);
+        // Pages present, volume missing: must be rejected by the OR gate.
+        let missing_volume = serde_json::json!({
+            "doi": "10.1093/nar/gkaa1113",
+            "entry_type": "article",
+            "title": "The Gene Ontology resource",
+            "journal": "Nucleic Acids Research",
+            "pages": "D325-D334"
+        });
+        assert!(metadata_is_partial_article_json(&missing_volume));
+        assert!(cache
+            .put_if_identity_ok("10.1093/nar/gkaa1113", missing_volume)
+            .is_none());
+        assert_eq!(cache.len_for_test(), 0);
+
+        // Volume present, both issue and pages/eid missing: must be rejected.
+        let missing_locator = serde_json::json!({
+            "doi": "10.1093/nar/gkaa1113",
+            "entry_type": "article",
+            "title": "The Gene Ontology resource",
+            "journal": "Nucleic Acids Research",
+            "volume": "49"
+        });
+        assert!(metadata_is_partial_article_json(&missing_locator));
+        assert!(cache
+            .put_if_identity_ok("10.1093/nar/gkaa1113", missing_locator)
+            .is_none());
+
+        // Classic Nature 187, 493-494 (volume + pages, no issue): complete and cached.
+        let nature = serde_json::json!({
+            "doi": "10.1038/187493a0",
+            "entry_type": "article",
+            "title": "Stimulated Optical Radiation in Ruby",
+            "journal": "Nature",
+            "volume": "187",
+            "pages": "493-494"
+        });
+        assert!(!metadata_is_partial_article_json(&nature));
+        assert!(cache
+            .put_if_identity_ok("10.1038/187493a0", nature)
+            .is_some());
+
+        // Electronic-only article with volume + eid: complete and cached.
+        let electronic = serde_json::json!({
+            "doi": "10.1038/s41467-025-00001-x",
+            "entry_type": "article",
+            "title": "Electronic article",
+            "journal": "Nature Communications",
+            "volume": "16",
+            "eid": "1234"
+        });
+        assert!(!metadata_is_partial_article_json(&electronic));
+        assert!(cache
+            .put_if_identity_ok("10.1038/s41467-025-00001-x", electronic)
+            .is_some());
+
+        // Non-article (book / software) is never gated by the journal-article predicate.
+        let book = serde_json::json!({
+            "doi": "10.1007/978-3-319-76526-6",
+            "entry_type": "book",
+            "title": "Handbook of Floating-Point Arithmetic",
+            "journal": "Springer"
+        });
+        assert!(!metadata_is_partial_article_json(&book));
+        assert!(cache
+            .put_if_identity_ok("10.1007/978-3-319-76526-6", book)
+            .is_some());
+
+        // Live provider-corroborated ahead-of-print article still caches.
+        let online_first = serde_json::json!({
+            "doi": "10.5555/online.first.1",
+            "entry_type": "journal-article",
+            "title": "Ahead of print",
+            "journal": "Fixtures Weekly"
+        });
+        assert!(cache
+            .put_full_if_identity_ok(
+                "10.5555/online.first.1",
+                online_first,
+                None,
+                Some(serde_json::json!({"crossref": {"DOI": "10.5555/online.first.1"}})),
+            )
+            .is_some());
     }
 
     #[test]

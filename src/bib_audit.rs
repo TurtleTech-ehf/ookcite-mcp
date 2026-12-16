@@ -357,7 +357,7 @@ fn entry_from(entry_type: String, key: String, fields: HashMap<String, String>) 
     let (doi, malformed_doi) = doi_from_fields(&fields);
     BibEntry {
         key,
-        title: fields.get("title").map(|value| plain_text(value)),
+        title: fields.get("title").map(|value| plain_bib_text(value)),
         authors: fields
             .get("author")
             .map(|value| split_authors(value))
@@ -366,7 +366,7 @@ fn entry_from(entry_type: String, key: String, fields: HashMap<String, String>) 
             .get("year")
             .and_then(|value| first_year(value))
             .or_else(|| fields.get("date").and_then(|value| first_year(value))),
-        journal: fields.get("journal").map(|value| plain_text(value)),
+        journal: fields.get("journal").map(|value| plain_bib_text(value)),
         volume: fields.get("volume").map(|value| plain_text(value)),
         issue: issue_field(&entry_type, &fields),
         pages: fields.get("pages").map(|value| plain_text(value)),
@@ -465,6 +465,15 @@ fn plain_text(value: &str) -> String {
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Like [`plain_text`], but decodes BibTeX/LaTeX accent escapes (`\c{s}`,
+/// `{\o}`, `\v{z}`, `\"{o}`) before dropping protective braces so alphabetic
+/// accent macros do not collapse into mangled control sequences (`\cs`).
+fn plain_bib_text(value: &str) -> String {
+    let value = value.strip_prefix('\u{1}').unwrap_or(value);
+    let decoded = crate::bibliographic::decode_latex_accents(value);
+    plain_text(&decoded)
+}
+
 fn first_year(value: &str) -> Option<i32> {
     let digits: String = value
         .chars()
@@ -522,7 +531,7 @@ fn push_author(authors: &mut Vec<String>, raw: &str) {
         return;
     }
     let unwrapped = unwrap_outer_braces(trimmed);
-    let plain = plain_text(unwrapped);
+    let plain = plain_bib_text(unwrapped);
     if !plain.is_empty() {
         authors.push(plain);
     }
