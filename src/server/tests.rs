@@ -692,16 +692,21 @@ async fn an_http_request_is_not_served_from_another_requests_lookup() {
     };
     let first = lookup("ookc_tenant_one").await;
     let second = lookup("ookc_tenant_two").await;
+    let first_repeat = lookup("ookc_tenant_one").await;
     assert!(first.contains("VALID"), "first: {first}");
     assert!(second.contains("VALID"), "second: {second}");
-    // Two POSTs, one per account — enforced by mock expect(2).
-    // The map has no size bound and evicts only on read, so an HTTP
-    // lookup that wrote to it would grow it for every account served.
+    assert!(first_repeat.contains("VALID"), "first_repeat: {first_repeat}");
+    // Two POSTs total (one per distinct credential — enforced by mock
+    // expect(2)): tenant_two misses tenant_one's slot, while tenant_one's
+    // repeat hits its own credential-scoped cache slot.
     assert_eq!(
         server.doi_cache.len_for_test(),
-        0,
-        "an HTTP lookup was written to the process cache"
+        2,
+        "each authenticated HTTP credential gets its own isolated cache slot"
     );
+    let anon_scope =
+        inbound_auth::with_http_bearer(None, async { inbound_auth::cache_scope_key() }).await;
+    assert!(anon_scope.is_none());
 }
 
 /// Collection members are still read from OokCite before they are formatted.

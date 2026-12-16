@@ -7,6 +7,7 @@
 use std::future::Future;
 
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use sha2::{Digest, Sha256};
 
 tokio::task_local! {
     static HTTP_BEARER: Option<String>;
@@ -25,6 +26,32 @@ pub fn in_http_scope() -> bool {
 
 pub fn has_api_key() -> bool {
     api_key().is_some()
+}
+
+/// Scope key isolating the process-local DOI cache per caller credential.
+///
+/// - Stdio (`!in_http_scope()`): single-user process scope `"stdio"`.
+/// - Authenticated HTTP (`in_http_scope()` with a bearer/API key): salted
+///   SHA-256 fingerprint of the credential so each caller reuses only its own
+///   warm entries without storing raw secrets as map keys.
+/// - Unauthenticated HTTP (`in_http_scope()` with no key): `None`, keeping
+///   anonymous requests uncached so callers cannot observe one another.
+pub fn cache_scope_key() -> Option<String> {
+    if !in_http_scope() {
+        return Some("stdio".to_string());
+    }
+    let key = api_key()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"ookcite-mcp-doi-cache-v1:");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(5 + digest.len() * 2);
+    hex.push_str("http:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 /// Key for the OokCite API on this task. Inside an HTTP request the value is
