@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.7.1 - 2026-12-16
+#### Features
+- (**cache**) scope the HTTP DOI cache per hashed credential - (1091c2a) - Rohit Goswami
+#### Bugfixes
+- (**test**) give the cache-scope fixture a complete article - (00d950f) - Rohit Goswami
+#### Style
+- use ASCII punctuation in the cache-scope test comment - (8d01c2c) - Rohit Goswami
+
+- - -
+
 ## v0.7.0 - 2026-12-16
 #### Features
 - (**audit**) query OokCite local /api/v1/library/flags before external providers - (7660a48) - Rohit Goswami
