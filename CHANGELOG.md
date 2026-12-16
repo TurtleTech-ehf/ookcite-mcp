@@ -2,21 +2,95 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
-## Unreleased
+## v0.7.0 - 2026-12-16
+#### Features
+- (**audit**) query OokCite local /api/v1/library/flags before external providers - (7660a48) - Rohit Goswami
+- (**export**) keep metadata edits in a local override store (#2) - (1859148) - Rohit Goswami
+- (**mcp**) add check_bibliography - (67e85e4) - Rohit Goswami
+- (**mcp**) add cite_while_writing - (2626f61) - Rohit Goswami
+- (**mcp**) add related_papers - (8af485f) - Rohit Goswami
+- (**mcp**) add find_open_access_pdf - (c013d70) - Rohit Goswami
+- (**mcp**) add local Ridley library tools - (6038126) - Rohit Goswami
+- (**mcp**) audit a manuscript bibliography for broken and retracted entries - (5eaabfa) - Rohit Goswami
+- (**metadata**) report lookup cache age - (7a112e6) - Rohit Goswami
+- add citation stance classifier, vangrail bibliographic input rail, and discovery metadata - (87b5af4) - Rohit Goswami
+- stricter enhanced_search validation and a stable error envelope - (53e1bf9) - Rohit Goswami
+- validate_doi returns a versioned, OokCite-first work record - (aba5c7a) - Rohit Goswami
+- format_citation takes a locale, emits BibTeX or RIS, and seeds the DOI - (98168d2) - Rohit Goswami
+- enhanced_search accepts date, container, DOI prefix and date sort - (7d29da8) - Rohit Goswami
+- open-access lookup degrades to Crossref licence and URL without an email - (b8ec8dd) - Rohit Goswami
+- add a save_to_ridley tool - (f4bea42) - Rohit Goswami
 #### Bugfixes
-- (**bibtex**) keep an imported bibliography's keys, types, and fields on export
-- (**bibtex**) disambiguate a run of identical citation keys without stalling
-- (**bibtex**) copy doi, url, and eprint verbatim and keep an @string macro bare
-- (**bibtex**) use a doi url when the doi field is malformed
-- (**bibtex**) copy a stored eprint verbatim on the metadata export path
-- (**bibtex**) stop citation-key suffixes at zz and report when none remain
-- (**bibtex**) keep a source snapshot when an imported entry does not pair
-- (**bibtex**) pair imported entries by doi, eprint, isbn, citation key, or a unique title and year
-- (**bibtex**) export the version and other fields on the current library record
-- (**bibtex**) keep both sources when two entries share a DOI
-- (**bibtex**) do not refill a cleared field when enrich is set
-- (**bibtex**) keep a von particle on a First von Last name
-- (**bibtex**) report an unmatched brace in a name instead of letting depth go negative
+- (**batch**) preserve citation order and reject duplicate indexes - (e481c94) - Rohit Goswami
+- (**bibliographic**) fold diacritics and LaTeX accents, gate partial-article cache, and clarify 401 guidance - (5a49be3) - Rohit Goswami
+- (**export**) keep server citation keys and move an inbook container to booktitle (#3) - (42045f2) - Rohit Goswami
+- (**limits**) align anonymous daily lookups and batch soft cap to canonical 20 - (cdb5e24) - Rohit Goswami
+- (**mcp**) state the year_from range the server enforces - (40c0f21) - Rohit Goswami
+- (**mcp**) make a doi.org refusal or a non-verdict a failed check with its status - (91ab57a) - Rohit Goswami
+- (**mcp**) refuse a year_from that no hit can satisfy as invalid params - (a65f618) - Rohit Goswami
+- (**mcp**) cap the corpus body that cite_while_writing reads - (b2ea030) - Rohit Goswami
+- (**mcp**) report a provider timeout or connection failure with its cause - (e2c45fa) - Rohit Goswami
+- (**mcp**) a doi.org refusal is unchecked, not an unregistered DOI - (6c3d24b) - Rohit Goswami
+- (**mcp**) send only the operator's own contact email, and none by default - (7f6e3a6) - Rohit Goswami
+- (**mcp**) keep a provider's 429 and 402 attached to the DOI it was reading - (864a921) - Rohit Goswami
+- (**mcp**) mark unavailable Ridley inbox as error - (2578136) - Rohit Goswami
+- (**mcp**) harden Ridley remote access - (d6893e0) - Rohit Goswami
+- (**mcp**) align Ridley tools with local CLI - (3794064) - Rohit Goswami
+- (**mcp**) keep provider redirects on https port 443 - (3e5151e) - Rohit Goswami
+- (**mcp**) fail closed on audit quota, redirects, and body limits - (6472789) - Rohit Goswami
+- (**providers**) turn live hosts off or point them at stubs - (3401287) - Rohit Goswami
+- (**resolve**) expose lookup result diagnostics - (1dfe7c6) - Rohit Goswami
+- (**resolve**) surface rejected lookup requests - (199c1ea) - Rohit Goswami
+- (**transport**) classify lookup timeouts with their HTTP status - (da742bf) - Rohit Goswami
+- send a literal inbox body and reject an overlong DOI - (9d6ef72) - Rohit Goswami
+- lock url redaction output and scheme case - (1ec8b37) - Rohit Goswami
+- stop doctor probes and diagnostics from leaking or writing - (856f795) - Rohit Goswami
+- report refused collection writes and keep imported BibTeX - (e8fa408) - Rohit Goswami
+- advance past a zero-width match when scanning diagnostic URLs - (0d73d75) - Rohit Goswami
+- read OokCite before a collection member and on a corpus hit - (214150e) - Rohit Goswami
+- keep corpus values in the record and name a real clash - (a621b37) - Rohit Goswami
+- redact userinfo and query strings from diagnostic URLs - (5d1e7ab) - Rohit Goswami
+- format collection-member DOIs from the full publisher record - (3ff10c9) - Rohit Goswami
+- an OokCite corpus miss falls through to the publisher record - (58170d2) - Rohit Goswami
+- keep ranked reverse-lookup candidates when the top score is low - (65b6ace) - Rohit Goswami
+- cap reverse lookup retry delays - (b8c9584) - Rohit Goswami
+- reject invalid reverse lookup responses - (b870ac3) - Rohit Goswami
+- preserve mixed batch input order - (6db8208) - Rohit Goswami
+- decode a percent-encoded DOI path once - (a179081) - Rohit Goswami
+- do not treat an escaped dollar as a math delimiter - (ac99840) - Rohit Goswami
+- refuse enrichment when any known DOI differs - (cb1b803) - Rohit Goswami
+- keep an imported bibliography unchanged on export - (0f07542) - Rohit Goswami
+- export the version on the current record - (fb882f5) - Rohit Goswami
+- use a doi url when the doi field is malformed - (61c6491) - Rohit Goswami
+- pair imported entries by identifier - (e9f40a6) - Rohit Goswami
+- keep unpaired bibliography snapshots - (1805991) - Rohit Goswami
+- stop citation key suffixes at zz - (f9c8673) - Rohit Goswami
+- copy a stored eprint verbatim - (e60f445) - Rohit Goswami
+- keep bibliography text that export was rewriting - (e220ff2) - Rohit Goswami
+- disambiguate colliding citation keys without stalling - (1ac0853) - Rohit Goswami
+- keep imported bibliography entries on export - (ed83da8) - Rohit Goswami
+- preserve timeout errors and terminate timed-out credential process groups - (201ee55) - Rohit Goswami
+- post the dashboard enqueue body for add_by_doi - (92a6ddc) - Rohit Goswami
+- close the production audit findings for the HTTP server - (5056732) - Rohit Goswami
+- publication-ready collection BibTeX (#1) - (7deff0c) - Rohit Goswami
+#### Documentation
+- (**demo**) run the new tools against a mock and capture them - (ce8db9a) - Rohit Goswami
+- (**mcp**) correct the BROKEN rule, a stale comment, a test name, and pin UNCHECKED - (4ea55ab) - Rohit Goswami
+- (**providers**) document the offline switch and a local run - (75edbd3) - Rohit Goswami
+- tool descriptions tell an agent when OokCite is the first stop - (378e0f9) - Rohit Goswami
+- describe verbatim bibliography fields and cleared enrichment - (f3af299) - Rohit Goswami
+#### Tests
+- pin agreement and degraded-member checks the suite skipped - (463f633) - Rohit Goswami
+- shape regressions from real misses with synthetic 10.5555 fixtures - (795910b) - Rohit Goswami
+- use synthetic bibliography fixtures - (a8137b7) - Rohit Goswami
+- pair two different isbns with their own records - (b2d5f5d) - Rohit Goswami
+#### Buildsystem
+- (**pixi**) add a pixi environment - (7997d29) - Rohit Goswami
+#### Refactors
+- (**server**) extract providers_io, probes, tests, and pricing_contract - (370b953) - Rohit Goswami
+#### Maintenance
+- (**deps**) upgrade jsonwebtoken to v11 with rust_crypto and use_pem - (1da985c) - Rohit Goswami
+- (**standards**) adopt TurtleTech developer standards v0.5.2 - (5f58bc1) - Rohit Goswami
 
 - - -
 ## v0.6.5 - 2026-10-04
