@@ -669,7 +669,9 @@ async fn an_http_request_is_not_served_from_another_requests_lookup() {
             "title": "Stimulated Optical Radiation in Ruby",
             "authors": [{"family": "Maiman"}],
             "date": {"year": 1960},
-            "journal": "Nature"
+            "journal": "Nature",
+            "volume": "187",
+            "pages": "493-494"
         })))
         .expect(2)
         .mount(&mock)
