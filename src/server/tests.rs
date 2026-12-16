@@ -696,7 +696,7 @@ async fn an_http_request_is_not_served_from_another_requests_lookup() {
     assert!(first.contains("VALID"), "first: {first}");
     assert!(second.contains("VALID"), "second: {second}");
     assert!(first_repeat.contains("VALID"), "first_repeat: {first_repeat}");
-    // Two POSTs total (one per distinct credential — enforced by mock
+    // Two POSTs total (one per distinct credential, enforced by mock
     // expect(2)): tenant_two misses tenant_one's slot, while tenant_one's
     // repeat hits its own credential-scoped cache slot.
     assert_eq!(
