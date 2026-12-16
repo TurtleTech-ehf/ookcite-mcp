@@ -246,11 +246,24 @@ pub fn batch_add_shortfall_line(
     )
 }
 
-/// Identity-safe process-local exact-DOI metadata cache (TTL).
-#[derive(Clone, Default)]
+/// Default upper bound on cached `(credential_scope, doi)` entries so
+/// multi-tenant HTTP traffic cannot grow the process-local cache without limit.
+pub const DOI_CACHE_MAX_ENTRIES: usize = 2048;
+
+const DEFAULT_CACHE_SCOPE: &str = "stdio";
+
+/// Identity-safe, credential-scoped, size-bounded exact-DOI metadata cache (TTL).
+#[derive(Clone)]
 pub struct DoiResponseCache {
-    inner: Arc<Mutex<HashMap<String, CacheSlot>>>,
+    inner: Arc<Mutex<HashMap<(String, String), CacheSlot>>>,
     ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for DoiResponseCache {
+    fn default() -> Self {
+        Self::with_default_ttl()
+    }
 }
 
 #[derive(Clone)]
@@ -291,9 +304,14 @@ impl CachedDoiMetadata {
 
 impl DoiResponseCache {
     pub fn new(ttl_secs: u64) -> Self {
+        Self::with_capacity(ttl_secs, DOI_CACHE_MAX_ENTRIES)
+    }
+
+    pub fn with_capacity(ttl_secs: u64, max_entries: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             ttl: Duration::from_secs(ttl_secs.max(60)),
+            max_entries: max_entries.max(1),
         }
     }
 
@@ -302,17 +320,29 @@ impl DoiResponseCache {
     }
 
     /// Return cached metadata and its local retrieval instant only when the
-    /// embedded DOI normalizes to `key`.
+    /// embedded DOI normalizes to `key` inside the default (`stdio`) scope.
+    #[allow(dead_code)]
     pub fn get_valid_with_timing(&self, requested_doi: &str) -> Option<CachedDoiMetadata> {
-        let key = normalize_doi_token(requested_doi);
+        self.get_valid_with_timing_for_scope(DEFAULT_CACHE_SCOPE, requested_doi)
+    }
+
+    /// Return cached metadata and its local retrieval instant for `scope` only
+    /// when the embedded DOI normalizes to `requested_doi`.
+    pub fn get_valid_with_timing_for_scope(
+        &self,
+        scope: &str,
+        requested_doi: &str,
+    ) -> Option<CachedDoiMetadata> {
+        let doi_key = normalize_doi_token(requested_doi);
+        let map_key = (scope.to_string(), doi_key.clone());
         let mut guard = self.inner.lock().ok()?;
-        let slot = guard.get(&key)?.clone();
+        let slot = guard.get(&map_key)?.clone();
         if slot.retrieved_at.elapsed() > self.ttl {
-            guard.remove(&key);
+            guard.remove(&map_key);
             return None;
         }
-        if !metadata_doi_matches_json(&slot.metadata, &key) {
-            guard.remove(&key);
+        if !metadata_doi_matches_json(&slot.metadata, &doi_key) {
+            guard.remove(&map_key);
             return None;
         }
         Some(CachedDoiMetadata {
@@ -335,16 +365,13 @@ impl DoiResponseCache {
         self.put_full_if_identity_ok(requested_doi, meta, None, None)
     }
 
-    /// Store a full provenance tuple: the merged record plus (when the
-    /// caller has them) the raw pre-merge OokCite row and the raw
-    /// provider record. A later cache hit then rebuilds the structured
-    /// record with every provenance tag and warning a fresh lookup
-    /// would have produced, instead of stranding the provider fields.
+    /// Store a full provenance tuple inside the default (`stdio`) scope.
     ///
     /// Refuses identity mismatches and uncorroborated partial journal
     /// articles (journal article missing `volume`, or missing both `issue`
     /// and `pages`/`eid`, when no live provider record corroborated it) so
     /// a transient corpus/provider gap is never pinned in the client cache.
+    #[allow(dead_code)]
     pub fn put_full_if_identity_ok(
         &self,
         requested_doi: &str,
@@ -352,16 +379,52 @@ impl DoiResponseCache {
         stored_before_merge: Option<serde_json::Value>,
         provider_record: Option<serde_json::Value>,
     ) -> Option<Instant> {
-        let key = normalize_doi_token(requested_doi);
-        if !metadata_doi_matches_json(&meta, &key)
+        self.put_full_if_identity_ok_for_scope(
+            DEFAULT_CACHE_SCOPE,
+            requested_doi,
+            meta,
+            stored_before_merge,
+            provider_record,
+        )
+    }
+
+    /// Store a full provenance tuple scoped to `scope` while enforcing the
+    /// configured max-entry bound (pruning expired slots first, then the oldest
+    /// entries).
+    pub fn put_full_if_identity_ok_for_scope(
+        &self,
+        scope: &str,
+        requested_doi: &str,
+        meta: serde_json::Value,
+        stored_before_merge: Option<serde_json::Value>,
+        provider_record: Option<serde_json::Value>,
+    ) -> Option<Instant> {
+        let doi_key = normalize_doi_token(requested_doi);
+        if !metadata_doi_matches_json(&meta, &doi_key)
             || (provider_record.is_none() && metadata_is_partial_article_json(&meta))
         {
             return None;
         }
         let retrieved_at = Instant::now();
+        let map_key = (scope.to_string(), doi_key);
         if let Ok(mut guard) = self.inner.lock() {
+            if !guard.contains_key(&map_key) && guard.len() >= self.max_entries {
+                guard.retain(|_, slot| slot.retrieved_at.elapsed() <= self.ttl);
+                while guard.len() >= self.max_entries {
+                    let oldest_key = guard
+                        .iter()
+                        .min_by_key(|(_, slot)| slot.retrieved_at)
+                        .map(|(key, _)| key.clone());
+                    match oldest_key {
+                        Some(key) => {
+                            guard.remove(&key);
+                        }
+                        None => break,
+                    }
+                }
+            }
             guard.insert(
-                key,
+                map_key,
                 CacheSlot {
                     retrieved_at,
                     metadata: meta,
@@ -593,6 +656,49 @@ mod tests {
         assert_eq!(got.metadata["title"], "Ruby");
         assert!(got.age().as_secs() < 5);
         assert_eq!(cache.len_for_test(), 1);
+    }
+
+    #[test]
+    fn cache_per_scope_isolation_and_capacity_eviction() {
+        let cache = DoiResponseCache::with_capacity(600, 2);
+        let first = serde_json::json!({"doi": "10.1038/187493a0", "title": "Ruby"});
+        let second = serde_json::json!({"doi": "10.1038/187493a1", "title": "Sapphire"});
+        let third = serde_json::json!({"doi": "10.1038/187493a2", "title": "Emerald"});
+
+        cache.put_full_if_identity_ok_for_scope(
+            "http:tenant-a",
+            "10.1038/187493a0",
+            first.clone(),
+            None,
+            None,
+        );
+        assert!(cache
+            .get_valid_with_timing_for_scope("http:tenant-a", "10.1038/187493a0")
+            .is_some());
+        assert!(cache
+            .get_valid_with_timing_for_scope("http:tenant-b", "10.1038/187493a0")
+            .is_none());
+
+        cache.put_full_if_identity_ok_for_scope(
+            "http:tenant-b",
+            "10.1038/187493a1",
+            second,
+            None,
+            None,
+        );
+        assert_eq!(cache.len_for_test(), 2);
+
+        cache.put_full_if_identity_ok_for_scope(
+            "http:tenant-c",
+            "10.1038/187493a2",
+            third,
+            None,
+            None,
+        );
+        assert_eq!(cache.len_for_test(), 2);
+        assert!(cache
+            .get_valid_with_timing_for_scope("http:tenant-c", "10.1038/187493a2")
+            .is_some());
     }
 
     #[test]

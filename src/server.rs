@@ -305,12 +305,13 @@ impl Server {
     }
 
     async fn lookup_doi_with_freshness(&self, doi: &str) -> Result<DoiLookup, String> {
-        // The cache is one map per process, so over HTTP it would hand one
-        // account's lookup to the next request and no one would be metered
-        // for it. Only a single-user process may read or write it.
-        let cacheable = !inbound_auth::in_http_scope();
-        if cacheable {
-            if let Some(cached) = self.doi_cache.get_valid_with_timing(doi) {
+        // Scope the process-local DOI cache per caller credential:
+        // - stdio: single process scope ("stdio")
+        // - authenticated HTTP: hashed bearer/API-key scope (bounded LRU)
+        // - anonymous HTTP: None (uncached so callers cannot share slots)
+        let cache_scope = inbound_auth::cache_scope_key();
+        if let Some(scope) = cache_scope.as_deref() {
+            if let Some(cached) = self.doi_cache.get_valid_with_timing_for_scope(scope, doi) {
                 return Ok(DoiLookup {
                     metadata: cached.metadata,
                     retrieved_at: cached.retrieved_at,
@@ -349,9 +350,10 @@ impl Server {
                         Err(_) => {}
                     }
                 }
-                let retrieved_at = if cacheable {
+                let retrieved_at = if let Some(scope) = cache_scope.as_deref() {
                     self.doi_cache
-                        .put_full_if_identity_ok(
+                        .put_full_if_identity_ok_for_scope(
+                            scope,
                             doi,
                             meta.clone(),
                             Some(raw.clone()),
