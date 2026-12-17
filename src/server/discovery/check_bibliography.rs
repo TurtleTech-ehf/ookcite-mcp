@@ -154,6 +154,7 @@ fn record_to_entry(record: &RisRecord, ordinal: usize) -> BibEntry {
         pages,
         doi,
         malformed_doi,
+        isbn: first(&["SN"]),
     }
 }
 
@@ -2168,6 +2169,7 @@ mod tests {
                     doi: Some("10.5555/notice.2020".into()),
                     date: Some("2020-06".into()),
                     from_title: false,
+                    source: "crossref".into(),
                 }],
                 None,
             ),

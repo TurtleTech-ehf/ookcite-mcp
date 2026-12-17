@@ -124,8 +124,58 @@ pub const RIDLEY_INBOX: Endpoint = Endpoint::new("POST", "/api/v1/ridley/librari
 /// `./contract/regen.sh` encrypts a spec that declares this path.
 pub const LIBRARY_FLAGS: Endpoint = Endpoint::new("GET", "/api/v1/library/flags");
 
+// --- Scoped key balance & shared lab workspaces (Lab plan) ---
+pub const API_KEY_BALANCE: Endpoint = Endpoint::new("GET", "/api/v1/key");
+pub const WORKSPACES_LIST: Endpoint = Endpoint::new("GET", "/api/v1/workspaces");
+pub const WORKSPACES_CREATE: Endpoint = Endpoint::new("POST", "/api/v1/workspaces");
+pub const WORKSPACE_GET: Endpoint = Endpoint::new("GET", "/api/v1/workspaces/{wid}");
+pub const WORKSPACE_INVITES_CREATE: Endpoint =
+    Endpoint::new("POST", "/api/v1/workspaces/{wid}/invites");
+pub const WORKSPACE_INVITE_ACCEPT: Endpoint =
+    Endpoint::new("POST", "/api/v1/workspaces/invites/{token}/accept");
+pub const WORKSPACE_MEMBER_ROLE: Endpoint =
+    Endpoint::new("PATCH", "/api/v1/workspaces/{wid}/members/{username}");
+pub const WORKSPACE_MEMBER_REMOVE: Endpoint =
+    Endpoint::new("DELETE", "/api/v1/workspaces/{wid}/members/{username}");
+pub const WORKSPACE_COLLECTIONS_LIST: Endpoint =
+    Endpoint::new("GET", "/api/v1/workspaces/{wid}/collections");
+pub const WORKSPACE_COLLECTIONS_CREATE: Endpoint =
+    Endpoint::new("POST", "/api/v1/workspaces/{wid}/collections");
+pub const WORKSPACE_COLLECTION_GET: Endpoint =
+    Endpoint::new("GET", "/api/v1/workspaces/{wid}/collections/{cid}");
+pub const WORKSPACE_COLLECTION_ENTRIES_ADD: Endpoint =
+    Endpoint::new("POST", "/api/v1/workspaces/{wid}/collections/{cid}/entries");
+pub const WORKSPACE_COLLECTION_ENTRIES_BATCH: Endpoint = Endpoint::new(
+    "POST",
+    "/api/v1/workspaces/{wid}/collections/{cid}/entries/batch",
+);
+pub const WORKSPACE_COLLECTION_IMPORT: Endpoint =
+    Endpoint::new("POST", "/api/v1/workspaces/{wid}/collections/{cid}/import");
+pub const WORKSPACE_COLLECTION_EXPORT_BIB: Endpoint = Endpoint::new(
+    "GET",
+    "/api/v1/workspaces/{wid}/collections/{cid}/export.bib",
+);
+
 /// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
-pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[RIDLEY_INBOX, LIBRARY_FLAGS];
+pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
+    RIDLEY_INBOX,
+    LIBRARY_FLAGS,
+    API_KEY_BALANCE,
+    WORKSPACES_LIST,
+    WORKSPACES_CREATE,
+    WORKSPACE_GET,
+    WORKSPACE_INVITES_CREATE,
+    WORKSPACE_INVITE_ACCEPT,
+    WORKSPACE_MEMBER_ROLE,
+    WORKSPACE_MEMBER_REMOVE,
+    WORKSPACE_COLLECTIONS_LIST,
+    WORKSPACE_COLLECTIONS_CREATE,
+    WORKSPACE_COLLECTION_GET,
+    WORKSPACE_COLLECTION_ENTRIES_ADD,
+    WORKSPACE_COLLECTION_ENTRIES_BATCH,
+    WORKSPACE_COLLECTION_IMPORT,
+    WORKSPACE_COLLECTION_EXPORT_BIB,
+];
 
 /// Endpoints checked against `contract/openapi.json.age`.
 pub const ALL: &[Endpoint] = &[
@@ -233,5 +283,33 @@ mod tests {
                 ep.path
             );
         }
+        for ep in CONTRACT_AFTER_REGEN {
+            assert!(
+                seen.insert((ep.method, ep.path)),
+                "duplicate or overlapping endpoint in CONTRACT_AFTER_REGEN: {} {}",
+                ep.method,
+                ep.path
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_endpoints_percent_encode_path_segments() {
+        assert_eq!(
+            WORKSPACE_GET.render(&[("wid", "ws/1 2")]),
+            "/api/v1/workspaces/ws%2F1%202"
+        );
+        assert_eq!(
+            WORKSPACE_INVITE_ACCEPT.render(&[("token", "ws-invite|tok123")]),
+            "/api/v1/workspaces/invites/ws-invite%7Ctok123/accept"
+        );
+        assert_eq!(
+            WORKSPACE_MEMBER_ROLE.render(&[("wid", "ws_1"), ("username", "bob/admin?x")]),
+            "/api/v1/workspaces/ws_1/members/bob%2Fadmin%3Fx"
+        );
+        assert_eq!(
+            WORKSPACE_COLLECTION_EXPORT_BIB.render(&[("wid", "ws_1"), ("cid", "col#2")]),
+            "/api/v1/workspaces/ws_1/collections/col%232/export.bib"
+        );
     }
 }

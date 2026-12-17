@@ -60,12 +60,12 @@ use probes::{
     classify_write_probe, probe_collection_id, read_probe_body, redact_probe_summary,
     response_refuses_collection_writes, ProbeAttempt,
 };
-pub(crate) use providers_io::{read_capped_api_body, transport_cause, DoiLookup, DoiSource};
 use providers_io::{
     corpus_response_is_a_miss, handle_verdict, member_failure_is_degraded, provider_client,
     provider_failure, provider_read_error, provider_send_error, read_capped_body, AuditAccess,
     ProviderRead,
 };
+pub(crate) use providers_io::{read_capped_api_body, transport_cause, DoiLookup, DoiSource};
 
 /// Process-wide identity-safe exact-DOI cache (shared across Server clones).
 fn shared_doi_cache() -> &'static DoiResponseCache {
@@ -956,6 +956,14 @@ impl Server {
     /// Sync lines for `ookcite-mcp doctor` before async probes.
     pub fn doctor_report_sync_prelude() -> String {
         policy::policy_summary_lines().join("\n")
+    }
+
+    /// CLI-accessible wrapper around `audit_bibliography` for `ookcite-mcp audit <file.bib>`.
+    pub async fn audit_bibliography_text(&self, content: &str) -> String {
+        self.audit_bibliography(Parameters(AuditBibliographyArgs {
+            content: content.to_string(),
+        }))
+        .await
     }
 
     /// Full readiness report (API health + optional /me; never prints full API key).
@@ -4475,6 +4483,751 @@ impl Server {
             Err(e) => format!("Failed to merge entries: {}", policy::scrub_error(&e)),
         }
     }
+
+    // --- Scoped API key balance & shared lab workspaces (Lab plan) ---
+
+    #[tool(
+        name = "key_status",
+        description = "Inspect the active OOKCITE_API_KEY's scope (full, read_only, lookup_only, collections_write), optional workspace pin, per-key daily cap balance, and shared account daily/monthly quota. Useful for checking whether a lab member's scoped key hit its own cap before touching shared lab quota.",
+        annotations(
+            title = "Inspect API key scope and daily cap balance",
+            read_only_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn key_status(&self, Parameters(_args): Parameters<KeyStatusArgs>) -> String {
+        match self
+            .send_read(|| self.request(endpoints::API_KEY_BALANCE, &[]))
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let body: serde_json::Value = r.json().await.unwrap_or_default();
+                let data = body.get("data").unwrap_or(&body);
+                let label = data["label"].as_str().unwrap_or("?");
+                let tier = if data["is_free_tier"].as_bool().unwrap_or(false) {
+                    "free"
+                } else {
+                    "paid"
+                };
+                let key_id = data["key_id"].as_str().unwrap_or("legacy");
+                let scope = data["scope"].as_str().unwrap_or("full");
+                let workspace_id = data["workspace_id"].as_str().unwrap_or("(unpinned)");
+                let mut lines = vec![
+                    format!("Account: {label} (tier: {tier})"),
+                    format!("Key: {key_id} | Scope: {scope} | Workspace pin: {workspace_id}"),
+                ];
+                if let Some(cap) = data["daily_cap"].as_u64().filter(|&v| v > 0) {
+                    match data["daily_cap_remaining"].as_u64() {
+                        Some(rem) => {
+                            let used = cap.saturating_sub(rem);
+                            lines.push(format!(
+                                "Per-key daily cap: {used}/{cap} used ({rem} remaining)"
+                            ));
+                        }
+                        None => lines.push(format!("Per-key daily cap: {cap}/day")),
+                    }
+                } else {
+                    lines.push("Per-key daily cap: unlimited (bounded by account quota)".into());
+                }
+                match (
+                    data["limit"].as_u64(),
+                    data["limit_remaining"].as_u64(),
+                    data["limit_reset"].as_str(),
+                ) {
+                    (Some(limit), Some(rem), Some(reset)) => {
+                        let used = data["usage"]
+                            .as_u64()
+                            .unwrap_or_else(|| limit.saturating_sub(rem));
+                        lines.push(format!(
+                            "Account {reset} allowance: {used}/{limit} used ({rem} remaining)"
+                        ));
+                    }
+                    (Some(limit), Some(rem), None) => {
+                        let used = data["usage"]
+                            .as_u64()
+                            .unwrap_or_else(|| limit.saturating_sub(rem));
+                        lines.push(format!(
+                            "Account allowance: {used}/{limit} used ({rem} remaining)"
+                        ));
+                    }
+                    (None, _, _) => {
+                        lines.push("Account allowance: unmetered".into());
+                    }
+                    (Some(limit), None, reset) => {
+                        let used = data["usage"].as_u64().unwrap_or(0);
+                        let period = reset.unwrap_or("quota");
+                        lines.push(format!("Account {period} allowance: {used}/{limit} used"));
+                    }
+                }
+                let usage_daily = data["usage_daily"].as_u64().unwrap_or(0);
+                let usage_monthly = data["usage_monthly"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "Account usage: {usage_daily} today, {usage_monthly} this month"
+                ));
+                if let Some(wallet) = data["wallet_calls"].as_u64() {
+                    lines.push(format!("Wallet calls: {wallet}"));
+                }
+                lines.join("\n")
+            }
+            Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
+            Ok(r) => failure_text(r, "Failed to inspect API key balance").await,
+            Err(e) => format!(
+                "Failed to inspect API key balance: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "list_workspaces",
+        description = "List all shared lab workspaces the authenticated user belongs to, along with their role (owner, admin, editor, viewer) and seat usage. Requires OOKCITE_API_KEY.",
+        annotations(
+            title = "List shared lab workspaces",
+            read_only_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn list_workspaces(&self, Parameters(_args): Parameters<ListWorkspacesArgs>) -> String {
+        match self
+            .send_read(|| self.request(endpoints::WORKSPACES_LIST, &[]))
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let list = data
+                    .as_array()
+                    .or_else(|| data["workspaces"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if list.is_empty() {
+                    return "No shared lab workspaces yet. Owners on the Lab plan can create one with create_workspace.".into();
+                }
+                let mut lines = Vec::with_capacity(list.len());
+                for ws in list {
+                    let id = ws["id"].as_str().unwrap_or("?");
+                    let name = ws["name"].as_str().unwrap_or("?");
+                    let role = ws["my_role"]
+                        .as_str()
+                        .or_else(|| ws["role"].as_str())
+                        .unwrap_or("?");
+                    let seats = ws["member_count"].as_u64().unwrap_or(0);
+                    let limit = ws["seat_limit"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "{name} (id: {id}, role: {role}, seats: {seats}/{limit})"
+                    ));
+                }
+                lines.join("\n")
+            }
+            Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
+            Ok(r) => failure_text(r, "Failed to list workspaces").await,
+            Err(e) => format!("Failed to list workspaces: {}", policy::scrub_error(&e)),
+        }
+    }
+
+    #[tool(
+        name = "get_workspace",
+        description = "Inspect a shared lab workspace, including its owner, seat usage/limit, and member roster with roles (owner, admin, editor, viewer). Falls back to OOKCITE_WORKSPACE_ID when workspace_id is omitted. Requires OOKCITE_API_KEY.",
+        annotations(
+            title = "Get shared lab workspace details",
+            read_only_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn get_workspace(&self, Parameters(args): Parameters<GetWorkspaceArgs>) -> String {
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        match self
+            .send_read(|| self.request(endpoints::WORKSPACE_GET, &[("wid", wid.as_str())]))
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let ws: serde_json::Value = r.json().await.unwrap_or_default();
+                let id = ws["id"].as_str().unwrap_or(&wid);
+                let name = ws["name"].as_str().unwrap_or("?");
+                let owner = ws["owner"].as_str().unwrap_or("?");
+                let limit = ws["seat_limit"].as_u64().unwrap_or(0);
+                let members = ws["members"].as_array().cloned().unwrap_or_default();
+                let mut lines = vec![format!(
+                    "{name} (id: {id}, owner: {owner}, seats: {}/{limit})",
+                    members.len()
+                )];
+                if let Some(desc) = ws["description"].as_str().filter(|s| !s.is_empty()) {
+                    lines.push(format!("Description: {desc}"));
+                }
+                if !members.is_empty() {
+                    lines.push("Members:".into());
+                    for m in &members {
+                        let u = m["username"].as_str().unwrap_or("?");
+                        let role = m["role"].as_str().unwrap_or("?");
+                        lines.push(format!("- {u} ({role})"));
+                    }
+                }
+                lines.join("\n")
+            }
+            Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
+            Ok(r) => failure_text(r, "Failed to inspect workspace").await,
+            Err(e) => format!("Failed to inspect workspace: {}", policy::scrub_error(&e)),
+        }
+    }
+
+    #[tool(
+        name = "create_workspace",
+        description = "Create a new shared lab workspace with isolated collections and role-based access control. Requires an active Lab plan subscription and OOKCITE_API_KEY.",
+        annotations(
+            title = "Create a shared lab workspace",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn create_workspace(&self, Parameters(args): Parameters<CreateWorkspaceArgs>) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let body = serde_json::json!({
+            "name": args.name,
+            "description": args.description,
+        });
+        match self
+            .request(endpoints::WORKSPACES_CREATE, &[])
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let ws: serde_json::Value = r.json().await.unwrap_or_default();
+                let id = ws["id"].as_str().unwrap_or("?");
+                let name = ws["name"].as_str().unwrap_or(&args.name);
+                let seats = ws["seat_limit"].as_u64().unwrap_or(5);
+                format!(
+                    "Created shared workspace '{name}' (id: {id}, seat_limit: {seats}). Invite members with invite_workspace_member or pin keys to workspace_id={id}."
+                )
+            }
+            Ok(r) => prefixed_failure(r, "Failed to create workspace").await,
+            Err(e) => format!("Failed to create workspace: {}", policy::scrub_error(&e)),
+        }
+    }
+
+    #[tool(
+        name = "invite_workspace_member",
+        description = "Generate a signed invite token (default 7 days) for a lab member to join a shared workspace with a specific role (viewer, editor, or admin). Requires owner or admin role in the workspace.",
+        annotations(
+            title = "Invite a member to a workspace",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn invite_workspace_member(
+        &self,
+        Parameters(args): Parameters<InviteWorkspaceMemberArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let mut body = serde_json::json!({
+            "role": args.role,
+        });
+        if let Some(ref invitee) = args.invitee {
+            body["invitee"] = serde_json::json!(invitee);
+        }
+        if let Some(hours) = args.expires_in_hours {
+            body["expires_in_hours"] = serde_json::json!(hours);
+        }
+        match self
+            .request(
+                endpoints::WORKSPACE_INVITES_CREATE,
+                &[("wid", wid.as_str())],
+            )
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let inv: serde_json::Value = r.json().await.unwrap_or_default();
+                let token = inv["token"].as_str().unwrap_or("?");
+                let role = inv["role"].as_str().unwrap_or(&args.role);
+                let url = inv["invite_url"].as_str().unwrap_or("");
+                let mut msg =
+                    format!("Workspace invite created for {wid} (role: {role}).\nToken: {token}");
+                if !url.is_empty() {
+                    msg.push_str(&format!("\nInvite URL: {url}"));
+                }
+                msg.push_str(
+                    "\nThe recipient joins by calling accept_workspace_invite \
+                     with their own OOKCITE_API_KEY.",
+                );
+                msg
+            }
+            Ok(r) => prefixed_failure(r, "Failed to create workspace invite").await,
+            Err(e) => format!(
+                "Failed to create workspace invite: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "accept_workspace_invite",
+        description = "Join a shared lab workspace by redeeming a signed invite token issued by a workspace owner or admin. Requires OOKCITE_API_KEY.",
+        annotations(
+            title = "Accept a workspace invite",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn accept_workspace_invite(
+        &self,
+        Parameters(args): Parameters<AcceptWorkspaceInviteArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let token = match validate_path_segment("token", &args.token) {
+            Ok(token) => token,
+            Err(msg) => return msg,
+        };
+        match self
+            .request(endpoints::WORKSPACE_INVITE_ACCEPT, &[("token", token)])
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let res: serde_json::Value = r.json().await.unwrap_or_default();
+                let wid = res["id"]
+                    .as_str()
+                    .or_else(|| res["workspace_id"].as_str())
+                    .unwrap_or("?");
+                let name = res["name"]
+                    .as_str()
+                    .or_else(|| res["workspace_name"].as_str())
+                    .unwrap_or("?");
+                let seats = res["members"]
+                    .as_array()
+                    .map(|m| m.len() as u64)
+                    .unwrap_or(0);
+                let limit = res["seat_limit"].as_u64().unwrap_or(0);
+                if limit > 0 {
+                    format!("Joined workspace '{name}' ({wid}; seats: {seats}/{limit}).")
+                } else {
+                    format!("Joined workspace '{name}' ({wid}).")
+                }
+            }
+            Ok(r) => prefixed_failure(r, "Failed to accept workspace invite").await,
+            Err(e) => format!(
+                "Failed to accept workspace invite: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "update_workspace_member_role",
+        description = "Change a member's role (viewer, editor, or admin) in a shared lab workspace. Requires owner or admin permissions.",
+        annotations(
+            title = "Update workspace member role",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn update_workspace_member_role(
+        &self,
+        Parameters(args): Parameters<WorkspaceMemberRoleArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let username = match validate_path_segment("username", &args.username) {
+            Ok(username) => username,
+            Err(msg) => return msg,
+        };
+        let body = serde_json::json!({ "role": args.role });
+        match self
+            .request(
+                endpoints::WORKSPACE_MEMBER_ROLE,
+                &[("wid", wid.as_str()), ("username", username)],
+            )
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                format!(
+                    "Updated {username} to role '{}' in workspace {wid}.",
+                    args.role
+                )
+            }
+            Ok(r) => prefixed_failure(r, "Failed to update workspace member role").await,
+            Err(e) => format!(
+                "Failed to update workspace member role: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "remove_workspace_member",
+        description = "Remove a member from a shared lab workspace (or leave the workspace yourself). Requires owner/admin role to remove another member.",
+        annotations(
+            title = "Remove workspace member",
+            read_only_hint = false,
+            destructive_hint = true
+        )
+    )]
+    async fn remove_workspace_member(
+        &self,
+        Parameters(args): Parameters<RemoveWorkspaceMemberArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let username = match validate_path_segment("username", &args.username) {
+            Ok(username) => username,
+            Err(msg) => return msg,
+        };
+        match self
+            .request(
+                endpoints::WORKSPACE_MEMBER_REMOVE,
+                &[("wid", wid.as_str()), ("username", username)],
+            )
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                format!("Removed {username} from workspace {wid}.")
+            }
+            Ok(r) => prefixed_failure(r, "Failed to remove workspace member").await,
+            Err(e) => format!(
+                "Failed to remove workspace member: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "list_workspace_collections",
+        description = "List citation collections inside a shared lab workspace. Falls back to OOKCITE_WORKSPACE_ID when workspace_id is omitted. Requires OOKCITE_API_KEY and at least viewer role.",
+        annotations(
+            title = "List shared workspace collections",
+            read_only_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn list_workspace_collections(
+        &self,
+        Parameters(args): Parameters<WorkspaceCollectionsArgs>,
+    ) -> String {
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        match self
+            .send_read(|| {
+                self.request(
+                    endpoints::WORKSPACE_COLLECTIONS_LIST,
+                    &[("wid", wid.as_str())],
+                )
+            })
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let cols = data
+                    .as_array()
+                    .or_else(|| data["collections"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if cols.is_empty() {
+                    return format!("Workspace {wid} has no collections yet.");
+                }
+                cols.iter()
+                    .map(|c| {
+                        let id = c["id"].as_str().unwrap_or("?");
+                        let name = c["name"].as_str().unwrap_or("?");
+                        let count = c["entry_count"].as_u64().unwrap_or(0);
+                        let updated = c["updated_at"].as_str().unwrap_or("?");
+                        format!("{name} (id: {id}, entries: {count}, updated_at: {updated})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
+            Ok(r) => failure_text(r, "Failed to list workspace collections").await,
+            Err(e) => format!(
+                "Failed to list workspace collections: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "create_workspace_collection",
+        description = "Create a new citation collection inside a shared lab workspace. Requires editor, admin, or owner role (and a key with collections_write or full scope).",
+        annotations(
+            title = "Create shared workspace collection",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn create_workspace_collection(
+        &self,
+        Parameters(args): Parameters<WorkspaceCreateCollectionArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let body = serde_json::json!({
+            "name": args.name,
+            "description": args.description,
+        });
+        match self
+            .request(
+                endpoints::WORKSPACE_COLLECTIONS_CREATE,
+                &[("wid", wid.as_str())],
+            )
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let col: serde_json::Value = r.json().await.unwrap_or_default();
+                let id = col["id"].as_str().unwrap_or("?");
+                let name = col["name"].as_str().unwrap_or(&args.name);
+                let updated = col["updated_at"].as_str().unwrap_or("?");
+                format!(
+                    "Created workspace collection '{name}' in {wid} (id: {id}, updated_at: {updated})."
+                )
+            }
+            Ok(r) => prefixed_failure(r, "Failed to create workspace collection").await,
+            Err(e) => format!(
+                "Failed to create workspace collection: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "export_workspace_collection",
+        description = "Export a shared lab workspace collection as BibTeX (.bib). Falls back to OOKCITE_WORKSPACE_ID when workspace_id is omitted. Requires OOKCITE_API_KEY and at least viewer role.",
+        annotations(
+            title = "Export shared workspace collection as BibTeX",
+            read_only_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn export_workspace_collection(
+        &self,
+        Parameters(args): Parameters<WorkspaceExportCollectionArgs>,
+    ) -> String {
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let cid = match validate_path_segment("collection_id", &args.collection_id) {
+            Ok(cid) => cid,
+            Err(msg) => return msg,
+        };
+        match self
+            .send_read(|| {
+                self.request(
+                    endpoints::WORKSPACE_COLLECTION_EXPORT_BIB,
+                    &[("wid", wid.as_str()), ("cid", cid)],
+                )
+            })
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
+            Ok(r) => failure_text(r, "Failed to export workspace collection").await,
+            Err(e) => format!(
+                "Failed to export workspace collection: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+
+    #[tool(
+        name = "add_to_workspace_collection",
+        description = "Resolve DOIs and batch-add them into a shared lab workspace collection with optional optimistic concurrency checking (expected_updated_at) so concurrent lab edits do not silently overwrite one another.",
+        annotations(
+            title = "Add DOIs to a workspace collection",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn add_to_workspace_collection(
+        &self,
+        Parameters(args): Parameters<WorkspaceAddEntriesArgs>,
+    ) -> String {
+        if let Some(msg) = block_mutate() {
+            return msg;
+        }
+        let wid = match resolve_workspace_id(args.workspace_id.as_deref(), !self.shared_http) {
+            Ok(wid) => wid,
+            Err(msg) => return msg,
+        };
+        let cid = match validate_path_segment("collection_id", &args.collection_id) {
+            Ok(cid) => cid,
+            Err(msg) => return msg,
+        };
+        let dois: Vec<&str> = args
+            .dois
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if dois.is_empty() {
+            return "No DOIs supplied.".into();
+        }
+        let mut entries = Vec::with_capacity(dois.len());
+        let mut failed = Vec::new();
+        let mut lookup_failures = Vec::new();
+        for trimmed in dois {
+            let body = serde_json::json!({ "doi": trimmed });
+            match self
+                .send_read(|| self.request(endpoints::LOOKUP_DOI, &[]).json(&body))
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(meta) = r.json::<serde_json::Value>().await {
+                        entries.push(meta);
+                    } else {
+                        failed.push(trimmed.to_string());
+                    }
+                }
+                Ok(r) if r.status().as_u16() == 401 => {
+                    return inbound_auth::auth_required_text().into();
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let classified = classify_lookup_doi_failure(r, trimmed).await;
+                    if is_promoted_status(status) || status.as_u16() == 403 {
+                        lookup_failures.push(classified);
+                    } else {
+                        failed.push(trimmed.to_string());
+                    }
+                }
+                Err(e) => {
+                    lookup_failures.push(format!("ERROR {trimmed} : {}", policy::scrub_error(&e)));
+                }
+            }
+        }
+        if let Some(message) = severe_lookup_message(&lookup_failures) {
+            return message;
+        }
+        if entries.is_empty() {
+            return format!(
+                "None of the supplied DOIs could be resolved: {}",
+                failed.join(", ")
+            );
+        }
+        let expected_updated_at = args
+            .expected_updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let body = serde_json::json!({
+            "entries": entries,
+            "expected_updated_at": expected_updated_at,
+        });
+        let mut req = self.request(
+            endpoints::WORKSPACE_COLLECTION_ENTRIES_BATCH,
+            &[("wid", wid.as_str()), ("cid", cid)],
+        );
+        if let Some(ts) = expected_updated_at {
+            req = req.header("If-Match", format!("\"{ts}\""));
+        }
+        match req.json(&body).send().await {
+            Ok(r) if r.status().is_success() => {
+                let res: serde_json::Value = r.json().await.unwrap_or_default();
+                let added = res["added"].as_u64().unwrap_or(0);
+                let skipped = res["duplicates_skipped"]
+                    .as_u64()
+                    .or_else(|| res["skipped_duplicates"].as_u64())
+                    .or_else(|| res["skipped"].as_u64())
+                    .unwrap_or(0);
+                let total = res["total"].as_u64().unwrap_or(0);
+                let updated = res["updated_at"].as_str().unwrap_or("");
+                let mut msg = format!(
+                    "Workspace {wid} collection {cid}: added {added}, skipped {skipped} duplicates (total {total})."
+                );
+                if !updated.is_empty() {
+                    msg.push_str(&format!(" New updated_at: {updated}"));
+                }
+                if !failed.is_empty() {
+                    msg.push_str(&format!("\nUnresolved DOIs: {}", failed.join(", ")));
+                }
+                msg
+            }
+            Ok(r) if r.status().as_u16() == 409 => {
+                let detail = error_detail(r).await;
+                format!(
+                    "Conflict (409): another lab member updated workspace {wid} collection {cid} since your last read ({detail}). Call list_workspace_collections to fetch the current updated_at and retry."
+                )
+            }
+            Ok(r) => prefixed_failure(r, "Failed to add entries to workspace collection").await,
+            Err(e) => format!(
+                "Failed to add entries to workspace collection: {}",
+                policy::scrub_error(&e)
+            ),
+        }
+    }
+}
+
+fn resolve_workspace_id(
+    explicit: Option<&str>,
+    allow_env_fallback: bool,
+) -> Result<String, String> {
+    let candidate = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !allow_env_fallback {
+                return None;
+            }
+            std::env::var("OOKCITE_WORKSPACE_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(wid) = candidate else {
+        return Err(
+            "workspace_id is required (pass workspace_id or set OOKCITE_WORKSPACE_ID).".into(),
+        );
+    };
+    if wid == "." || wid == ".." {
+        return Err("workspace_id must not be a dot path segment.".into());
+    }
+    Ok(wid)
+}
+
+fn validate_path_segment<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} is required."));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(format!("{field} must not be a dot path segment."));
+    }
+    Ok(trimmed)
 }
 
 /// Outcome of keeping an edit locally. Every message is path-free.
@@ -5000,4 +5753,3 @@ impl Server {
 
 #[cfg(test)]
 mod tests;
-

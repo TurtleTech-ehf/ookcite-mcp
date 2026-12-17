@@ -82,6 +82,18 @@ pub fn format_usage_report(v: &serde_json::Value) -> String {
             );
         }
     }
+    if let Some(scope) = v["scope"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("API key scope: {scope}"));
+    }
+    if let Some(cap) = v["daily_cap"].as_u64() {
+        match v["daily_cap_remaining"].as_u64() {
+            Some(rem) => lines.push(format!("API key daily cap: {rem} remaining of {cap}")),
+            None => lines.push(format!("API key daily cap: {cap}/day")),
+        }
+    }
+    if let Some(ws) = v["workspace_id"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Pinned workspace: {ws}"));
+    }
     lines.join("\n")
 }
 
@@ -802,5 +814,25 @@ mod tests {
             (16..=20).contains(&n),
             "default concurrency {n} not in 16..=20"
         );
+    }
+
+    #[test]
+    fn format_usage_report_includes_scoped_key_fields() {
+        let out = format_usage_report(&serde_json::json!({
+            "plan": "lab",
+            "authenticated": true,
+            "daily": { "limit": 100000, "remaining": 99500 },
+            "monthly": serde_json::Value::Null,
+            "scope": "collections_write",
+            "daily_cap": 200,
+            "daily_cap_remaining": 158,
+            "workspace_id": "ws_femtolab"
+        }));
+        assert!(out.contains("API key scope: collections_write"), "{out}");
+        assert!(
+            out.contains("API key daily cap: 158 remaining of 200"),
+            "{out}"
+        );
+        assert!(out.contains("Pinned workspace: ws_femtolab"), "{out}");
     }
 }
