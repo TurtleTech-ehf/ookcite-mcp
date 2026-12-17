@@ -27,6 +27,8 @@ pub struct BibEntry {
     pub doi: Option<String>,
     /// The `doi` field was present and was not a DOI.
     pub malformed_doi: Option<String>,
+    /// Optional ISBN field checked against ISO 2108 check digits.
+    pub isbn: Option<String>,
 }
 
 /// One bibliography entry with field values as written, outer delimiters removed.
@@ -72,17 +74,25 @@ pub struct PublisherNotice {
     pub doi: Option<String>,
     pub date: Option<String>,
     pub from_title: bool,
+    /// Source authority tag (`crossref`, `datacite`, `retraction-watch`, `isbn-check-digit`, `ookcite-corpus`).
+    pub source: String,
 }
 
 impl PublisherNotice {
     pub(crate) fn line(&self) -> String {
+        let tag = if self.source.is_empty() {
+            String::new()
+        } else {
+            format!(" [source: {}]", self.source)
+        };
         if self.from_title {
-            return match self.kind {
-                NoticeKind::Retraction => "title marked retracted".into(),
-                NoticeKind::Withdrawal => "title marked withdrawn".into(),
-                NoticeKind::Concern => "title marked as an expression of concern".into(),
-                NoticeKind::Correction => "title marked as a correction".into(),
+            let base = match self.kind {
+                NoticeKind::Retraction => "title marked retracted",
+                NoticeKind::Withdrawal => "title marked withdrawn",
+                NoticeKind::Concern => "title marked as an expression of concern",
+                NoticeKind::Correction => "title marked as a correction",
             };
+            return format!("{base}{tag}");
         }
         let verb = match self.kind {
             NoticeKind::Retraction => "retracted by",
@@ -91,11 +101,58 @@ impl PublisherNotice {
             NoticeKind::Correction => "correction",
         };
         match (self.doi.as_deref(), self.date.as_deref()) {
-            (None, None) => format!("{verb} recorded by the publisher"),
-            (Some(doi), None) => format!("{verb} doi:{doi}"),
-            (None, Some(date)) => format!("{verb} on {date}"),
-            (Some(doi), Some(date)) => format!("{verb} doi:{doi} on {date}"),
+            (None, None) => format!("{verb} recorded by the publisher{tag}"),
+            (Some(doi), None) => format!("{verb} doi:{doi}{tag}"),
+            (None, Some(date)) => format!("{verb} on {date}{tag}"),
+            (Some(doi), Some(date)) => format!("{verb} doi:{doi} on {date}{tag}"),
         }
+    }
+}
+
+/// Validate an ISBN-10 or ISBN-13 check digit per ISO 2108.
+pub fn validate_isbn_check_digit(raw: &str) -> Result<String, &'static str> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | ' ' | '\t'))
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    match cleaned.chars().count() {
+        10 => {
+            let mut sum: u32 = 0;
+            for (idx, ch) in cleaned.chars().enumerate() {
+                let digit = match ch {
+                    '0'..='9' => ch as u32 - '0' as u32,
+                    'X' if idx == 9 => 10,
+                    _ => return Err("invalid character in ISBN-10"),
+                };
+                sum += digit * (10 - idx as u32);
+            }
+            if sum.is_multiple_of(11) {
+                Ok(cleaned)
+            } else {
+                Err("ISBN-10 check digit mismatch")
+            }
+        }
+        13 => {
+            if !cleaned.starts_with("978") && !cleaned.starts_with("979") {
+                return Err("ISBN-13 must start with 978 or 979");
+            }
+            let mut sum: u32 = 0;
+            for (idx, ch) in cleaned.chars().enumerate() {
+                let digit = match ch {
+                    '0'..='9' => ch as u32 - '0' as u32,
+                    _ => return Err("invalid character in ISBN-13"),
+                };
+                let weight = if idx.is_multiple_of(2) { 1 } else { 3 };
+                sum += digit * weight;
+            }
+            if sum.is_multiple_of(10) {
+                Ok(cleaned)
+            } else {
+                Err("ISBN-13 check digit mismatch")
+            }
+        }
+        _ => Err("ISBN must have 10 or 13 characters"),
     }
 }
 
@@ -372,6 +429,7 @@ fn entry_from(entry_type: String, key: String, fields: HashMap<String, String>) 
         pages: fields.get("pages").map(|value| plain_text(value)),
         doi,
         malformed_doi,
+        isbn: fields.get("isbn").map(|value| plain_text(value)),
         entry_type,
     }
 }
@@ -588,6 +646,13 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
                     else {
                         continue;
                     };
+                    let source = notice
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("ookcite-corpus")
+                        .to_string();
                     notices.push(PublisherNotice {
                         kind,
                         doi: notice
@@ -601,6 +666,7 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned),
                         from_title: false,
+                        source,
                     });
                 }
             }
@@ -609,7 +675,7 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
                 .and_then(Value::as_str)
                 .and_then(title_mark)
             {
-                notices.push(title_notice(title_kind));
+                notices.push(title_notice(title_kind, "ookcite-corpus"));
             }
             out.insert(doi, dedup_notices(notices));
         }
@@ -662,6 +728,7 @@ fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
                     .and_then(clean_doi),
                 date: update.get("updated").and_then(date_from),
                 from_title: false,
+                source: "crossref".to_string(),
             });
         }
     }
@@ -684,6 +751,7 @@ fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
                         .and_then(clean_doi),
                     date: None,
                     from_title: false,
+                    source: "crossref".to_string(),
                 });
             }
         }
@@ -695,7 +763,7 @@ fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
         .and_then(Value::as_str)
         .and_then(title_mark)
     {
-        notices.push(title_notice(title));
+        notices.push(title_notice(title, "crossref"));
     }
 }
 
@@ -717,6 +785,7 @@ fn collect_datacite(attrs: &Value, notices: &mut Vec<PublisherNotice>) {
                     .and_then(clean_doi),
                 date: None,
                 from_title: false,
+                source: "datacite".to_string(),
             });
         }
     }
@@ -728,16 +797,17 @@ fn collect_datacite(attrs: &Value, notices: &mut Vec<PublisherNotice>) {
         .and_then(Value::as_str)
         .and_then(title_mark)
     {
-        notices.push(title_notice(title));
+        notices.push(title_notice(title, "datacite"));
     }
 }
 
-fn title_notice(kind: NoticeKind) -> PublisherNotice {
+fn title_notice(kind: NoticeKind, source: &str) -> PublisherNotice {
     PublisherNotice {
         kind,
         doi: None,
         date: None,
         from_title: true,
+        source: source.to_string(),
     }
 }
 
@@ -750,6 +820,9 @@ fn dedup_notices(notices: Vec<PublisherNotice>) -> Vec<PublisherNotice> {
         {
             if existing.date.is_none() {
                 existing.date = notice.date;
+            }
+            if existing.source.is_empty() && !notice.source.is_empty() {
+                existing.source = notice.source;
             }
             continue;
         }
@@ -880,61 +953,113 @@ fn row_for(entry: &BibEntry, outcomes: &HashMap<String, DoiOutcome>) -> Row {
     } else {
         entry.key.as_str()
     };
-    if let Some(raw) = &entry.malformed_doi {
-        return Row {
+    let mut row = if let Some(raw) = &entry.malformed_doi {
+        Row {
             status: AuditStatus::Broken,
             head: format!("{key} | BROKEN | doi field is not a DOI: {raw}"),
             details: Vec::new(),
-        };
-    }
-    let Some(doi) = &entry.doi else {
+        }
+    } else if let Some(doi) = &entry.doi {
+        if let Some(outcome) = outcomes.get(doi) {
+            match outcome {
+                DoiOutcome::Broken(reason) => Row {
+                    status: AuditStatus::Broken,
+                    head: format!("{key} | BROKEN | doi:{doi} | {reason}"),
+                    details: Vec::new(),
+                },
+                DoiOutcome::Upstream(detail) => {
+                    let title = entry.title.as_deref().unwrap_or("(no title)");
+                    Row {
+                        status: AuditStatus::Upstream,
+                        head: format!("{key} | UPSTREAM | doi:{doi} | {title}"),
+                        details: vec![detail.clone()],
+                    }
+                }
+                DoiOutcome::Resolved {
+                    metadata,
+                    provider,
+                    provider_error,
+                    corpus_notices,
+                } => resolved_row(
+                    entry,
+                    key,
+                    doi,
+                    metadata,
+                    provider.as_ref(),
+                    provider_error.as_deref(),
+                    corpus_notices.as_deref(),
+                ),
+            }
+        } else {
+            Row {
+                status: AuditStatus::Upstream,
+                head: format!("{key} | UPSTREAM | doi:{doi}"),
+                details: vec!["lookup did not return a result for this DOI".into()],
+            }
+        }
+    } else {
         let title = entry
             .title
             .as_deref()
             .filter(|title| !title.is_empty())
             .unwrap_or("(no title)");
-        return Row {
+        Row {
             status: AuditStatus::NoDoi,
             head: format!("{key} | NO DOI | {title}"),
             details: vec!["no DOI in the entry; this audit does not guess one".to_string()],
-        };
+        }
     };
-    let Some(outcome) = outcomes.get(doi) else {
-        return Row {
-            status: AuditStatus::Upstream,
-            head: format!("{key} | UPSTREAM | doi:{doi}"),
-            details: vec!["lookup did not return a result for this DOI".into()],
-        };
-    };
-    match outcome {
-        DoiOutcome::Broken(reason) => Row {
-            status: AuditStatus::Broken,
-            head: format!("{key} | BROKEN | doi:{doi} | {reason}"),
-            details: Vec::new(),
-        },
-        DoiOutcome::Upstream(detail) => {
-            let title = entry.title.as_deref().unwrap_or("(no title)");
-            Row {
-                status: AuditStatus::Upstream,
-                head: format!("{key} | UPSTREAM | doi:{doi} | {title}"),
-                details: vec![detail.clone()],
+    if let Some(isbn) = entry
+        .isbn
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if let Err(reason) = validate_isbn_check_digit(isbn) {
+            row.details.push(format!(
+                "invalid ISBN `{isbn}`: {reason} [source: isbn-check-digit]"
+            ));
+            if matches!(row.status, AuditStatus::Ok | AuditStatus::NoDoi) {
+                let prev_label = row.status.label();
+                row.status = AuditStatus::Mismatch;
+                row.head = row
+                    .head
+                    .replacen(&format!(" | {prev_label} | "), " | MISMATCH | ", 1);
             }
         }
-        DoiOutcome::Resolved {
-            metadata,
-            provider,
-            provider_error,
-            corpus_notices,
-        } => resolved_row(
-            entry,
-            key,
-            doi,
-            metadata,
-            provider.as_ref(),
-            provider_error.as_deref(),
-            corpus_notices.as_deref(),
-        ),
     }
+    row
+}
+
+/// Check every parsed entry for local syntax/check-digit issues (malformed DOI
+/// or invalid ISO 2108 ISBN-10/ISBN-13 check digit) without network calls.
+pub fn local_syntax_issues(entries: &[BibEntry]) -> Vec<String> {
+    let mut issues = Vec::new();
+    for entry in entries {
+        let key = if entry.key.is_empty() {
+            "(unnamed)"
+        } else {
+            entry.key.as_str()
+        };
+        if let Some(raw) = &entry.malformed_doi {
+            issues.push(format!(
+                "{key} | BROKEN | malformed DOI `{raw}` [source: local-syntax]"
+            ));
+        }
+        if let Some(isbn) = entry
+            .isbn
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if let Err(reason) = validate_isbn_check_digit(isbn) {
+                issues.push(format!(
+                    "{key} | INVALID ISBN | `{isbn}`: {reason} [source: isbn-check-digit]"
+                ));
+            }
+        }
+    }
+    issues
 }
 
 fn resolved_row(
@@ -955,7 +1080,7 @@ fn resolved_row(
                 .and_then(Value::as_str)
                 .and_then(title_mark)
             {
-                notices.push(title_notice(kind));
+                notices.push(title_notice(kind, "ookcite-corpus"));
             }
         }
     }
@@ -1753,10 +1878,99 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("retracted by doi:10.5555/ret-1 on 2024-05-01"),
+            report
+                .contains("retracted by doi:10.5555/ret-1 on 2024-05-01 [source: ookcite-corpus]"),
             "{report}"
         );
         assert!(!report.contains("retraction unchecked"), "{report}");
+    }
+
+    #[test]
+    fn validate_isbn_check_digit_accepts_valid_and_rejects_bad_digits() {
+        assert_eq!(
+            validate_isbn_check_digit("0-8044-2957-X"),
+            Ok("080442957X".into())
+        );
+        assert_eq!(
+            validate_isbn_check_digit("978-0-262-03384-8"),
+            Ok("9780262033848".into())
+        );
+        assert!(validate_isbn_check_digit("0-8044-2957-9").is_err());
+        assert!(validate_isbn_check_digit("978-0-262-03384-9").is_err());
+        assert!(validate_isbn_check_digit("977-0-262-03384-8").is_err());
+        assert!(validate_isbn_check_digit("12345").is_err());
+    }
+
+    #[test]
+    fn local_syntax_issues_and_audit_flag_invalid_isbn_check_digits() {
+        let bib = parse_bibtex(
+            "@book{badisbn, title={Bad Book}, year={2020}, doi={10.1/book}, isbn={978-0-262-03384-9}}\n\
+             @book{goodisbn, title={Good Book}, year={2020}, isbn={978-0-262-03384-8}}\n\
+             @article{baddoi, doi={not-a-doi}}",
+        )
+        .unwrap();
+        let issues = local_syntax_issues(&bib);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(
+            issues[0].contains("badisbn | INVALID ISBN | `978-0-262-03384-9`")
+                && issues[0].contains("[source: isbn-check-digit]"),
+            "{issues:?}"
+        );
+        assert!(
+            issues[1].contains("baddoi | BROKEN | malformed DOI `not-a-doi`"),
+            "{issues:?}"
+        );
+
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/book".into(),
+            resolved(
+                json!({"title": "Bad Book", "date": {"year": 2020}}),
+                json!({"crossref": {}}),
+            ),
+        );
+        let report = render_audit(&bib[..1], &outcomes);
+        assert!(report.contains("1 MISMATCH."), "{report}");
+        assert!(
+            report.contains("badisbn | MISMATCH | doi:10.1/book"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "invalid ISBN `978-0-262-03384-9`: ISBN-13 check digit mismatch \
+                 [source: isbn-check-digit]"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn doi_less_book_with_invalid_isbn_is_flagged_as_mismatch() {
+        let bib = parse_bibtex(
+            "@book{nodoi_bad, title={Broken ISBN Book}, year={2021}, isbn={978-0-262-03384-9}}\n\
+             @book{nodoi_ok, title={Valid ISBN Book}, year={2021}, isbn={978-0-262-03384-8}}",
+        )
+        .unwrap();
+        let report = render_audit(&bib, &HashMap::new());
+        assert!(
+            report.starts_with("Audited 2 entries, 0 with a DOI.\n1 MISMATCH, 1 NO DOI."),
+            "{report}"
+        );
+        assert!(
+            report.contains("nodoi_bad | MISMATCH | Broken ISBN Book"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "invalid ISBN `978-0-262-03384-9`: ISBN-13 check digit mismatch \
+                 [source: isbn-check-digit]"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("nodoi_ok | NO DOI | Valid ISBN Book"),
+            "{report}"
+        );
     }
 
     fn resolved(metadata: Value, provider: Value) -> DoiOutcome {

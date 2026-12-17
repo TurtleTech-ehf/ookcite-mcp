@@ -589,3 +589,115 @@ pub struct MergeEntriesArgs {
     /// Entry to absorb and delete: opaque entry id, `doi:10.x/y`, or bare DOI
     pub absorb_entry_id: String,
 }
+
+// --- Scoped API key balance & shared lab workspaces (Lab plan) ---
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct KeyStatusArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListWorkspacesArgs {}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct GetWorkspaceArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateWorkspaceArgs {
+    /// Human-readable workspace name (e.g. "FemtoLab Shared")
+    pub name: String,
+    /// Optional short description of the lab or project
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct InviteWorkspaceMemberArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Role to grant when the invite is accepted: `viewer`, `editor`, or `admin`
+    #[serde(default = "default_editor_role")]
+    pub role: String,
+    /// Optional target username (exact username; if set, only that user can redeem; omit to allow any authenticated account)
+    #[serde(default, alias = "label")]
+    pub invitee: Option<String>,
+    /// Optional invite lifetime in hours (1..=168; defaults to 168h / 7 days)
+    #[serde(default)]
+    pub expires_in_hours: Option<u64>,
+}
+
+pub fn default_editor_role() -> String {
+    "editor".into()
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct AcceptWorkspaceInviteArgs {
+    /// Signed invite token issued by a workspace owner or admin (`ws-invite|...`)
+    pub token: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceMemberRoleArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Username of the member whose role will change
+    pub username: String,
+    /// New role: `viewer`, `editor`, or `admin`
+    pub role: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct RemoveWorkspaceMemberArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Username of the member to remove
+    pub username: String,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceCollectionsArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceCreateCollectionArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Collection name inside the shared workspace
+    pub name: String,
+    /// Optional collection description
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceExportCollectionArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Collection ID inside the workspace
+    pub collection_id: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceAddEntriesArgs {
+    /// Workspace ID (`ws_...`). Falls back to `OOKCITE_WORKSPACE_ID` if omitted.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Collection ID inside the workspace
+    pub collection_id: String,
+    /// DOIs to resolve and add to the shared collection
+    pub dois: Vec<String>,
+    /// Optional optimistic-concurrency guard (`updated_at` timestamp from a prior read); returns a conflict if another lab member modified the collection first
+    #[serde(default)]
+    pub expected_updated_at: Option<String>,
+}

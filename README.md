@@ -665,7 +665,7 @@ Summary: 1 RETRACTED, 2 UPGRADE, 1 NO DOI, 4 OK; 2 duplicate group(s)
 [clean2020] OK doi:10.5555/clean.2020 (article)
 [clean2020b] OK doi:10.5555/clean.2020 (article)
 [retracted2019] RETRACTED doi:10.5555/retracted.2019 (article)
-    retracted by doi:10.5555/notice.2020 on 2020-06
+    retracted by doi:10.5555/notice.2020 on 2020-06 [source: crossref]
 [preprint2021] UPGRADE doi:10.5555/preprint.2021 (misc)
     preprint (Crossref type posted-content); published version doi:10.5555/pub.2021. Cite the published version.
 [published2021] OK doi:10.5555/pub.2021 (article)

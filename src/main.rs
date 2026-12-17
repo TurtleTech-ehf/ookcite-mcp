@@ -44,6 +44,21 @@ use crate::server::Server;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("audit") {
+        let audit_args = &args[2..];
+        let needs_auth = !audit_args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| matches!(a.as_str(), "--offline" | "-h" | "--help"));
+        if needs_auth {
+            load_configured_auth().await?;
+        }
+        let exit_code = run_cli_audit(audit_args).await?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", version_output());
         return Ok(());
@@ -95,4 +110,165 @@ async fn main() -> anyhow::Result<()> {
     let service = server.serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+/// CLI entrypoint for `ookcite-mcp audit <file.bib> [--offline] [--fail-on-warning]`.
+///
+/// Designed for CI pipelines (including `.github/actions/cite-audit/action.yml`):
+/// parses the bibliography, validates ISO 2108 ISBN check digits and DOI syntax,
+/// and when not `--offline` checks DOIs & retractions through the OokCite API.
+/// Returns 0 on clean pass, 1 on broken/retracted/withdrawn/unchecked/upstream/invalid-ISBN findings.
+async fn run_cli_audit(args: &[String]) -> anyhow::Result<i32> {
+    let mut bib_path: Option<&str> = None;
+    let mut offline = false;
+    let mut fail_on_warning = false;
+    let mut end_of_flags = false;
+    for arg in args {
+        if end_of_flags {
+            if bib_path.is_none() {
+                bib_path = Some(arg.as_str());
+            } else {
+                anyhow::bail!("unexpected extra argument: {arg}");
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "--" => end_of_flags = true,
+            "--offline" => offline = true,
+            "--fail-on-warning" => fail_on_warning = true,
+            "-h" | "--help" => {
+                println!("Usage: ookcite-mcp audit <file.bib> [--offline] [--fail-on-warning]");
+                return Ok(0);
+            }
+            other if !other.starts_with('-') && bib_path.is_none() => bib_path = Some(other),
+            other if !other.starts_with('-') => {
+                anyhow::bail!("unexpected extra argument: {other}");
+            }
+            other => anyhow::bail!("unknown audit flag: {other}"),
+        }
+    }
+    let path = bib_path.ok_or_else(|| anyhow::anyhow!("missing bibliography file path"))?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("failed to read `{path}`: {e}"))?;
+    let entries = bib_audit::parse_bibtex(&content).map_err(|e| anyhow::anyhow!(e))?;
+    let local_issues = bib_audit::local_syntax_issues(&entries);
+    if offline {
+        println!(
+            "Offline audit of {path}: {} entries, {} local syntax/ISBN issue(s).",
+            entries.len(),
+            local_issues.len()
+        );
+        for issue in &local_issues {
+            println!("  - {issue}");
+        }
+        return Ok(if local_issues.is_empty() { 0 } else { 1 });
+    }
+    let report = Server::new().audit_bibliography_text(&content).await;
+    println!("{report}");
+    if !local_issues.is_empty() {
+        println!("\nLocal syntax / ISBN check-digit findings:");
+        for issue in &local_issues {
+            println!("  - {issue}");
+        }
+    }
+    Ok(audit_report_exit_code(
+        &report,
+        &local_issues,
+        fail_on_warning,
+    ))
+}
+
+fn audit_report_exit_code(report: &str, local_issues: &[String], fail_on_warning: bool) -> i32 {
+    let summary_line = report.lines().nth(1).unwrap_or("");
+    let severe = report.starts_with("REFUSED:")
+        || report.starts_with("ACCESS DENIED:")
+        || report.starts_with("BibTeX parse error:")
+        || report.starts_with("No BibTeX entries found.")
+        || http_error::upstream_failure_report(report).is_some()
+        || summary_line.contains("RETRACTED")
+        || summary_line.contains("WITHDRAWN")
+        || summary_line.contains("BROKEN")
+        || summary_line.contains("UPSTREAM")
+        || summary_line.contains("UNCHECKED")
+        || report.contains(" | RETRACTED | ")
+        || report.contains(" | WITHDRAWN | ")
+        || report.contains(" | BROKEN | ")
+        || report.contains(" | UPSTREAM | ")
+        || report.contains(" | UNCHECKED | ")
+        || !local_issues.is_empty();
+    let warned = summary_line.contains("CONCERN")
+        || summary_line.contains("MISMATCH")
+        || report.contains(" | CONCERN | ")
+        || report.contains(" | MISMATCH | ");
+    if severe || (fail_on_warning && warned) {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audit_report_exit_code;
+
+    #[test]
+    fn cli_audit_exit_code_fails_closed_on_refusals_upstream_and_unchecked() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            audit_report_exit_code("ACCESS DENIED: invalid key", &none, false),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "No BibTeX entries found. This text looks like RIS.",
+                &none,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code("RATE LIMITED: 429 Too Many Requests", &none, false),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "Audited 1 entries, 1 with a DOI.\n1 UPSTREAM.\n\n1. k | UPSTREAM | doi:10.1/x",
+                &none,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "Audited 1 entries, 1 with a DOI.\n1 UNCHECKED.\n\n1. k | UNCHECKED | doi:10.1/x",
+                &none,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "Audited 1 entries, 1 with a DOI.\n1 CONCERN.\n\n1. k | CONCERN | doi:10.1/x",
+                &none,
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "Audited 1 entries, 1 with a DOI.\n1 CONCERN.\n\n1. k | CONCERN | doi:10.1/x",
+                &none,
+                true
+            ),
+            1
+        );
+        assert_eq!(
+            audit_report_exit_code(
+                "Audited 1 entries, 1 with a DOI.\n1 OK.\n\n1. k | OK | doi:10.1/x | BROKEN symmetry",
+                &none,
+                true
+            ),
+            0
+        );
+    }
 }

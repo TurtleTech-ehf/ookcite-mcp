@@ -7,9 +7,13 @@ use crate::collection_entries::{
 use crate::constants::version_output;
 use crate::policy::{mutate_block_message, redact_api_key_hint};
 use crate::tool_args::{
-    default_style, AuditBibliographyArgs, BatchMoveArgs, BatchResolveArgs, BibliographicClaim,
-    DoiArgs, FormatArgs, MergeEntriesArgs, OrcidProfileArgs, OrcidSearchArgs, ReverseArgs,
-    SaveToRidleyArgs, UpdateEntryMetadataArgs, UsageArgs, VerifyArgs,
+    default_style, AcceptWorkspaceInviteArgs, AuditBibliographyArgs, BatchMoveArgs,
+    BatchResolveArgs, BibliographicClaim, CreateWorkspaceArgs, DoiArgs, FormatArgs,
+    GetWorkspaceArgs, InviteWorkspaceMemberArgs, KeyStatusArgs, ListWorkspacesArgs,
+    MergeEntriesArgs, OrcidProfileArgs, OrcidSearchArgs, RemoveWorkspaceMemberArgs, ReverseArgs,
+    SaveToRidleyArgs, UpdateEntryMetadataArgs, UsageArgs, VerifyArgs, WorkspaceAddEntriesArgs,
+    WorkspaceCollectionsArgs, WorkspaceCreateCollectionArgs, WorkspaceExportCollectionArgs,
+    WorkspaceMemberRoleArgs,
 };
 
 /// Serializes OOKCITE_API_KEY mutations across parallel tokio tests.
@@ -697,7 +701,10 @@ async fn an_http_request_is_not_served_from_another_requests_lookup() {
     let first_repeat = lookup("ookc_tenant_one").await;
     assert!(first.contains("VALID"), "first: {first}");
     assert!(second.contains("VALID"), "second: {second}");
-    assert!(first_repeat.contains("VALID"), "first_repeat: {first_repeat}");
+    assert!(
+        first_repeat.contains("VALID"),
+        "first_repeat: {first_repeat}"
+    );
     // Two POSTs total (one per distinct credential, enforced by mock
     // expect(2)): tenant_two misses tenant_one's slot, while tenant_one's
     // repeat hits its own credential-scoped cache slot.
@@ -1394,9 +1401,11 @@ async fn doctor_reports_collection_writes_refused_when_the_server_refuses() {
                 && request.headers.get("if-none-match").is_none()
                 && !request.body.windows(12).any(|window| window == b"if-match")
         })
-        .respond_with(ResponseTemplate::new(400).set_body_string(
-            "collection preconditions cannot be used; refusing collection writes",
-        ))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string(
+                "collection preconditions cannot be used; refusing collection writes",
+            ),
+        )
         .expect(1)
         .mount(&mock)
         .await;
@@ -1942,10 +1951,9 @@ fn test_args_import_plaintext_omits_collection() {
 
 #[test]
 fn test_args_import_ris() {
-    let args: ImportBibliographyArgs = serde_json::from_str(
-        r#"{"collection": "test", "content": "TY - JOUR", "format": "ris"}"#,
-    )
-    .unwrap();
+    let args: ImportBibliographyArgs =
+        serde_json::from_str(r#"{"collection": "test", "content": "TY - JOUR", "format": "ris"}"#)
+            .unwrap();
     assert_eq!(args.format, "ris");
 }
 
@@ -2047,8 +2055,7 @@ async fn save_to_ridley_uses_the_shared_unavailable_inbox_error() {
             "/api/v1/ridley/libraries/01ARZ3NDEKTSV4RRFFQ69G5FAV/inbox",
         ))
         .respond_with(
-            ResponseTemplate::new(404)
-                .set_body_json(serde_json::json!({ "error": "not_found" })),
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "not_found" })),
         )
         .expect(1)
         .mount(&mock)
@@ -2266,8 +2273,7 @@ async fn validate_doi_embeds_a_structured_record_with_per_field_provenance() {
         .find(end)
         .unwrap_or_else(|| panic!("no end marker: {text}"));
     let json_slice = text[after_begin..after_begin + end_offset].trim();
-    let record: serde_json::Value =
-        serde_json::from_str(json_slice).expect("record is valid JSON");
+    let record: serde_json::Value = serde_json::from_str(json_slice).expect("record is valid JSON");
 
     assert_eq!(record["kind"], crate::work_record::WORK_RECORD_KIND);
     assert_eq!(record["doi"], doi);
@@ -3078,8 +3084,7 @@ async fn plaintext_import_returns_bib_without_api_key() {
         .import_bibliography(Parameters(ImportBibliographyArgs {
             locale: "en-US".into(),
             collection: None,
-            content: "1. Maiman, T. H. Stimulated Optical Radiation in Ruby. Nature (1960)."
-                .into(),
+            content: "1. Maiman, T. H. Stimulated Optical Radiation in Ruby. Nature (1960).".into(),
             format: "plaintext".into(),
             style: None,
         }))
@@ -4905,9 +4910,7 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
         "{result}"
     );
     assert!(
-        result.contains(
-            "clean | OK | doi:10.1038/187493a0 | Stimulated Optical Radiation in Ruby"
-        ),
+        result.contains("clean | OK | doi:10.1038/187493a0 | Stimulated Optical Radiation in Ruby"),
         "{result}"
     );
     assert!(
@@ -4919,9 +4922,7 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
         "{result}"
     );
     assert!(
-        result.contains(
-            "ghost | BROKEN | doi:10.9999/not-registered | not registered at doi.org"
-        ),
+        result.contains("ghost | BROKEN | doi:10.9999/not-registered | not registered at doi.org"),
         "{result}"
     );
     assert!(
@@ -5061,7 +5062,10 @@ async fn audit_bibliography_reports_a_lookup_rate_limit_as_upstream() {
 
 #[test]
 fn provider_redirect_allowlist_is_the_fixed_hosts() {
-    let hosts: HashSet<_> = crate::providers::ProviderBases::production().hosts().into_iter().collect();
+    let hosts: HashSet<_> = crate::providers::ProviderBases::production()
+        .hosts()
+        .into_iter()
+        .collect();
     assert_eq!(
         hosts,
         HashSet::from([
@@ -5074,8 +5078,8 @@ fn provider_redirect_allowlist_is_the_fixed_hosts() {
 }
 
 #[tokio::test]
-async fn audit_bibliography_treats_a_success_without_response_code_as_upstream_never_ok_or_broken(
-) {
+async fn audit_bibliography_treats_a_success_without_response_code_as_upstream_never_ok_or_broken()
+{
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
     let doi = "10.1000/no-code";
@@ -5422,7 +5426,9 @@ async fn audit_bibliography_uses_local_library_flags_first_without_calling_exter
 "#;
     let result = test_server(&mock.uri())
         .with_providers(mock.uri())
-        .audit_bibliography(Parameters(AuditBibliographyArgs { content: bib.into() }))
+        .audit_bibliography(Parameters(AuditBibliographyArgs {
+            content: bib.into(),
+        }))
         .await;
 
     assert!(
@@ -7077,10 +7083,9 @@ async fn shared_http_server_keeps_no_local_overrides() {
         let store = overrides::OverrideStore::for_transport(overrides::Transport::Http(auth));
         assert_eq!(store, overrides::OverrideStore::Disabled, "{auth:?}");
     }
-    let server =
-        test_server(&mock.uri()).with_overrides(overrides::OverrideStore::for_transport(
-            overrides::Transport::Http(crate::inbound_auth::HttpAuthMode::Oauth),
-        ));
+    let server = test_server(&mock.uri()).with_overrides(overrides::OverrideStore::for_transport(
+        overrides::Transport::Http(crate::inbound_auth::HttpAuthMode::Oauth),
+    ));
 
     let out = server
         .update_entry_metadata(Parameters(UpdateEntryMetadataArgs {
@@ -7877,9 +7882,7 @@ fn bibtex_counts(bib: &str, style: &str) -> Option<(usize, usize)> {
 fn bibtex_summary(log: &str, kind: &str) -> usize {
     for line in log.lines() {
         let lower = line.to_ascii_lowercase();
-        if !(lower.contains("there was") || lower.contains("there were"))
-            || !lower.contains(kind)
-        {
+        if !(lower.contains("there was") || lower.contains("there were")) || !lower.contains(kind) {
             continue;
         }
         if let Some(count) = lower
@@ -8480,10 +8483,9 @@ impl reqwest::dns::Resolve for RecordingDns {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             let addr = std::net::SocketAddr::new(ip, 0);
             return Box::pin(async move {
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Box::new(std::iter::once(
-                    addr,
-                ))
-                    as reqwest::dns::Addrs)
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    Box::new(std::iter::once(addr)) as reqwest::dns::Addrs
+                )
             });
         }
         self.seen
@@ -8679,4 +8681,429 @@ async fn local_provider_stubs_reach_incomplete_without_an_outside_request() {
             .all(|path| !path.starts_with("/dois/") && !path.starts_with("/records/")),
         "{paths:?}"
     );
+}
+
+#[tokio::test]
+async fn key_status_formats_scope_workspace_pin_and_per_key_cap() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "label": "alice",
+                "limit": 100000,
+                "limit_reset": "monthly",
+                "limit_remaining": 98800,
+                "usage": 1200,
+                "usage_daily": 510,
+                "usage_monthly": 1200,
+                "is_free_tier": false,
+                "wallet_calls": 250,
+                "scope": "collections_write",
+                "key_id": "k_lab_mcp",
+                "daily_cap": 200,
+                "daily_cap_remaining": 158,
+                "workspace_id": "ws_femtolab"
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let out = test_server(&mock.uri())
+        .key_status(Parameters(KeyStatusArgs {}))
+        .await;
+    assert!(out.contains("Account: alice (tier: paid)"), "{out}");
+    assert!(out.contains("k_lab_mcp"), "{out}");
+    assert!(out.contains("Scope: collections_write"), "{out}");
+    assert!(out.contains("Workspace pin: ws_femtolab"), "{out}");
+    assert!(out.contains("42/200 used (158 remaining)"), "{out}");
+    assert!(
+        out.contains("Account monthly allowance: 1200/100000 used (98800 remaining)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Account usage: 510 today, 1200 this month"),
+        "{out}"
+    );
+    assert!(out.contains("Wallet calls: 250"), "{out}");
+}
+
+#[tokio::test]
+async fn workspace_lifecycle_wire_formats_match_ttech_cite() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/workspaces"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "ws_femtolab",
+            "name": "FemtoLab Shared",
+            "seat_limit": 5
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "ws_femtolab",
+                "name": "FemtoLab Shared",
+                "my_role": "owner",
+                "member_count": 3,
+                "seat_limit": 5
+            }
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces/ws_femtolab"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "ws_femtolab",
+            "name": "FemtoLab Shared",
+            "description": "Shared group bibliography",
+            "owner": "alice",
+            "seat_limit": 5,
+            "members": [
+                { "username": "alice", "role": "owner" },
+                { "username": "bob", "role": "editor" }
+            ]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/workspaces/ws_femtolab/invites"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "ws-invite|tok123",
+            "invite_url": "https://ookcite.turtletech.us/workspaces/invite?token=ws-invite%7Ctok123",
+            "role": "editor"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/workspaces/invites/ws-invite%7Ctok123/accept"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "ws_femtolab",
+            "name": "FemtoLab Shared",
+            "seat_limit": 5,
+            "members": [
+                { "username": "alice", "role": "owner" },
+                { "username": "bob", "role": "editor" }
+            ]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/v1/workspaces/ws_femtolab/members/bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "ws_femtolab"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/workspaces/ws_femtolab/members/bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "removed": "bob"
+        })))
+        .mount(&mock)
+        .await;
+
+    let srv = test_server(&mock.uri());
+
+    let created = srv
+        .create_workspace(Parameters(CreateWorkspaceArgs {
+            name: "FemtoLab Shared".into(),
+            description: Some("Shared group bibliography".into()),
+        }))
+        .await;
+    assert!(
+        created.contains(
+            "Created shared workspace 'FemtoLab Shared' (id: ws_femtolab, seat_limit: 5)."
+        ),
+        "{created}"
+    );
+
+    let listed = srv.list_workspaces(Parameters(ListWorkspacesArgs {})).await;
+    assert!(
+        listed.contains("FemtoLab Shared (id: ws_femtolab, role: owner, seats: 3/5)"),
+        "{listed}"
+    );
+
+    let detail = srv
+        .get_workspace(Parameters(GetWorkspaceArgs {
+            workspace_id: Some("ws_femtolab".into()),
+        }))
+        .await;
+    assert!(detail.contains("seats: 2/5"), "{detail}");
+    assert!(detail.contains("- bob (editor)"), "{detail}");
+
+    let invited = srv
+        .invite_workspace_member(Parameters(InviteWorkspaceMemberArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            role: "editor".into(),
+            invitee: Some("bob".into()),
+            expires_in_hours: Some(168),
+        }))
+        .await;
+    assert!(invited.contains("Token: ws-invite|tok123"), "{invited}");
+    assert!(invited.contains("Invite URL: https://"), "{invited}");
+
+    let accepted = srv
+        .accept_workspace_invite(Parameters(AcceptWorkspaceInviteArgs {
+            token: "ws-invite|tok123".into(),
+        }))
+        .await;
+    assert!(
+        accepted.contains("Joined workspace 'FemtoLab Shared' (ws_femtolab; seats: 2/5)."),
+        "{accepted}"
+    );
+
+    let promoted = srv
+        .update_workspace_member_role(Parameters(WorkspaceMemberRoleArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            username: "bob".into(),
+            role: "admin".into(),
+        }))
+        .await;
+    assert!(
+        promoted.contains("Updated bob to role 'admin'"),
+        "{promoted}"
+    );
+
+    let removed = srv
+        .remove_workspace_member(Parameters(RemoveWorkspaceMemberArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            username: "bob".into(),
+        }))
+        .await;
+    assert!(
+        removed.contains("Removed bob from workspace ws_femtolab."),
+        "{removed}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_collections_handle_export_batch_add_and_409_conflict() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/workspaces/ws_femtolab/collections"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "col_optics",
+            "name": "Ultrafast Optics",
+            "updated_at": "2026-12-14T10:00:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces/ws_femtolab/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "col_optics",
+                "name": "Ultrafast Optics",
+                "entry_count": 12,
+                "updated_at": "2026-12-14T10:00:00Z"
+            }
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v1/workspaces/ws_femtolab/collections/col_optics/export.bib",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("@article{goswami2026,\n  title = {Femto},\n}\n"),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "doi": "10.1000/test",
+            "title": "Test Paper"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/workspaces/ws_femtolab/collections/col_optics/entries/batch",
+        ))
+        .and(wiremock::matchers::header(
+            "If-Match",
+            "\"2026-12-14T10:00:00Z\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "added": 1,
+            "duplicates_skipped": 0,
+            "total": 13,
+            "updated_at": "2026-12-14T10:05:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/workspaces/ws_femtolab/collections/col_optics/entries/batch",
+        ))
+        .and(wiremock::matchers::header("If-Match", "\"stale-ts\""))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "collection_conflict",
+            "message": "Collection was modified by another lab member"
+        })))
+        .mount(&mock)
+        .await;
+
+    let srv = test_server(&mock.uri());
+
+    let created = srv
+        .create_workspace_collection(Parameters(WorkspaceCreateCollectionArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            name: "Ultrafast Optics".into(),
+            description: Some("Lab collection".into()),
+        }))
+        .await;
+    assert!(
+        created.contains(
+            "Created workspace collection 'Ultrafast Optics' in ws_femtolab (id: col_optics, updated_at: 2026-12-14T10:00:00Z)."
+        ),
+        "{created}"
+    );
+
+    let cols = srv
+        .list_workspace_collections(Parameters(WorkspaceCollectionsArgs {
+            workspace_id: Some("ws_femtolab".into()),
+        }))
+        .await;
+    assert!(
+        cols.contains(
+            "Ultrafast Optics (id: col_optics, entries: 12, updated_at: 2026-12-14T10:00:00Z)"
+        ),
+        "{cols}"
+    );
+
+    let bib = srv
+        .export_workspace_collection(Parameters(WorkspaceExportCollectionArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+        }))
+        .await;
+    assert!(bib.contains("@article{goswami2026"), "{bib}");
+
+    let ok = srv
+        .add_to_workspace_collection(Parameters(WorkspaceAddEntriesArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+            dois: vec!["10.1000/test".into()],
+            expected_updated_at: Some("2026-12-14T10:00:00Z".into()),
+        }))
+        .await;
+    assert!(
+        ok.contains("added 1, skipped 0 duplicates (total 13)"),
+        "{ok}"
+    );
+    assert!(ok.contains("New updated_at: 2026-12-14T10:05:00Z"), "{ok}");
+
+    let conflict = srv
+        .add_to_workspace_collection(Parameters(WorkspaceAddEntriesArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+            dois: vec!["10.1000/test".into()],
+            expected_updated_at: Some("stale-ts".into()),
+        }))
+        .await;
+    assert!(conflict.contains("Conflict (409)"), "{conflict}");
+    assert!(
+        conflict.contains("list_workspace_collections"),
+        "{conflict}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_path_segments_reject_dot_traversal_and_blank_inputs() {
+    let mock = MockServer::start().await;
+    let srv = test_server(&mock.uri());
+
+    let bad_wid = srv
+        .get_workspace(Parameters(GetWorkspaceArgs {
+            workspace_id: Some("..".into()),
+        }))
+        .await;
+    assert!(bad_wid.contains("dot path segment"), "{bad_wid}");
+
+    let bad_user = srv
+        .remove_workspace_member(Parameters(RemoveWorkspaceMemberArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            username: "..".into(),
+        }))
+        .await;
+    assert!(bad_user.contains("dot path segment"), "{bad_user}");
+
+    let bad_cid = srv
+        .export_workspace_collection(Parameters(WorkspaceExportCollectionArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "   ".into(),
+        }))
+        .await;
+    assert!(bad_cid.contains("collection_id is required"), "{bad_cid}");
+}
+
+#[tokio::test]
+async fn add_to_workspace_collection_propagates_auth_throttle_and_handles_blank_dois() {
+    let blank_mock = MockServer::start().await;
+    let blank_srv = test_server(&blank_mock.uri());
+    let blank = blank_srv
+        .add_to_workspace_collection(Parameters(WorkspaceAddEntriesArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+            dois: vec!["   ".into(), "\t".into()],
+            expected_updated_at: None,
+        }))
+        .await;
+    assert_eq!(blank, "No DOIs supplied.");
+
+    let auth_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "unauthorized",
+            "message": "Invalid API key"
+        })))
+        .mount(&auth_mock)
+        .await;
+    let unauth = test_server(&auth_mock.uri())
+        .add_to_workspace_collection(Parameters(WorkspaceAddEntriesArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+            dois: vec!["10.1000/test".into()],
+            expected_updated_at: None,
+        }))
+        .await;
+    assert!(
+        unauth.contains("Authentication required") || unauth.contains("Sign in is required"),
+        "{unauth}"
+    );
+
+    let limit_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "30")
+                .set_body_json(serde_json::json!({
+                    "error": "rate_limited",
+                    "message": "Daily cap reached"
+                })),
+        )
+        .mount(&limit_mock)
+        .await;
+    let throttled = test_server(&limit_mock.uri())
+        .add_to_workspace_collection(Parameters(WorkspaceAddEntriesArgs {
+            workspace_id: Some("ws_femtolab".into()),
+            collection_id: "col_optics".into(),
+            dois: vec!["10.1000/test".into()],
+            expected_updated_at: None,
+        }))
+        .await;
+    assert!(throttled.contains("RATE LIMITED"), "{throttled}");
+    let Some(report) = crate::http_error::upstream_failure_report(&throttled) else {
+        panic!("429 must promote to upstream failure: {throttled}");
+    };
+    assert_eq!(report.http_status, Some(429));
+    assert_eq!(report.retry_after.as_deref(), Some("30"));
 }

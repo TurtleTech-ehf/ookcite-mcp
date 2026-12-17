@@ -1,0 +1,44 @@
+name: "OokCite Bibliography Audit"
+description: "Audit manuscript BibTeX files for broken DOIs, retractions, withdrawals, expressions of concern, and invalid ISBN check digits."
+inputs:
+  bib-file:
+    description: "Path to the .bib bibliography file to audit"
+    required: true
+  api-key:
+    description: "Optional OokCite API key (OOKCITE_API_KEY) for higher quota"
+    required: false
+    default: ""
+  offline:
+    description: "Run offline syntax and ISO 2108 ISBN check-digit validation only"
+    required: false
+    default: "false"
+  fail-on-warning:
+    description: "Exit non-zero on CONCERN or MISMATCH findings in addition to RETRACTED/WITHDRAWN/BROKEN"
+    required: false
+    default: "false"
+  binary:
+    description: "Path to ookcite-mcp binary (defaults to ookcite-mcp on PATH)"
+    required: false
+    default: "ookcite-mcp"
+runs:
+  using: "composite"
+  steps:
+    - name: Run OokCite bibliography audit
+      shell: bash
+      env:
+        OOKCITE_API_KEY: ${{ inputs.api-key || env.OOKCITE_API_KEY }}
+        INPUT_BIB_FILE: ${{ inputs.bib-file }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FAIL_ON_WARNING: ${{ inputs.fail-on-warning }}
+        INPUT_BINARY: ${{ inputs.binary }}
+      run: |
+        set -euo pipefail
+        ARGS=("audit")
+        if [ "${INPUT_OFFLINE}" = "true" ]; then
+          ARGS+=("--offline")
+        fi
+        if [ "${INPUT_FAIL_ON_WARNING}" = "true" ]; then
+          ARGS+=("--fail-on-warning")
+        fi
+        ARGS+=("--" "${INPUT_BIB_FILE}")
+        "${INPUT_BINARY}" "${ARGS[@]}"
