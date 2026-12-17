@@ -625,17 +625,22 @@ fn brace_depth_returns_to_zero(value: &str) -> bool {
 /// Parse a `GET /api/v1/library/flags` JSON payload into normalized DOI keys
 /// checked by OokCite's local canonical corpus.
 ///
-/// Entries in `items` map to their parsed publisher notices. Entries in
-/// `clean` map to an empty notice list (unless already flagged in `items`).
-/// Anything in `unchecked` or unrecognized is omitted so the caller falls
-/// back to external registration and publisher checks.
+/// Entries in `items` map to their parsed publisher notices when at least one
+/// notice kind (or title retraction/withdrawal mark) is recognized; an item
+/// whose notice kinds are all unrecognized is omitted (and excluded from
+/// `clean`) so the caller falls back externally instead of marking it clean.
+/// Entries in `clean` map to an empty notice list (unless already flagged in
+/// `items`). Anything in `unchecked` or unrecognized is omitted so the caller
+/// falls back to external registration and publisher checks.
 pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>> {
     let mut out: HashMap<String, Vec<PublisherNotice>> = HashMap::new();
+    let mut seen_flagged: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(items) = body.get("items").and_then(Value::as_array) {
         for item in items {
             let Some(doi) = item.get("id").and_then(Value::as_str).and_then(clean_doi) else {
                 continue;
             };
+            seen_flagged.insert(doi.clone());
             let mut notices = Vec::new();
             if let Some(raw_notices) = item.get("notices").and_then(Value::as_array) {
                 for notice in raw_notices {
@@ -677,7 +682,10 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
             {
                 notices.push(title_notice(title_kind, "ookcite-corpus"));
             }
-            out.insert(doi, dedup_notices(notices));
+            let notices = dedup_notices(notices);
+            if !notices.is_empty() {
+                out.insert(doi, notices);
+            }
         }
     }
     if let Some(clean) = body.get("clean").and_then(Value::as_array) {
@@ -685,10 +693,36 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
             let Some(doi) = entry.as_str().and_then(clean_doi) else {
                 continue;
             };
-            out.entry(doi).or_default();
+            if !seen_flagged.contains(&doi) {
+                out.entry(doi).or_default();
+            }
         }
     }
     out
+}
+
+/// Assemble and deduplicate publisher and local-corpus notices for a resolved
+/// DOI, including title-prefix retraction/withdrawal marks when no external
+/// provider record was fetched.
+pub(crate) fn resolved_notices(
+    metadata: &Value,
+    provider: Option<&Value>,
+    corpus_notices: Option<&[PublisherNotice]>,
+) -> Vec<PublisherNotice> {
+    let mut notices = notices_from_provider(provider);
+    if let Some(local) = corpus_notices {
+        notices.extend(local.iter().cloned());
+        if provider.is_none() {
+            if let Some(kind) = metadata
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(title_mark)
+            {
+                notices.push(title_notice(kind, "ookcite-corpus"));
+            }
+        }
+    }
+    dedup_notices(notices)
 }
 
 pub fn notices_from_provider(provider: Option<&Value>) -> Vec<PublisherNotice> {
@@ -1071,20 +1105,7 @@ fn resolved_row(
     provider_error: Option<&str>,
     corpus_notices: Option<&[PublisherNotice]>,
 ) -> Row {
-    let mut notices = notices_from_provider(provider);
-    if let Some(local) = corpus_notices {
-        notices.extend(local.iter().cloned());
-        if provider.is_none() {
-            if let Some(kind) = metadata
-                .get("title")
-                .and_then(Value::as_str)
-                .and_then(title_mark)
-            {
-                notices.push(title_notice(kind, "ookcite-corpus"));
-            }
-        }
-    }
-    let notices = dedup_notices(notices);
+    let notices = resolved_notices(metadata, provider, corpus_notices);
     let verdict = claim_verdict(metadata, &entry.claim());
     let retraction_checked =
         (provider.is_some() && provider_error.is_none()) || corpus_notices.is_some();
@@ -1883,6 +1904,60 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("retraction unchecked"), "{report}");
+    }
+
+    #[test]
+    fn parse_library_flags_omits_unrecognized_items_and_never_marks_them_clean() {
+        let flags = parse_library_flags(&json!({
+            "items": [
+                {
+                    "id": "doi:10.1/unknown-only",
+                    "title": "Some Paper",
+                    "notices": [{"kind": "future-notice-kind", "doi": "10.1/n1"}]
+                },
+                {
+                    "id": "doi:10.1/mixed",
+                    "title": "Mixed Paper",
+                    "notices": [
+                        {"kind": "future-notice-kind", "doi": "10.1/n2"},
+                        {"kind": "expression-of-concern", "doi": "10.1/eoc", "date": "2025-02-01"}
+                    ]
+                }
+            ],
+            "clean": ["doi:10.1/unknown-only", "doi:10.1/genuinely-clean"],
+            "unchecked": []
+        }));
+        assert!(
+            !flags.contains_key("10.1/unknown-only"),
+            "item with only unrecognized notices must fall back externally, not be marked clean: {flags:?}"
+        );
+        assert_eq!(flags.get("10.1/genuinely-clean"), Some(&Vec::new()));
+        let mixed = flags.get("10.1/mixed").expect("recognized notice kept");
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].kind, NoticeKind::Concern);
+    }
+
+    #[test]
+    fn resolved_notices_detects_local_title_marks_and_deduplicates() {
+        let dup = PublisherNotice {
+            kind: NoticeKind::Retraction,
+            doi: Some("10.5555/ret-1".into()),
+            date: Some("2025-01-01".into()),
+            from_title: false,
+            source: "ookcite-corpus".into(),
+        };
+        let notices = resolved_notices(
+            &json!({"title": "RETRACTED: Bad Paper"}),
+            None,
+            Some(&[dup.clone(), dup]),
+        );
+        assert_eq!(notices.len(), 2);
+        assert!(notices
+            .iter()
+            .any(|n| n.from_title && n.kind == NoticeKind::Retraction));
+        assert!(notices
+            .iter()
+            .any(|n| !n.from_title && n.doi.as_deref() == Some("10.5555/ret-1")));
     }
 
     #[test]

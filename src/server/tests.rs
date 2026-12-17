@@ -5577,6 +5577,140 @@ async fn inspect_doi_uses_local_library_flags_first_when_authenticated() {
 }
 
 #[tokio::test]
+async fn inspect_doi_normalizes_uppercase_and_preserves_local_notices_on_lookup_miss() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_case_preserve");
+    let mock = MockServer::start().await;
+    let raw = "10.1038/MIXED.Case";
+    let normalized = "10.1038/mixed.case";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/library/flags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{
+                "id": format!("doi:{normalized}"),
+                "title": "Mixed Case Paper",
+                "notices": [{
+                    "kind": "retraction",
+                    "doi": "10.5555/ret-mixed",
+                    "date": "2025-02-01"
+                }]
+            }],
+            "clean": [],
+            "unchecked": []
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Local lookup misses with 404; must NOT be called a second time on fallback.
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // External fallback confirms registration and returns clean Crossref metadata.
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/handles", normalized)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "responseCode": 1
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/works", normalized)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": {
+                "DOI": normalized,
+                "title": ["Mixed Case Paper"],
+                "type": "journal-article"
+            }
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let server = test_server(&mock.uri()).with_providers(mock.uri());
+    match server.inspect_doi(raw).await {
+        crate::bib_audit::DoiOutcome::Resolved {
+            provider,
+            corpus_notices,
+            ..
+        } => {
+            assert!(provider.is_some());
+            let notices = corpus_notices.expect("local retraction notice must survive fallback");
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].kind, crate::bib_audit::NoticeKind::Retraction);
+            assert_eq!(notices[0].doi.as_deref(), Some("10.5555/ret-mixed"));
+        }
+        other => panic!("expected Resolved with preserved local notices, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn inspect_doi_falls_back_when_library_flags_item_has_only_unknown_notice_kind() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_unknown_kind");
+    let mock = MockServer::start().await;
+    let doi = "10.1038/unknown.kind";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/library/flags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{
+                "id": format!("doi:{doi}"),
+                "title": "Future Notice Paper",
+                "notices": [{"kind": "future-notice-kind", "doi": "10.5555/future"}]
+            }],
+            "clean": [format!("doi:{doi}")],
+            "unchecked": []
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Must fall back externally rather than treating the unrecognized flag as clean.
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/handles", doi)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "responseCode": 1
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    mount_doi_lookup(&mock, doi, "Future Notice Paper", 2025).await;
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/works", doi)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": {
+                "DOI": doi,
+                "title": ["Future Notice Paper"],
+                "type": "journal-article"
+            }
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let server = test_server(&mock.uri()).with_providers(mock.uri());
+    match server.inspect_doi(doi).await {
+        crate::bib_audit::DoiOutcome::Resolved {
+            provider,
+            corpus_notices,
+            ..
+        } => {
+            assert!(provider.is_some(), "external provider must be consulted");
+            assert!(
+                corpus_notices.is_none(),
+                "unrecognized item must not be recorded as clean corpus_notices"
+            );
+        }
+        other => panic!("expected external Resolved fallback, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn test_verify_references_retries_transient_lookup_failure() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))

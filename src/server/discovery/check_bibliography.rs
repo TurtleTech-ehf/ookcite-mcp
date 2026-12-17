@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::batch_limits::read_only_concurrency;
 use crate::bib_audit::{
-    audit_quota_refusal, notices_from_provider, parse_bibtex, AuditQuota, BibEntry, DoiOutcome,
-    NoticeKind, PublisherNotice,
+    audit_quota_refusal, parse_bibtex, AuditQuota, BibEntry, DoiOutcome, NoticeKind,
+    PublisherNotice,
 };
 use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
@@ -240,6 +240,10 @@ pub(super) struct PreprintFacts {
     pub(super) published: Vec<String>,
     /// Which record said this entry is a preprint.
     pub(super) basis: &'static str,
+    /// True when the publisher record (Crossref/DataCite) was read to check
+    /// for a published-version relation; false when inferred from local
+    /// corpus metadata alone.
+    pub(super) publisher_checked: bool,
 }
 
 pub(super) fn preprint_facts(provider: &Value, doi: &str) -> Option<PreprintFacts> {
@@ -286,13 +290,55 @@ pub(super) fn preprint_facts(provider: &Value, doi: &str) -> Option<PreprintFact
     published.sort();
     published.dedup();
     published.retain(|candidate| candidate != doi);
-    basis.map(|basis| PreprintFacts { published, basis })
+    basis.map(|basis| PreprintFacts {
+        published,
+        basis,
+        publisher_checked: true,
+    })
+}
+
+fn is_preprint_doi(doi: &str) -> bool {
+    let doi = doi.to_ascii_lowercase();
+    doi.starts_with("10.48550/arxiv.")
+        || doi
+            .strip_prefix("10.1101/")
+            .is_some_and(is_biorxiv_medrxiv_suffix)
+        || doi.starts_with("10.26434/")
+        || doi.starts_with("10.21203/rs.")
+        || doi.starts_with("10.31219/osf.io/")
+        || doi.starts_with("10.20944/preprints")
+}
+
+fn is_biorxiv_medrxiv_suffix(suffix: &str) -> bool {
+    if suffix.len() >= 6 && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let mut parts = suffix.split('.');
+    let (Some(year), Some(month), Some(day), Some(article), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    year.len() == 4
+        && month.len() == 2
+        && day.len() == 2
+        && article.len() >= 6
+        && [year, month, day, article]
+            .into_iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 pub(super) fn preprint_facts_from_metadata(metadata: &Value, doi: &str) -> Option<PreprintFacts> {
+    let doi = crate::bib_audit::clean_doi(doi).unwrap_or_else(|| doi.to_ascii_lowercase());
+    let mut published = Vec::new();
     let mut basis = None;
     let entry_type = metadata["entry_type"]
         .as_str()
+        .or_else(|| metadata["entry_type"].get("Other").and_then(Value::as_str))
         .or_else(|| metadata["type"].as_str())
         .unwrap_or("");
     if entry_type.eq_ignore_ascii_case("posted-content")
@@ -300,12 +346,72 @@ pub(super) fn preprint_facts_from_metadata(metadata: &Value, doi: &str) -> Optio
     {
         basis = Some("OokCite corpus entry type preprint");
     }
+    if let Some(alt_ids) = metadata.get("alternative_ids").and_then(Value::as_array) {
+        let matched_preprint_alias = alt_ids.iter().any(|item| {
+            item.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("preprint"))
+                && item
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .and_then(crate::bib_audit::clean_doi)
+                    .is_some_and(|val| val == doi)
+        });
+        if matched_preprint_alias {
+            basis = basis.or(Some("OokCite corpus preprint alias"));
+        }
+    }
+    if let Some(found) = metadata
+        .get("published_doi")
+        .and_then(Value::as_str)
+        .and_then(crate::bib_audit::clean_doi)
+    {
+        if found != doi && !is_preprint_doi(&found) {
+            basis = basis.or(Some("OokCite corpus published_doi"));
+            published.push(found);
+        }
+    }
     if basis.is_none() && doi.starts_with("10.48550/arxiv.") {
         basis = Some("arXiv DOI prefix");
+    } else if basis.is_none() && is_preprint_doi(&doi) {
+        basis = Some("preprint DOI prefix");
     }
+    if basis.is_some() {
+        if let Some(canonical) = metadata
+            .get("doi")
+            .and_then(Value::as_str)
+            .and_then(crate::bib_audit::clean_doi)
+        {
+            if canonical != doi && !is_preprint_doi(&canonical) {
+                published.push(canonical);
+            }
+        }
+        if let Some(alt_ids) = metadata.get("alternative_ids").and_then(Value::as_array) {
+            for item in alt_ids {
+                if item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("doi"))
+                {
+                    if let Some(found) = item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .and_then(crate::bib_audit::clean_doi)
+                    {
+                        if found != doi && !is_preprint_doi(&found) {
+                            published.push(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    published.sort();
+    published.dedup();
     basis.map(|basis| PreprintFacts {
-        published: Vec::new(),
+        published,
         basis,
+        publisher_checked: false,
     })
 }
 
@@ -346,10 +452,11 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
                 (_, Some(error), _) => Some(first_line(error)),
                 (None, None, None) => Some("no Crossref or DataCite record was read".to_string()),
             };
-            let mut notices = notices_from_provider(provider.as_ref());
-            if let Some(local) = corpus_notices {
-                notices.extend(local.iter().cloned());
-            }
+            let notices = crate::bib_audit::resolved_notices(
+                metadata,
+                provider.as_ref(),
+                corpus_notices.as_deref(),
+            );
             DoiState::Read(DoiFacts {
                 notices,
                 preprint: provider
@@ -550,10 +657,13 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
             if let Some(preprint) = &facts.preprint {
                 match preprint.published.as_slice() {
                     [] => {
-                        row.notes.push(format!(
-                            "preprint ({}); the publisher records no published version",
-                            preprint.basis
-                        ));
+                        let suffix = if preprint.publisher_checked {
+                            "the publisher records no published version"
+                        } else {
+                            "publisher record was not read for a published version"
+                        };
+                        row.notes
+                            .push(format!("preprint ({}); {suffix}", preprint.basis));
                         if row.status == Status::Ok {
                             row.status = Status::Preprint;
                         }
@@ -930,7 +1040,9 @@ impl Server {
             .into_iter()
             .map(|doi| {
                 let server = self.clone();
-                let local_notices = local_flags.remove(&doi);
+                let local_notices = crate::bib_audit::clean_doi(&doi)
+                    .and_then(|key| local_flags.remove(&key))
+                    .or_else(|| local_flags.remove(&doi));
                 async move {
                     let outcome = server
                         .inspect_doi_with_local_flags(&doi, local_notices)
@@ -2218,6 +2330,7 @@ mod tests {
                 Some(PreprintFacts {
                     published: vec!["10.5555/pub.2021".into()],
                     basis: "Crossref type posted-content",
+                    publisher_checked: true,
                 }),
             ),
         );
@@ -2228,6 +2341,7 @@ mod tests {
                 Some(PreprintFacts {
                     published: vec!["10.5555/pub.2022".into()],
                     basis: "DataCite resource type Preprint",
+                    publisher_checked: true,
                 }),
             ),
         );
@@ -2244,8 +2358,15 @@ mod tests {
         let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_check_local_first");
         let mock = MockServer::start().await;
         let clean = "10.5555/clean.local";
+        let published = "10.5555/published.version";
         let retracted = "10.5555/retracted.local";
+        let title_retracted = "10.5555/title.retracted.local";
+        let title_withdrawn = "10.5555/title.withdrawn.local";
         let arxiv = "10.48550/arxiv.2401.00001";
+        let upgraded = "10.48550/arxiv.2401.00002";
+        let biorxiv = "10.1101/2024.01.01.123456";
+        let csh_journal = "10.1101/gr.123456.111";
+        let other_preprint = "10.5555/other.preprint";
         let unchecked = "10.9999/unchecked.local";
 
         Mock::given(method("GET"))
@@ -2272,21 +2393,117 @@ mod tests {
                         "date": "2025-01-10"
                     }]
                 }],
-                "clean": [format!("doi:{clean}"), format!("doi:{arxiv}")],
+                "clean": [
+                    format!("doi:{clean}"),
+                    format!("doi:{published}"),
+                    format!("doi:{title_retracted}"),
+                    format!("doi:{title_withdrawn}"),
+                    format!("doi:{arxiv}"),
+                    format!("doi:{upgraded}"),
+                    format!("doi:{biorxiv}"),
+                    format!("doi:{csh_journal}"),
+                    format!("doi:{other_preprint}")
+                ],
                 "unchecked": [format!("doi:{unchecked}")]
             })))
             .expect(1)
             .mount(&mock)
             .await;
 
-        for doi in [clean, retracted, arxiv] {
+        let local_records: [(&str, serde_json::Value); 10] = [
+            (
+                clean,
+                json!({
+                    "doi": clean,
+                    "entry_type": "Article",
+                    "title": "Record for 10.5555/clean.local"
+                }),
+            ),
+            (
+                published,
+                json!({
+                    "doi": published,
+                    "entry_type": "Article",
+                    "title": "Published journal version",
+                    "alternative_ids": [
+                        {"kind": "preprint", "value": format!("doi:{upgraded}")}
+                    ]
+                }),
+            ),
+            (
+                retracted,
+                json!({
+                    "doi": retracted,
+                    "entry_type": "Article",
+                    "title": "Record for 10.5555/retracted.local"
+                }),
+            ),
+            (
+                title_retracted,
+                json!({
+                    "doi": title_retracted,
+                    "entry_type": "Article",
+                    "title": "RETRACTED: Title-marked local paper"
+                }),
+            ),
+            (
+                title_withdrawn,
+                json!({
+                    "doi": title_withdrawn,
+                    "entry_type": "Article",
+                    "title": "WITHDRAWN: Withdrawn local paper"
+                }),
+            ),
+            (
+                arxiv,
+                json!({
+                    "doi": arxiv,
+                    "entry_type": "Article",
+                    "title": "Record for 10.48550/arxiv.2401.00001"
+                }),
+            ),
+            (
+                upgraded,
+                json!({
+                    "doi": published,
+                    "entry_type": "Article",
+                    "title": "Published journal version",
+                    "alternative_ids": [
+                        {"kind": "preprint", "value": format!("doi:{upgraded}")}
+                    ]
+                }),
+            ),
+            (
+                biorxiv,
+                json!({
+                    "doi": biorxiv,
+                    "entry_type": "Article",
+                    "title": "BioRxiv posted-content serialized as Article"
+                }),
+            ),
+            (
+                csh_journal,
+                json!({
+                    "doi": csh_journal,
+                    "entry_type": "Article",
+                    "title": "Genome Research non-preprint under 10.1101"
+                }),
+            ),
+            (
+                other_preprint,
+                json!({
+                    "doi": other_preprint,
+                    "entry_type": {"Other": "preprint"},
+                    "title": "Externally tagged EntryType::Other preprint"
+                }),
+            ),
+        ];
+
+        for (doi, body) in local_records {
             Mock::given(method("POST"))
                 .and(path("/api/v1/lookup/doi"))
                 .and(body_string_contains(doi))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "doi": doi,
-                    "title": format!("Record for {doi}")
-                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
                 .expect(1)
                 .mount(&mock)
                 .await;
@@ -2320,8 +2537,15 @@ mod tests {
 
         let bib = format!(
             "@article{{ok, title={{Clean}}, doi={{{clean}}}}}\n\
+             @article{{pub, title={{Published Version}}, doi={{{published}}}}}\n\
              @article{{bad, title={{Pulled}}, doi={{{retracted}}}}}\n\
+             @article{{tret, title={{Title Retracted}}, doi={{{title_retracted}}}}}\n\
+             @article{{twith, title={{Title Withdrawn}}, doi={{{title_withdrawn}}}}}\n\
              @misc{{pre, title={{Preprint}}, doi={{{arxiv}}}}}\n\
+             @misc{{upg, title={{Upgraded Preprint}}, doi={{{upgraded}}}}}\n\
+             @misc{{bio, title={{BioRxiv Preprint}}, doi={{{biorxiv}}}}}\n\
+             @article{{csh, title={{Genome Research}}, doi={{{csh_journal}}}}}\n\
+             @misc{{oth, title={{Tagged Preprint}}, doi={{{other_preprint}}}}}\n\
              @article{{ghost, title={{Missing}}, doi={{{unchecked}}}}}"
         );
         let text = server(&mock)
@@ -2329,6 +2553,10 @@ mod tests {
             .await;
 
         assert!(text.contains("[ok] OK doi:10.5555/clean.local"), "{text}");
+        assert!(
+            text.contains("[pub] OK doi:10.5555/published.version"),
+            "published article carrying preprint alt-id must stay OK:\n{text}"
+        );
         assert!(
             text.contains("[bad] RETRACTED doi:10.5555/retracted.local"),
             "{text}"
@@ -2338,12 +2566,125 @@ mod tests {
             "{text}"
         );
         assert!(
+            text.contains("[tret] RETRACTED doi:10.5555/title.retracted.local"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[twith] WITHDRAWN doi:10.5555/title.withdrawn.local"),
+            "{text}"
+        );
+        assert!(
             text.contains("[pre] PREPRINT doi:10.48550/arxiv.2401.00001"),
+            "{text}"
+        );
+        assert!(
+            text.contains("publisher record was not read for a published version"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("the publisher records no published version"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[upg] UPGRADE doi:10.48550/arxiv.2401.00002"),
+            "{text}"
+        );
+        assert!(
+            text.contains("published version doi:10.5555/published.version"),
+            "{text}"
+        );
+        assert!(
+            text.contains("preprint doi:10.48550/arxiv.2401.00002 and its published version doi:10.5555/published.version"),
+            "preprint and published entries must be grouped as duplicates:\n{text}"
+        );
+        assert!(
+            text.contains("[bio] PREPRINT doi:10.1101/2024.01.01.123456"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[csh] OK doi:10.1101/gr.123456.111"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[oth] PREPRINT doi:10.5555/other.preprint"),
             "{text}"
         );
         assert!(
             text.contains("[ghost] BROKEN doi:10.9999/unchecked.local"),
             "{text}"
+        );
+        assert!(!text.contains("UNCHECKED"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn check_bibliography_falls_back_externally_when_library_flags_fails() {
+        let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_check_flags_503");
+        let mock = MockServer::start().await;
+        let doi = "10.5555/fallback.paper";
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "authenticated": true,
+                "plan": "academic",
+                "lookups_remaining": 500,
+                "lookups_limit": 500
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/library/flags"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("service unavailable"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/handles/{}", enc(doi))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/lookup/doi"))
+            .and(body_string_contains(doi))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "doi": doi,
+                "title": "Fallback Paper"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/works/{}", enc(doi))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "DOI": doi,
+                    "title": ["Fallback Paper"],
+                    "type": "journal-article",
+                    "update-to": [{
+                        "type": "retraction",
+                        "DOI": "10.5555/fallback.ret",
+                        "updated": {"date-parts": [[2025, 3, 15]]}
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let bib = format!("@article{{fb, title={{Fallback Paper}}, doi={{{doi}}}}}");
+        let text = server(&mock)
+            .check_bibliography(Parameters(args(&bib)))
+            .await;
+
+        assert!(
+            text.contains("[fb] RETRACTED doi:10.5555/fallback.paper"),
+            "503 on library/flags must fall back to Crossref and catch retraction:\n{text}"
         );
         assert!(!text.contains("UNCHECKED"), "{text}");
     }
