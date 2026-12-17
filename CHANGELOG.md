@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.2 - 2026-12-17
+#### Bugfixes
+- (**audit**) preserve title marks, preprint upgrades, and normalized DOI keys on local corpus hits - (4ee2d78) - Rohit Goswami
+#### Maintenance
+- (**merge**) integrate fix/ro6y-review-defects into develop - (7a4fa94) - Rohit Goswami
+- (**release**) merge develop for v0.8.2 - (11e2af0) - Rohit Goswami
+
+- - -
+
 ## v0.8.1 - 2026-12-17
 #### Bugfixes
 - (**audit**) prefer local corpus library flags in inspect_doi and check_bibliography - (fef8547) - Rohit Goswami
