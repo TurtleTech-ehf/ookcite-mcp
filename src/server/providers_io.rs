@@ -143,7 +143,9 @@ pub(crate) fn transport_cause(error: &reqwest::Error) -> String {
 }
 
 /// Read a provider body until it ends or it passes [`PROVIDER_BODY_LIMIT`].
-pub(super) async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, ProviderRead> {
+pub(super) async fn read_capped_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, ProviderRead> {
     let mut buf = Vec::new();
     loop {
         let next = response

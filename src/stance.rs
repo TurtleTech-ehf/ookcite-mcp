@@ -103,7 +103,8 @@ mod tests {
             CitationStance::Supporting
         );
         assert_eq!(
-            classify_citation_stance("Contrary to Doe (2022), no barrier lowering was observed.").stance,
+            classify_citation_stance("Contrary to Doe (2022), no barrier lowering was observed.")
+                .stance,
             CitationStance::Contrasting
         );
         assert_eq!(

@@ -63,8 +63,14 @@ fn public_quota_claims_match_the_runtime_contract() {
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(declared_u32(constants, "ANON_DAILY_LOOKUPS"), ANON_DAILY_LOOKUPS);
-    assert_eq!(declared_u32(constants, "FREE_DAILY_LOOKUPS"), FREE_DAILY_LOOKUPS);
+    assert_eq!(
+        declared_u32(constants, "ANON_DAILY_LOOKUPS"),
+        ANON_DAILY_LOOKUPS
+    );
+    assert_eq!(
+        declared_u32(constants, "FREE_DAILY_LOOKUPS"),
+        FREE_DAILY_LOOKUPS
+    );
     for plan in PUBLIC_PLANS {
         assert_eq!(plan_row(plan.tier), plan.cells());
     }

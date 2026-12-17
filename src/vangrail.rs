@@ -137,6 +137,9 @@ mod tests {
         assert_eq!(out.status, RailStatus::Blocked);
         assert!(out.certain);
         assert!(out.sanitized.contains("blocked by vangrail"));
-        assert!(out.findings.iter().any(|f| f.contains("instruction_override")));
+        assert!(out
+            .findings
+            .iter()
+            .any(|f| f.contains("instruction_override")));
     }
 }
