@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://ookcite.turtletech.us",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@turtletech/ookcite-mcp",
-      "version": "0.7.2",
+      "version": "0.8.0",
       "transport": {
         "type": "stdio"
       },

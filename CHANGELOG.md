@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.0 - 2026-12-17
+#### Features
+- (**mcp**) add shared workspace tools, key status, ISBN audit, and CI action - (07426d1) - Rohit Goswami
+#### Continuous Integration
+- (**workflows**) declare explicit read-only top-level permissions in ci.yml - (aed62ca) - Rohit Goswami
+
+- - -
 ## v0.7.2 - 2026-12-17
 #### Bugfixes
 - (**deps**) refresh Cargo.lock for jsonwebtoken 11 - (45f7c18) - Rohit Goswami

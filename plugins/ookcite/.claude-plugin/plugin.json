@@ -1,7 +1,7 @@
 {
   "name": "ookcite",
   "displayName": "OokCite",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Verify DOIs and ISBNs, format bibliographies in CSL styles, and keep a citation collection. Returns citation metadata only, not PDFs or full text.",
   "author": {
     "name": "TurtleTech ehf",
