@@ -452,14 +452,24 @@ impl Server {
         checked
     }
 
-    /// Registration, one OokCite lookup, and one publisher record.
+    /// Inspect one DOI using OokCite's local canonical corpus first when an
+    /// API key is configured, falling back to `doi.org` + Crossref/DataCite
+    /// only on local misses or unauthenticated calls.
     ///
     /// A 404 from OokCite is not by itself a broken DOI: the publisher record
     /// can still name the work and its retraction. A rate limit or a restart
     /// stops the entry. The process cache is not used, so a retraction read
     /// for this audit is not a metadata copy from an earlier tool call.
+    #[cfg(test)]
     async fn inspect_doi(&self, doi: &str) -> DoiOutcome {
-        self.inspect_doi_with_local_flags(doi, None).await
+        let local_notices = if inbound_auth::has_api_key() {
+            self.fetch_local_corpus_flags(&[doi.to_string()])
+                .await
+                .remove(doi)
+        } else {
+            None
+        };
+        self.inspect_doi_with_local_flags(doi, local_notices).await
     }
 
     /// Inspect a DOI using OokCite's local canonical corpus first when

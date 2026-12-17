@@ -5503,6 +5503,80 @@ async fn audit_bibliography_falls_back_cleanly_when_library_flags_is_unavailable
 }
 
 #[tokio::test]
+async fn inspect_doi_uses_local_library_flags_first_when_authenticated() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_local_first");
+    let mock = MockServer::start().await;
+    let clean = "10.1038/187493a0";
+    let missing = "10.9999/not-in-local-inspect";
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/library/flags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [],
+            "clean": [format!("doi:{clean}")],
+            "unchecked": [format!("doi:{missing}")]
+        })))
+        .expect(2)
+        .mount(&mock)
+        .await;
+
+    // Local hit must NEVER call doi.org, Crossref, or DataCite.
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/handles", clean)))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/works", clean)))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/dois", clean)))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    mount_doi_lookup(&mock, clean, "Stimulated Optical Radiation in Ruby", 1960).await;
+
+    // Local miss falls back to doi.org handles check.
+    Mock::given(method("GET"))
+        .and(path(doi_http_path("/handles", missing)))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "responseCode": 100
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let server = test_server(&mock.uri()).with_providers(mock.uri());
+    let local_hit = server.inspect_doi(clean).await;
+    match local_hit {
+        crate::bib_audit::DoiOutcome::Resolved {
+            provider,
+            provider_error,
+            corpus_notices,
+            ..
+        } => {
+            assert!(provider.is_none());
+            assert!(provider_error.is_none());
+            assert_eq!(corpus_notices, Some(Vec::new()));
+        }
+        other => panic!("expected local Resolved outcome, got {other:?}"),
+    }
+
+    let miss = server.inspect_doi(missing).await;
+    match miss {
+        crate::bib_audit::DoiOutcome::Broken(reason) => {
+            assert_eq!(reason, crate::bib_audit::BROKEN_NOT_REGISTERED);
+        }
+        other => panic!("expected Broken fallback outcome, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn test_verify_references_retries_transient_lookup_failure() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))

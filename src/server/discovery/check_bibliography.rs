@@ -289,6 +289,26 @@ pub(super) fn preprint_facts(provider: &Value, doi: &str) -> Option<PreprintFact
     basis.map(|basis| PreprintFacts { published, basis })
 }
 
+pub(super) fn preprint_facts_from_metadata(metadata: &Value, doi: &str) -> Option<PreprintFacts> {
+    let mut basis = None;
+    let entry_type = metadata["entry_type"]
+        .as_str()
+        .or_else(|| metadata["type"].as_str())
+        .unwrap_or("");
+    if entry_type.eq_ignore_ascii_case("posted-content")
+        || entry_type.eq_ignore_ascii_case("preprint")
+    {
+        basis = Some("OokCite corpus entry type preprint");
+    }
+    if basis.is_none() && doi.starts_with("10.48550/arxiv.") {
+        basis = Some("arXiv DOI prefix");
+    }
+    basis.map(|basis| PreprintFacts {
+        published: Vec::new(),
+        basis,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DoiFacts {
     pub(super) notices: Vec<PublisherNotice>,
@@ -310,10 +330,10 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
         DoiOutcome::Broken(reason) => DoiState::Broken(reason.clone()),
         DoiOutcome::Upstream(error) => DoiState::Upstream(first_line(error)),
         DoiOutcome::Resolved {
+            metadata,
             provider,
             provider_error,
             corpus_notices,
-            ..
         } => {
             if let Some(error) = provider_error
                 .as_deref()
@@ -334,7 +354,8 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
                 notices,
                 preprint: provider
                     .as_ref()
-                    .and_then(|record| preprint_facts(record, doi)),
+                    .and_then(|record| preprint_facts(record, doi))
+                    .or_else(|| preprint_facts_from_metadata(metadata, doi)),
                 unread,
             })
         }
@@ -892,12 +913,28 @@ impl Server {
                 }
             }
         }
+        let flag_chunks =
+            u32::try_from(unique.len().div_ceil(Self::LIBRARY_FLAGS_BATCH_CAP)).unwrap_or(u32::MAX);
+        let mut local_flags = if access.has_key
+            && access.checked
+            && !unique.is_empty()
+            && access
+                .remaining
+                .is_none_or(|rem| rem >= metered.saturating_add(flag_chunks))
+        {
+            self.fetch_local_corpus_flags(&unique).await
+        } else {
+            HashMap::new()
+        };
         let inspections: Vec<_> = unique
             .into_iter()
             .map(|doi| {
                 let server = self.clone();
+                let local_notices = local_flags.remove(&doi);
                 async move {
-                    let outcome = server.inspect_doi(&doi).await;
+                    let outcome = server
+                        .inspect_doi_with_local_flags(&doi, local_notices)
+                        .await;
                     (doi, outcome)
                 }
             })
@@ -2199,5 +2236,115 @@ mod tests {
             readme.contains(&output),
             "README transcript for check_bibliography is stale; it should contain:\n{output}"
         );
+    }
+
+    #[tokio::test]
+    async fn check_bibliography_uses_local_library_flags_first_without_calling_external_providers()
+    {
+        let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_check_local_first");
+        let mock = MockServer::start().await;
+        let clean = "10.5555/clean.local";
+        let retracted = "10.5555/retracted.local";
+        let arxiv = "10.48550/arxiv.2401.00001";
+        let unchecked = "10.9999/unchecked.local";
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "authenticated": true,
+                "plan": "academic",
+                "lookups_remaining": 500,
+                "lookups_limit": 500
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/library/flags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{
+                    "id": format!("doi:{retracted}"),
+                    "title": "A locally retracted paper",
+                    "notices": [{
+                        "kind": "retraction",
+                        "doi": "10.5555/ret-notice",
+                        "date": "2025-01-10"
+                    }]
+                }],
+                "clean": [format!("doi:{clean}"), format!("doi:{arxiv}")],
+                "unchecked": [format!("doi:{unchecked}")]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        for doi in [clean, retracted, arxiv] {
+            Mock::given(method("POST"))
+                .and(path("/api/v1/lookup/doi"))
+                .and(body_string_contains(doi))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "doi": doi,
+                    "title": format!("Record for {doi}")
+                })))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/handles/{}", enc(doi))))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/works/{}", enc(doi))))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/dois/{}", enc(doi))))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&mock)
+                .await;
+        }
+
+        // Only the unchecked DOI falls back to doi.org handles check.
+        Mock::given(method("GET"))
+            .and(path(format!("/handles/{}", enc(unchecked))))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"responseCode": 100})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let bib = format!(
+            "@article{{ok, title={{Clean}}, doi={{{clean}}}}}\n\
+             @article{{bad, title={{Pulled}}, doi={{{retracted}}}}}\n\
+             @misc{{pre, title={{Preprint}}, doi={{{arxiv}}}}}\n\
+             @article{{ghost, title={{Missing}}, doi={{{unchecked}}}}}"
+        );
+        let text = server(&mock)
+            .check_bibliography(Parameters(args(&bib)))
+            .await;
+
+        assert!(text.contains("[ok] OK doi:10.5555/clean.local"), "{text}");
+        assert!(
+            text.contains("[bad] RETRACTED doi:10.5555/retracted.local"),
+            "{text}"
+        );
+        assert!(
+            text.contains("retracted by doi:10.5555/ret-notice on 2025-01-10"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[pre] PREPRINT doi:10.48550/arxiv.2401.00001"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[ghost] BROKEN doi:10.9999/unchecked.local"),
+            "{text}"
+        );
+        assert!(!text.contains("UNCHECKED"), "{text}");
     }
 }
