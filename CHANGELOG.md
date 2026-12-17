@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.1 - 2026-12-17
+#### Bugfixes
+- (**audit**) prefer local corpus library flags in inspect_doi and check_bibliography - (fef8547) - Rohit Goswami
+#### Style
+- apply rustfmt across providers_io, stance, vangrail, and quota contract tests - (4dda5e7) - Rohit Goswami
+
+- - -
 ## v0.8.0 - 2026-12-17
 #### Features
 - (**mcp**) add shared workspace tools, key status, ISBN audit, and CI action - (07426d1) - Rohit Goswami
