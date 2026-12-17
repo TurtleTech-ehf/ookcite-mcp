@@ -433,8 +433,12 @@ impl Server {
         for chunk in dois.chunks(Self::LIBRARY_FLAGS_BATCH_CAP) {
             let query: Vec<(&str, String)> = chunk
                 .iter()
+                .filter_map(|doi| crate::bib_audit::clean_doi(doi))
                 .map(|doi| ("id", format!("doi:{doi}")))
                 .collect();
+            if query.is_empty() {
+                continue;
+            }
             let resp = match self
                 .request(endpoints::LIBRARY_FLAGS, &[])
                 .query(&query)
@@ -462,14 +466,15 @@ impl Server {
     /// for this audit is not a metadata copy from an earlier tool call.
     #[cfg(test)]
     async fn inspect_doi(&self, doi: &str) -> DoiOutcome {
+        let key = crate::bib_audit::clean_doi(doi).unwrap_or_else(|| doi.to_ascii_lowercase());
         let local_notices = if inbound_auth::has_api_key() {
-            self.fetch_local_corpus_flags(&[doi.to_string()])
+            self.fetch_local_corpus_flags(std::slice::from_ref(&key))
                 .await
-                .remove(doi)
+                .remove(&key)
         } else {
             None
         };
-        self.inspect_doi_with_local_flags(doi, local_notices).await
+        self.inspect_doi_with_local_flags(&key, local_notices).await
     }
 
     /// Inspect a DOI using OokCite's local canonical corpus first when
@@ -478,32 +483,36 @@ impl Server {
     /// When the local corpus confirms both notice status and canonical
     /// metadata via `/api/v1/lookup/doi`, external calls to `doi.org`,
     /// Crossref, and DataCite are skipped entirely. Any corpus miss falls
-    /// back to the external registration + publisher path.
+    /// back to the external registration + publisher path without repeating
+    /// `/api/v1/lookup/doi` or discarding already-confirmed local notices.
     async fn inspect_doi_with_local_flags(
         &self,
         doi: &str,
         local_notices: Option<Vec<crate::bib_audit::PublisherNotice>>,
     ) -> DoiOutcome {
-        if let Some(notices) = local_notices {
+        let mut pre_lookup_miss = false;
+        if let Some(notices) = local_notices.as_ref() {
             let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
             match lookup {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(metadata) = resp.json::<serde_json::Value>().await {
-                        if metadata.is_object() {
+                        if metadata.as_object().is_some_and(|obj| !obj.is_empty()) {
                             return DoiOutcome::Resolved {
                                 metadata,
                                 provider: None,
                                 provider_error: None,
-                                corpus_notices: Some(notices),
+                                corpus_notices: Some(notices.clone()),
                             };
                         }
                     }
+                    pre_lookup_miss = true;
                 }
                 Ok(resp) => {
                     let failure = classify_lookup_doi_failure(resp, doi).await;
                     if upstream_failure_report(&failure).is_some() {
                         return DoiOutcome::Upstream(failure);
                     }
+                    pre_lookup_miss = true;
                 }
                 Err(error) => {
                     return DoiOutcome::Upstream(format!(
@@ -528,23 +537,27 @@ impl Server {
                 Ok(true) => {}
             }
         }
-        let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
-        let metadata = match lookup {
-            Ok(resp) if resp.status().is_success() => {
-                resp.json::<serde_json::Value>().await.unwrap_or_default()
-            }
-            Ok(resp) => {
-                let failure = classify_lookup_doi_failure(resp, doi).await;
-                if upstream_failure_report(&failure).is_some() {
-                    return DoiOutcome::Upstream(failure);
+        let metadata = if pre_lookup_miss {
+            serde_json::Value::Null
+        } else {
+            let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
+            match lookup {
+                Ok(resp) if resp.status().is_success() => {
+                    resp.json::<serde_json::Value>().await.unwrap_or_default()
                 }
-                serde_json::Value::Null
-            }
-            Err(error) => {
-                return DoiOutcome::Upstream(format!(
-                    "ERROR {doi} : {}",
-                    policy::scrub_error(&error)
-                ))
+                Ok(resp) => {
+                    let failure = classify_lookup_doi_failure(resp, doi).await;
+                    if upstream_failure_report(&failure).is_some() {
+                        return DoiOutcome::Upstream(failure);
+                    }
+                    serde_json::Value::Null
+                }
+                Err(error) => {
+                    return DoiOutcome::Upstream(format!(
+                        "ERROR {doi} : {}",
+                        policy::scrub_error(&error)
+                    ))
+                }
             }
         };
         let (provider, provider_error) = match self.provider_record(doi).await {
@@ -568,7 +581,7 @@ impl Server {
             metadata,
             provider,
             provider_error,
-            corpus_notices: None,
+            corpus_notices: local_notices,
         }
     }
 
@@ -2016,7 +2029,9 @@ impl Server {
             .into_iter()
             .map(|doi| {
                 let server = self.clone();
-                let local_notices = local_flags.remove(&doi);
+                let local_notices = crate::bib_audit::clean_doi(&doi)
+                    .and_then(|key| local_flags.remove(&key))
+                    .or_else(|| local_flags.remove(&doi));
                 async move {
                     let outcome = server
                         .inspect_doi_with_local_flags(&doi, local_notices)
