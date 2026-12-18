@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.3 - 2026-12-18
+#### Bugfixes
+- (**audit**) keep unread preprints unchecked and sync Cargo.lock in set-version.sh - (a7c93fb) - Rohit Goswami
+#### Tests
+- (**audit**) pass raw provider JSON Value in check_bibliography regression test - (b4183fa) - Rohit Goswami
+#### Maintenance
+- (**merge**) integrate fix/v9a2-preprint-unchecked-lock into develop - (1584329) - Rohit Goswami
+- (**release**) merge develop for v0.8.3 - (3825062) - Rohit Goswami
+#### Style
+- (**audit**) format check_bibliography with crate edition - (1934fc2) - Rohit Goswami
+
+- - -
+
 ## v0.8.2 - 2026-12-17
 #### Bugfixes
 - (**audit**) preserve title marks, preprint upgrades, and normalized DOI keys on local corpus hits - (4ee2d78) - Rohit Goswami
