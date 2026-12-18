@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use futures::{stream, StreamExt};
+use futures::{StreamExt, stream};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router};
 use serde::Deserialize;
@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::batch_limits::read_only_concurrency;
 use crate::bib_audit::{
-    audit_quota_refusal, parse_bibtex, AuditQuota, BibEntry, DoiOutcome, NoticeKind,
-    PublisherNotice,
+    AuditQuota, BibEntry, DoiOutcome, NoticeKind, PublisherNotice, audit_quota_refusal,
+    parse_bibtex,
 };
 use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
@@ -457,12 +457,13 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
                 provider.as_ref(),
                 corpus_notices.as_deref(),
             );
+            let preprint = match provider.as_ref() {
+                Some(record) => preprint_facts(record, doi),
+                None => preprint_facts_from_metadata(metadata, doi),
+            };
             DoiState::Read(DoiFacts {
                 notices,
-                preprint: provider
-                    .as_ref()
-                    .and_then(|record| preprint_facts(record, doi))
-                    .or_else(|| preprint_facts_from_metadata(metadata, doi)),
+                preprint,
                 unread,
             })
         }
@@ -686,7 +687,7 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
             }
             if let Some(reason) = &facts.unread {
                 row.notes.push(format!("not checked: {reason}"));
-                if row.status == Status::Ok {
+                if matches!(row.status, Status::Ok | Status::Preprint | Status::Upgrade) {
                     row.status = Status::Unchecked;
                 }
             }
@@ -849,7 +850,11 @@ pub(super) fn render_check(
         ),
         format!(
             "Summary: {}; {} duplicate group(s)",
-            if summary.is_empty() { "no entries".to_string() } else { summary },
+            if summary.is_empty() {
+                "no entries".to_string()
+            } else {
+                summary
+            },
             groups.len()
         ),
     ];
@@ -1066,8 +1071,8 @@ impl Server {
 mod tests {
     use super::*;
     use crate::server::tests::EnvGuard;
-    use rmcp::model::{CallToolResult, ContentBlock};
     use rmcp::ServerHandler;
+    use rmcp::model::{CallToolResult, ContentBlock};
     use serde_json::json;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1657,9 +1662,9 @@ mod tests {
                     "README lacks `{reason}`"
                 );
             }
-            assert!(
-                flat.contains("A 404 from doi.org whose body is not the `responseCode` 100 verdict is `UPSTREAM`."),
-            );
+            assert!(flat.contains(
+                "A 404 from doi.org whose body is not the `responseCode` 100 verdict is `UPSTREAM`."
+            ),);
             assert!(
                 !flat.contains("only `responseCode` 100"),
                 "stale, too broad"
@@ -2274,10 +2279,12 @@ mod tests {
         for format in ["auto", "bibtex", "ris"] {
             assert!(text.contains(&format!("\"{format}\"")), "{text}");
         }
-        assert!(serde_json::from_value::<CheckBibliographyArgs>(
-            json!({"content": "@a{b}", "style": "x"})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<CheckBibliographyArgs>(
+                json!({"content": "@a{b}", "style": "x"})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2687,5 +2694,129 @@ mod tests {
             "503 on library/flags must fall back to Crossref and catch retraction:\n{text}"
         );
         assert!(!text.contains("UNCHECKED"), "{text}");
+    }
+
+    #[test]
+    fn unread_preprint_stays_unchecked_instead_of_masking_as_preprint_or_upgrade() {
+        let entry = BibEntry {
+            key: "pre".to_string(),
+            entry_type: "article".to_string(),
+            title: Some("Preprint Without Retraction Check".to_string()),
+            authors: vec!["Doe, Jane".to_string()],
+            year: Some(2025),
+            journal: None,
+            volume: None,
+            issue: None,
+            pages: None,
+            doi: Some("10.1101/2025.01.02.123456".to_string()),
+            malformed_doi: None,
+            isbn: None,
+        };
+        // Unread preprint with no published version: must stay UNCHECKED, not PREPRINT.
+        let bare_state = state_from_outcome(
+            "10.1101/2025.01.02.123456",
+            &DoiOutcome::Resolved {
+                metadata: json!({
+                    "doi": "10.1101/2025.01.02.123456",
+                    "title": "Preprint Without Retraction Check",
+                    "entry_type": "preprint"
+                }),
+                provider: None,
+                provider_error: Some("provider 403".to_string()),
+                corpus_notices: None,
+            },
+        );
+        let bare_states = HashMap::from([("10.1101/2025.01.02.123456".to_string(), bare_state)]);
+        let bare_row = row_for(
+            &entry,
+            &Found::Given(entry.doi.clone().unwrap()),
+            &bare_states,
+        );
+        assert_eq!(bare_row.status, Status::Unchecked);
+        assert!(
+            bare_row
+                .notes
+                .iter()
+                .any(|note| note.contains("not checked: provider 403")),
+            "{:?}",
+            bare_row.notes
+        );
+
+        // Unread preprint carrying a published version: must stay UNCHECKED, not UPGRADE.
+        let upgrade_state = state_from_outcome(
+            "10.48550/arxiv.2501.00001",
+            &DoiOutcome::Resolved {
+                metadata: json!({
+                    "doi": "10.5555/published.vor",
+                    "title": "Preprint With Published Version",
+                    "alternative_ids": [{"kind": "preprint", "value": "10.48550/arxiv.2501.00001"}]
+                }),
+                provider: None,
+                provider_error: None,
+                corpus_notices: None,
+            },
+        );
+        let upgrade_states =
+            HashMap::from([("10.48550/arxiv.2501.00001".to_string(), upgrade_state)]);
+        let upgrade_row = row_for(
+            &entry,
+            &Found::Given("10.48550/arxiv.2501.00001".to_string()),
+            &upgrade_states,
+        );
+        assert_eq!(upgrade_row.status, Status::Unchecked);
+        assert!(
+            upgrade_row
+                .notes
+                .iter()
+                .any(|note| note.contains("not checked:")),
+            "{:?}",
+            upgrade_row.notes
+        );
+    }
+
+    #[test]
+    fn provider_present_without_preprint_type_does_not_claim_publisher_unread() {
+        let doi = "10.1101/2025.02.03.654321";
+        let state = state_from_outcome(
+            doi,
+            &DoiOutcome::Resolved {
+                metadata: json!({
+                    "doi": doi,
+                    "title": "Journal Article Carrying Preprint-Shaped Prefix",
+                    "entry_type": "preprint"
+                }),
+                provider: Some(crate::bib_audit::ProviderRecord::Crossref(json!({
+                    "DOI": doi,
+                    "type": "journal-article",
+                    "title": ["Journal Article Carrying Preprint-Shaped Prefix"]
+                }))),
+                provider_error: None,
+                corpus_notices: None,
+            },
+        );
+        let entry = BibEntry {
+            key: "pub".to_string(),
+            entry_type: "article".to_string(),
+            title: Some("Journal Article Carrying Preprint-Shaped Prefix".to_string()),
+            authors: vec!["Doe, Jane".to_string()],
+            year: Some(2025),
+            journal: None,
+            volume: None,
+            issue: None,
+            pages: None,
+            doi: Some(doi.to_string()),
+            malformed_doi: None,
+            isbn: None,
+        };
+        let states = HashMap::from([(doi.to_string(), state)]);
+        let row = row_for(&entry, &Found::Given(doi.to_string()), &states);
+        assert_eq!(row.status, Status::Ok);
+        assert!(
+            !row.notes
+                .iter()
+                .any(|note| note.contains("publisher record was not read")),
+            "provider was read; must not claim publisher record was unread: {:?}",
+            row.notes
+        );
     }
 }
