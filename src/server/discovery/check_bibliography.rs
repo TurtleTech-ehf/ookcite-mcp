@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use futures::{StreamExt, stream};
+use futures::{stream, StreamExt};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router};
 use serde::Deserialize;
@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::batch_limits::read_only_concurrency;
 use crate::bib_audit::{
-    AuditQuota, BibEntry, DoiOutcome, NoticeKind, PublisherNotice, audit_quota_refusal,
-    parse_bibtex,
+    audit_quota_refusal, parse_bibtex, AuditQuota, BibEntry, DoiOutcome, NoticeKind,
+    PublisherNotice,
 };
 use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
@@ -1071,8 +1071,8 @@ impl Server {
 mod tests {
     use super::*;
     use crate::server::tests::EnvGuard;
-    use rmcp::ServerHandler;
     use rmcp::model::{CallToolResult, ContentBlock};
+    use rmcp::ServerHandler;
     use serde_json::json;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2279,12 +2279,10 @@ mod tests {
         for format in ["auto", "bibtex", "ris"] {
             assert!(text.contains(&format!("\"{format}\"")), "{text}");
         }
-        assert!(
-            serde_json::from_value::<CheckBibliographyArgs>(
-                json!({"content": "@a{b}", "style": "x"})
-            )
-            .is_err()
-        );
+        assert!(serde_json::from_value::<CheckBibliographyArgs>(
+            json!({"content": "@a{b}", "style": "x"})
+        )
+        .is_err());
     }
 
     #[test]
