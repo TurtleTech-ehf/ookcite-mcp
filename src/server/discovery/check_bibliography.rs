@@ -2783,11 +2783,11 @@ mod tests {
                     "title": "Journal Article Carrying Preprint-Shaped Prefix",
                     "entry_type": "preprint"
                 }),
-                provider: Some(crate::bib_audit::ProviderRecord::Crossref(json!({
+                provider: Some(json!({
                     "DOI": doi,
                     "type": "journal-article",
                     "title": ["Journal Article Carrying Preprint-Shaped Prefix"]
-                }))),
+                })),
                 provider_error: None,
                 corpus_notices: None,
             },
