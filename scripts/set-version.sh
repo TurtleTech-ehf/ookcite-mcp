@@ -2,6 +2,9 @@
 set -euo pipefail
 version="$1"
 VERSION="$version" perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
+if [ -f Cargo.lock ]; then
+    VERSION="$version" perl -0pi -e 's/(\[\[package\]\]\nname = "ookcite-mcp"\nversion = ")[^"]*(")/${1}$ENV{VERSION}${2}/' Cargo.lock
+fi
 VERSION="$version" perl -0pi -e 's/"version": "[^"]*"/"version": "$ENV{VERSION}"/' npm/package.json
 # The registry manifest carries the version twice: the server's own, and the
 # npm package it points at. A stale manifest advertises a version the registry
