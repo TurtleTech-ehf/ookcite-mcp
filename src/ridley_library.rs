@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::inbound_auth::{self, apply_bearer};
 use crate::policy::block_mutate;
 use crate::server::Server;
+use ookcite_mcp::endpoints;
 
 const DEFAULT_DASHBOARD_API: &str = "https://dashboard-api.turtletech.us/api/v1";
 pub(crate) const SAVE_INBOX_UNAVAILABLE: &str =
@@ -220,7 +221,7 @@ struct ExportFile {
 impl Server {
     #[tool(
         name = "list_libraries",
-        description = "List Ridley libraries visible to the signed-in user. This catalogue-only operation uses the setup --connect bearer so the dashboard scopes the response to that user.",
+        description = "List Ridley libraries visible to the signed-in user. This catalogue-only operation asks OokCite with the API key or the setup --connect bearer, and OokCite reads the list from the dashboard for that user.",
         annotations(
             title = "List Ridley libraries",
             read_only_hint = true,
@@ -420,6 +421,48 @@ impl Server {
             .map_err(|_| "Dashboard returned an invalid Ridley library list.".into())
     }
 
+    /// Library discovery goes to OokCite. It accepts an API key or a session
+    /// bearer and asks the dashboard with its own service token. The
+    /// dashboard takes only a session bearer, so it answers an `ookc_` key
+    /// with 401.
+    async fn remote_ookcite_libraries(&self) -> Result<RidleyLibraries, String> {
+        if !inbound_auth::has_api_key() {
+            return Err(inbound_auth::auth_required_text().into());
+        }
+        let response = self
+            .request(endpoints::RIDLEY_LIBRARIES, &[])
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "Failed to list Ridley libraries: {}",
+                    crate::policy::scrub_error(&error)
+                )
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .map_err(|_| "OokCite returned an invalid Ridley library list.".into());
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(
+                "List libraries failed: 401 Unauthorized: the API key was rejected. \
+                 Run the doctor tool to check the credential."
+                    .into(),
+            );
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(
+                "List libraries failed: 404 Not Found: GET /api/v1/ridley/libraries \
+                 is not on this server. The route is part of API server 0.5.1."
+                    .into(),
+            );
+        }
+        Err(crate::http_error::prefixed_failure(response, "Failed to list Ridley libraries").await)
+    }
+
     async fn resolve_library(&self, needle: &str) -> Result<LibrarySummary, String> {
         let home = self.remote_list().await?;
         let needle = needle.trim();
@@ -440,7 +483,7 @@ impl Server {
     }
 
     async fn remote_list_libraries(&self) -> String {
-        match self.remote_ridley_list().await {
+        match self.remote_ookcite_libraries().await {
             Ok(home) if home.libraries.is_empty() => "No Ridley libraries found.".into(),
             Ok(home) => home
                 .libraries
@@ -952,14 +995,171 @@ mod tests {
         }
     }
 
+    async fn mount_ookcite_libraries(mock: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .and(header("authorization", format!("Bearer {KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "libraries": [{
+                    "library_id": "lib-lab",
+                    "scope": "group",
+                    "name": "Lab"
+                }]
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    /// The real dashboard answers an `ookc_` bearer with 401, so a request
+    /// that reaches it fails the test when the mock is dropped.
+    async fn mount_dashboard_that_rejects_the_key(mock: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "unauthorized"
+            })))
+            .expect(0)
+            .mount(mock)
+            .await;
+    }
+
     #[tokio::test]
-    async fn list_libraries_uses_the_scoped_dashboard_bearer() {
-        let mock = MockServer::start().await;
-        mount_ridley_home(&mock).await;
-        let server = Server::new();
-        let result = authenticated(mock.uri(), server.remote_list_libraries()).await;
-        assert!(result.contains("lib-lab"));
-        assert!(result.contains("scope: group"));
+    async fn list_libraries_asks_ookcite_with_the_api_key() {
+        let ookcite = MockServer::start().await;
+        let dashboard = MockServer::start().await;
+        mount_ookcite_libraries(&ookcite).await;
+        mount_dashboard_that_rejects_the_key(&dashboard).await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            dashboard.uri(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert_eq!(result, "- lib-lab (scope: group)");
+        assert_eq!(ookcite.received_requests().await.unwrap().len(), 1);
+        assert!(dashboard.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_libraries_says_when_the_account_has_none() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"libraries": []})),
+            )
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert_eq!(result, "No Ridley libraries found.");
+    }
+
+    #[tokio::test]
+    async fn list_libraries_without_a_key_sends_nothing() {
+        let ookcite = MockServer::start().await;
+        let dashboard = MockServer::start().await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = TEST_DASHBOARD_API
+            .scope(
+                dashboard.uri(),
+                inbound_auth::with_http_bearer(
+                    None,
+                    server.list_libraries(Parameters(ListLibrariesArgs {})),
+                ),
+            )
+            .await;
+        assert!(result.starts_with("Authentication required."), "{result}");
+        assert!(ookcite.received_requests().await.unwrap().is_empty());
+        assert!(dashboard.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_not_reported_as_a_missing_key() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_api_key"
+            })))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 401 Unauthorized:"),
+            "{result}"
+        );
+        assert!(result.contains("the API key was rejected"), "{result}");
+        assert!(result.contains("doctor"), "{result}");
+        assert!(!result.contains("Set OOKCITE_API_KEY"), "{result}");
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 401);
+    }
+
+    #[tokio::test]
+    async fn an_older_server_names_the_library_route() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("missing"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 404 Not Found:"),
+            "{result}"
+        );
+        assert!(result.contains("GET /api/v1/ridley/libraries"), "{result}");
+        assert!(result.contains("API server 0.5.1"), "{result}");
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 404);
+    }
+
+    #[tokio::test]
+    async fn a_restarting_ookcite_is_named_and_flagged_as_an_error() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("restarting"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("Failed to list Ridley libraries:"),
+            "{result}"
+        );
+        assert!(result.contains("TEMPORARY ERROR"), "{result}");
+        let flagged = crate::http_error::upstream_failure_report(&result).unwrap();
+        assert_eq!(flagged.http_status, Some(503));
     }
 
     #[tokio::test]

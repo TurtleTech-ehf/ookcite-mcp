@@ -1162,7 +1162,7 @@ impl Server {
     /// Build a request to a registered endpoint, substituting any path
     /// placeholders. Method is taken from the registry, ensuring the call
     /// site cannot drift from the contract.
-    fn request(&self, ep: Endpoint, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, ep: Endpoint, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
         let url = format!("{}{}", self.api_base, ep.render(params));
         let builder = match ep.method {
             "GET" => self.http.get(url),
@@ -5754,7 +5754,7 @@ impl Server {
         Self::try_new().expect("ookcite-mcp: failed to build test HTTP client")
     }
 
-    fn new_with_base(api_base: String) -> Self {
+    pub(crate) fn new_with_base(api_base: String) -> Self {
         Self {
             tool_router: Self::tool_router()
                 + Self::ridley_tool_router()
