@@ -20,6 +20,7 @@ use crate::constants::{
     ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MIN_CONFIDENT_REVERSE_LOOKUP_SCORE,
     MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
+use crate::entry_type::{wire_entries, wire_entry};
 use crate::http_error::{
     classify_collection_create_failure, classify_lookup_doi_failure, error_detail, failure_text,
     is_promoted_status, prefixed_failure, severe_lookup_message, upstream_failure_report,
@@ -1715,7 +1716,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": [meta.clone()],
+                        "entries": [wire_entry(&meta)],
                         "style": args.style,
                         "locale": args.locale
                     }))
@@ -1767,7 +1768,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT_GROUP_CITE, &[])
                     .json(&serde_json::json!({
-                        "entries": &entries,
+                        "entries": &wire_entries(&entries),
                         "indices": &indices,
                         "style": args.style
                     }))
@@ -2164,7 +2165,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": &entries,
+                        "entries": &wire_entries(&entries),
                         "style": args.style,
                         "locale": args.locale,
                     }))
@@ -2888,7 +2889,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": entries,
+                        "entries": &wire_entries(entries),
                         "style": style,
                         "locale": locale,
                     }))
@@ -2979,7 +2980,7 @@ impl Server {
             let r = self
                 .send_read(|| {
                     self.request(endpoints::COLLECTION_ENTRIES_BATCH, &[("id", &col_id)])
-                        .json(&serde_json::json!({ "entries": &entries }))
+                        .json(&serde_json::json!({ "entries": &wire_entries(&entries) }))
                 })
                 .await;
             let saved = match r {
@@ -3371,7 +3372,7 @@ impl Server {
         // this body does not insert that reference again.
         let r = crate::resolve_helpers::send_idempotent_with_retry(|| {
             self.request(endpoints::COLLECTION_ENTRIES_BATCH, &[("id", &col_id)])
-                .json(&serde_json::json!({ "entries": &entries }))
+                .json(&serde_json::json!({ "entries": &wire_entries(&entries) }))
         })
         .await;
         match r {
@@ -3885,7 +3886,7 @@ impl Server {
         let r = self
             .send_read(|| {
                 self.request(endpoints::CITATION_KEYS, &[])
-                    .json(&serde_json::json!({"entries": &entries}))
+                    .json(&serde_json::json!({"entries": &wire_entries(&entries)}))
             })
             .await;
         match r {
@@ -5169,7 +5170,7 @@ impl Server {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let body = serde_json::json!({
-            "entries": entries,
+            "entries": wire_entries(&entries),
             "expected_updated_at": expected_updated_at,
         });
         let mut req = self.request(

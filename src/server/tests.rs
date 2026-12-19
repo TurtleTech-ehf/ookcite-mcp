@@ -1753,11 +1753,11 @@ async fn batch_format_keeps_mixed_member_and_lookup_entries_in_input_order() {
         .and(path("/api/v1/format"))
         .and(body_json(serde_json::json!({
             "entries": [
-                {"doi": "10.1/live", "title": "Live paper"},
+                {"doi": "10.1/live", "title": "Live paper", "entry_type": "Article"},
                 {
                     "doi": "10.1/member",
                     "title": "Member paper",
-                    "entry_type": "article",
+                    "entry_type": "Article",
                     "authors": []
                 }
             ],
@@ -9432,4 +9432,299 @@ fn a_miss_and_a_partial_answer_are_not_tool_errors() {
         assert_eq!(result.is_error, Some(false), "{text}");
         assert!(result.structured_content.is_none(), "{text}");
     }
+}
+
+/// A Rust mirror of the server's `EntryType` deserializer: the variant names and
+/// the aliases ttech-cite accepts. Any other string is an unknown variant.
+const SERVER_ENTRY_NAMES: [(&str, &[&str]); 11] = [
+    (
+        "Article",
+        &[
+            "Article",
+            "article",
+            "article-journal",
+            "article-magazine",
+            "article-newspaper",
+        ],
+    ),
+    ("Book", &["Book", "book"]),
+    ("InBook", &["InBook", "in-book", "inbook"]),
+    (
+        "InCollection",
+        &["InCollection", "in-collection", "incollection", "chapter"],
+    ),
+    (
+        "InProceedings",
+        &[
+            "InProceedings",
+            "in-proceedings",
+            "inproceedings",
+            "paper-conference",
+            "proceedings-article",
+            "conference-paper",
+        ],
+    ),
+    (
+        "Thesis",
+        &["Thesis", "thesis", "phdthesis", "mastersthesis"],
+    ),
+    ("Report", &["Report", "report", "techreport"]),
+    (
+        "Webpage",
+        &[
+            "Webpage",
+            "webpage",
+            "web",
+            "page",
+            "post",
+            "post-weblog",
+            "online",
+        ],
+    ),
+    ("Patent", &["Patent", "patent"]),
+    ("Dataset", &["Dataset", "dataset"]),
+    ("Software", &["Software", "software"]),
+];
+
+fn server_entry_type_check(value: &serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(name) => {
+            if SERVER_ENTRY_NAMES
+                .iter()
+                .any(|(_, names)| names.contains(&name.as_str()))
+            {
+                Ok(())
+            } else {
+                Err(format!("unknown variant `{name}`"))
+            }
+        }
+        serde_json::Value::Object(map)
+            if map.len() == 1 && map.get("Other").is_some_and(serde_json::Value::is_string) =>
+        {
+            Ok(())
+        }
+        other => Err(format!("invalid type: {other}, expected an entry type")),
+    }
+}
+
+/// What the server checks before it formats: `entries` is a list, and each entry has
+/// the required fields and a type its enum accepts.
+fn server_format_check(body: &serde_json::Value) -> Result<(), String> {
+    let entries = body["entries"]
+        .as_array()
+        .ok_or("missing field `entries`")?;
+    for (index, entry) in entries.iter().enumerate() {
+        for field in ["id", "entry_type", "title", "authors"] {
+            if entry.get(field).is_none() {
+                return Err(format!("entries[{index}]: missing field `{field}`"));
+            }
+        }
+        server_entry_type_check(&entry["entry_type"])
+            .map_err(|error| format!("entries[{index}].entry_type: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A /format responder that answers `reply` for a body the server would accept
+/// and a 422 for one it would reject.
+fn strict_server(
+    reply: serde_json::Value,
+) -> impl Fn(&wiremock::Request) -> ResponseTemplate + Send + Sync + 'static {
+    move |request: &wiremock::Request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match server_format_check(&body) {
+            Ok(()) => ResponseTemplate::new(200).set_body_json(reply.clone()),
+            Err(message) => {
+                ResponseTemplate::new(422).set_body_json(serde_json::json!({ "message": message }))
+            }
+        }
+    }
+}
+
+fn typed_record(doi: &str, entry_type: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("rec-{doi}"),
+        "doi": doi,
+        "title": "A record with a provider type",
+        "entry_type": entry_type,
+        "authors": [{"family": "Example", "given": "A."}],
+        "date": {"year": 2026}
+    })
+}
+
+async fn mount_typed_lookup(mock: &MockServer, doi: &str, entry_type: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .and(body_string_contains(doi))
+        .respond_with(ResponseTemplate::new(200).set_body_json(typed_record(doi, entry_type)))
+        .mount(mock)
+        .await;
+}
+
+fn posted_bodies(requests: &[wiremock::Request], route: &str) -> Vec<serde_json::Value> {
+    requests
+        .iter()
+        .filter(|request| request.url.path() == route)
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_strict_server_mirror_rejects_what_the_server_rejects() {
+    assert!(server_entry_type_check(&serde_json::json!("journal-article")).is_err());
+    assert!(server_entry_type_check(&serde_json::json!("Other")).is_err());
+    assert!(server_entry_type_check(&serde_json::json!("Article")).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!("chapter")).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!({"Other": "misc"})).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!("misc")).is_err());
+    let missing = server_format_check(&serde_json::json!({
+        "entries": [{"id": "e1", "entry_type": "Article", "title": "T"}]
+    }));
+    assert_eq!(missing.unwrap_err(), "entries[0]: missing field `authors`");
+}
+
+#[tokio::test]
+async fn format_citation_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.format.1";
+    mount_typed_lookup(&mock, doi, "book-chapter").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "plain": "Example (2026).",
+            "citations": [{"plain": "(Example, 2026)"}]
+        })))
+        .mount(&mock)
+        .await;
+    let server = test_server(&mock.uri());
+    let args = |format: &str| FormatArgs {
+        doi: doi.into(),
+        style: "apa".into(),
+        locale: "en-US".into(),
+        format: format.into(),
+    };
+
+    let csl = server.format_citation(Parameters(args("csl"))).await;
+    assert!(csl.contains("Reference: Example (2026)."), "{csl}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+
+    // BibTeX and RIS still read the raw provider type.
+    let ris = server.format_citation(Parameters(args("ris"))).await;
+    assert!(ris.contains("TY  - CHAP"), "{ris}");
+}
+
+#[tokio::test]
+async fn an_unknown_provider_type_is_sent_under_other() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.format.2";
+    mount_typed_lookup(&mock, doi, "peer-review").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "plain": "Review (2026).",
+            "citations": [{"plain": "(Review, 2026)"}]
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .format_citation(Parameters(FormatArgs {
+            doi: doi.into(),
+            style: "apa".into(),
+            locale: "en-US".into(),
+            format: "csl".into(),
+        }))
+        .await;
+
+    assert!(text.contains("Reference: Review (2026)."), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(
+        bodies[0]["entries"][0]["entry_type"],
+        serde_json::json!({"Other": "peer-review"})
+    );
+}
+
+#[tokio::test]
+async fn group_cite_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.group.1";
+    mount_typed_lookup(&mock, doi, "journal-article").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format/group-cite"))
+        .respond_with(strict_server(
+            serde_json::json!({"plain": "(Example, 2026)"}),
+        ))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .group_cite(Parameters(GroupCiteArgs {
+            dois: vec![doi.into()],
+            style: "apa".into(),
+        }))
+        .await;
+
+    assert_eq!(text, "Grouped Citation: (Example, 2026)");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format/group-cite");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
+}
+
+#[tokio::test]
+async fn batch_format_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.batch.1";
+    mount_typed_lookup(&mock, doi, "proceedings-article").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "entries": [{"intext_plain": "[1]", "bib_plain": "Example (2026)."}]
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .batch_format(Parameters(crate::tool_args::BatchArgs {
+            citations: vec![doi.into()],
+            style: default_style(),
+            locale: "en-US".into(),
+            use_live_queries: false,
+        }))
+        .await;
+
+    assert!(text.starts_with("[1] Example (2026)."), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InProceedings");
+}
+
+#[tokio::test]
+async fn format_entries_csl_sends_a_type_the_server_accepts() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(
+            serde_json::json!({"plain": "Thesis (2026)."}),
+        ))
+        .mount(&mock)
+        .await;
+    let entry = typed_record("10.5555/wire.csl.1", "dissertation");
+
+    let text = test_server(&mock.uri())
+        .format_entries_csl(std::slice::from_ref(&entry), "apa", "en-US")
+        .await;
+
+    assert_eq!(text.unwrap(), "Thesis (2026).");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Thesis");
+    assert_eq!(entry["entry_type"], "dissertation");
 }

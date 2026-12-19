@@ -20,6 +20,7 @@ mod bibliographic;
 mod cli;
 mod collection_entries;
 mod constants;
+mod entry_type;
 mod http_error;
 mod http_serve;
 mod inbound_auth;
