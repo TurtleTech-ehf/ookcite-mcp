@@ -9708,6 +9708,65 @@ async fn batch_format_sends_a_type_the_server_accepts() {
 }
 
 #[tokio::test]
+async fn citation_keys_send_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.keys.1";
+    mount_typed_lookup(&mock, doi, "book-chapter").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/citation-keys"))
+        .respond_with(strict_server(serde_json::json!({"keys": ["example2026"]})))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .generate_citation_keys(Parameters(GenerateCitationKeysArgs {
+            dois: vec![doi.into()],
+        }))
+        .await;
+
+    assert!(text.contains("example2026"), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/citation-keys");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+}
+
+#[tokio::test]
+async fn batch_add_sends_a_type_the_server_accepts() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.add.1";
+    mount_typed_lookup(&mock, doi, "journal-article").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "col-1", "name": "Wire"}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/collections/col-1/entries/batch"))
+        .respond_with(strict_server(serde_json::json!({
+            "added": 1,
+            "duplicates_skipped": 0
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .batch_add_to_collection(Parameters(BatchAddArgs {
+            collection: "Wire".into(),
+            queries: vec![doi.into()],
+            use_live_queries: false,
+        }))
+        .await;
+
+    assert!(text.contains("Added 1 to 'Wire'"), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/collections/col-1/entries/batch");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
+}
+
+#[tokio::test]
 async fn format_entries_csl_sends_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
