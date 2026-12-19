@@ -459,7 +459,7 @@ impl Server {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(
                 "List libraries failed: 404 Not Found: GET /api/v1/ridley/libraries \
-                 is not on this server. The route is part of API server 0.5.1."
+                 is not on this server."
                     .into(),
             );
         }
@@ -1131,8 +1131,10 @@ mod tests {
             result.starts_with("List libraries failed: 404 Not Found:"),
             "{result}"
         );
-        assert!(result.contains("GET /api/v1/ridley/libraries"), "{result}");
-        assert!(result.contains("API server 0.5.1"), "{result}");
+        assert!(
+            result.ends_with("GET /api/v1/ridley/libraries is not on this server."),
+            "{result}"
+        );
         let mut tool =
             rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
         crate::server::finish_tool_result(&mut tool);
