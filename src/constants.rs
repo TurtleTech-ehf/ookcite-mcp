@@ -91,9 +91,30 @@ pub fn rate_limit_hint() -> String {
     }
 }
 
+/// What the Operator plan reports for its daily limit and for the lookups it
+/// has left. It means no cap.
+pub const UNLIMITED_LOOKUPS: u32 = u32::MAX;
+
+/// Whether a reported daily limit means no cap. The sentinel and any larger
+/// number count, so a server that sends a bigger one stays unlimited here.
+pub fn is_unlimited_limit(limit: impl Into<i128>) -> bool {
+    limit.into() >= i128::from(UNLIMITED_LOOKUPS)
+}
+
+/// The quota words for a one-line status: `unlimited lookups`,
+/// `R/L lookups remaining`, or `quota n/a` when the server sent no pair.
+pub fn lookups_phrase(remaining: Option<u64>, limit: Option<u64>) -> String {
+    match (remaining, limit) {
+        (_, Some(limit)) if is_unlimited_limit(limit) => "unlimited lookups".into(),
+        (Some(remaining), Some(limit)) => format!("{remaining}/{limit} lookups remaining"),
+        _ => "quota n/a".into(),
+    }
+}
+
 /// Soft warning before the hard 429. `remaining * 5 <= limit` is 80% used.
+/// An unlimited plan never gets one.
 pub fn quota_soft_hint(remaining: u32, limit: u32) -> Option<String> {
-    if limit == 0 || remaining.saturating_mul(5) > limit {
+    if limit == 0 || is_unlimited_limit(limit) || u64::from(remaining) * 5 > u64::from(limit) {
         return None;
     }
     if crate::inbound_auth::has_api_key() {
@@ -402,5 +423,53 @@ mod tests {
             source = err.source();
         }
         parts.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod unlimited_tests {
+    use super::*;
+
+    #[test]
+    fn the_sentinel_and_anything_above_it_mean_no_cap() {
+        assert!(is_unlimited_limit(u32::MAX));
+        assert!(is_unlimited_limit(u64::from(u32::MAX) + 1));
+        assert!(is_unlimited_limit(i64::MAX));
+        assert!(!is_unlimited_limit(u32::MAX - 1));
+        assert!(!is_unlimited_limit(0u32));
+        assert!(!is_unlimited_limit(-1i64));
+    }
+
+    #[test]
+    fn the_status_line_names_unlimited_and_keeps_the_pair_for_a_cap() {
+        assert_eq!(
+            lookups_phrase(Some(4_294_967_295), Some(4_294_967_295)),
+            "unlimited lookups"
+        );
+        assert_eq!(
+            lookups_phrase(None, Some(4_294_967_295)),
+            "unlimited lookups"
+        );
+        assert_eq!(
+            lookups_phrase(Some(10), Some(60)),
+            "10/60 lookups remaining"
+        );
+        assert_eq!(lookups_phrase(Some(10), None), "quota n/a");
+        assert_eq!(lookups_phrase(None, None), "quota n/a");
+    }
+
+    #[test]
+    fn an_unlimited_plan_gets_no_soft_hint() {
+        assert!(quota_soft_hint(u32::MAX, u32::MAX).is_none());
+        assert!(quota_soft_hint(0, u32::MAX).is_none());
+        assert!(quota_soft_hint(1, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn the_eighty_percent_edge_holds_for_large_limits() {
+        assert!(quota_soft_hint(800_000_000, 4_000_000_000).is_some());
+        assert!(quota_soft_hint(800_000_001, 4_000_000_000).is_none());
+        assert!(quota_soft_hint(4, 20).is_some());
+        assert!(quota_soft_hint(5, 20).is_none());
     }
 }

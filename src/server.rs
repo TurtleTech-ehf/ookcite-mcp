@@ -1025,10 +1025,7 @@ impl Server {
                     let user = data["username"].as_str().unwrap_or("?");
                     let rem = data["lookups_remaining"].as_u64();
                     let lim = data["lookups_limit"].as_u64();
-                    let quota = match (rem, lim) {
-                        (Some(r), Some(l)) => format!("{r}/{l} lookups remaining"),
-                        _ => "quota n/a".into(),
-                    };
+                    let quota = crate::constants::lookups_phrase(rem, lim);
                     // Never include token material from the response body.
                     out.push(format!("Auth /me: ok user={user} plan={plan} ({quota})"));
                 }

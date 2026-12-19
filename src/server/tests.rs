@@ -9728,3 +9728,48 @@ async fn format_entries_csl_sends_a_type_the_server_accepts() {
     assert_eq!(bodies[0]["entries"][0]["entry_type"], "Thesis");
     assert_eq!(entry["entry_type"], "dissertation");
 }
+
+#[tokio::test]
+async fn usage_for_an_unlimited_plan_says_unlimited() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan": "operator",
+            "authenticated": true,
+            "daily": {"limit": 4294967295u64, "remaining": 4294967295u64}
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let out = test_server(&mock.uri())
+        .usage(Parameters(UsageArgs {}))
+        .await;
+
+    assert!(out.contains("Plan: operator"), "{out}");
+    assert!(out.contains("Daily lookups: unlimited"), "{out}");
+    assert!(!out.contains("4294967295"), "{out}");
+    assert!(!out.contains("Near"), "{out}");
+}
+
+#[tokio::test]
+async fn usage_near_the_cap_still_warns() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan": "free",
+            "authenticated": true,
+            "daily": {"limit": 60, "remaining": 6}
+        })))
+        .mount(&mock)
+        .await;
+
+    let out = test_server(&mock.uri())
+        .usage(Parameters(UsageArgs {}))
+        .await;
+
+    assert!(out.contains("Daily lookups: 6 remaining of 60"), "{out}");
+    assert!(out.contains("(6/60)"), "{out}");
+}

@@ -423,10 +423,14 @@ pub async fn run(args: &[String]) {
                 println!("OK");
                 println!("  Account: {}", me.username.as_deref().unwrap_or("unknown"));
                 println!("  Plan: {}", me.plan);
-                println!(
-                    "  Lookups: {}/{} remaining today\n",
-                    me.lookups_remaining, me.lookups_limit
-                );
+                if crate::constants::is_unlimited_limit(me.lookups_limit) {
+                    println!("  Lookups: unlimited\n");
+                } else {
+                    println!(
+                        "  Lookups: {}/{} remaining today\n",
+                        me.lookups_remaining, me.lookups_limit
+                    );
+                }
             }
             _ => {
                 println!("FAILED");

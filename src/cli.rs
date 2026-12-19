@@ -55,10 +55,14 @@ pub async fn validate_auth() {
     match resp {
         Ok(r) if r.status().is_success() => match r.json::<MeResponse>().await {
             Ok(me) if me.authenticated => {
-                eprintln!(
-                    "ookcite-mcp: {} plan, {}/{} lookups remaining",
-                    me.plan, me.lookups_remaining, me.lookups_limit
-                );
+                if crate::constants::is_unlimited_limit(me.lookups_limit) {
+                    eprintln!("ookcite-mcp: {} plan, unlimited lookups", me.plan);
+                } else {
+                    eprintln!(
+                        "ookcite-mcp: {} plan, {}/{} lookups remaining",
+                        me.plan, me.lookups_remaining, me.lookups_limit
+                    );
+                }
             }
             _ => {
                 eprintln!("ookcite-mcp: WARNING: API key not recognized");
