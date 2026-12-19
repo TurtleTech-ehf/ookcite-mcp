@@ -9327,3 +9327,109 @@ async fn add_to_workspace_collection_propagates_auth_throttle_and_handles_blank_
     assert_eq!(report.http_status, Some(429));
     assert_eq!(report.retry_after.as_deref(), Some("30"));
 }
+
+fn tool_result_after_promotion(text: &str) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text.to_string())]);
+    finish_tool_result(&mut result);
+    result
+}
+
+#[tokio::test]
+async fn a_rejected_format_call_is_a_tool_error() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/format.reject.1";
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .and(body_string_contains(doi))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "e1",
+            "doi": doi,
+            "title": "A paper the format route refuses",
+            "entry_type": "Article",
+            "authors": [{"family": "Example", "given": "A."}],
+            "date": {"year": 2026}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "message": "entries[0].entry_type: unknown variant"
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .format_citation(Parameters(FormatArgs {
+            doi: doi.into(),
+            style: "apa".into(),
+            locale: "en-US".into(),
+            format: "csl".into(),
+        }))
+        .await;
+
+    assert!(text.starts_with("Format failed: 422"), "{text}");
+    let result = tool_result_after_promotion(&text);
+    assert_eq!(result.is_error, Some(true), "{text}");
+    let structured = result.structured_content.as_ref().unwrap();
+    assert_eq!(structured["kind"], "operation_failed");
+    assert_eq!(structured["http_status"], 422);
+    assert_eq!(structured_keys(&result), 4);
+}
+
+#[test]
+fn every_operation_failure_head_is_a_tool_error() {
+    // Refresh with: grep -rhoE '"[A-Za-z ]+ failed' src --include=*.rs
+    let heads = [
+        "Style search failed",
+        "Parse citations failed",
+        "Debug resolve failed",
+        "Format failed",
+        "Group citation failed",
+        "Batch format failed",
+        "Resolve failed",
+        "Reverse failed",
+        "Reverse lookup failed",
+        "Import failed",
+        "Duplicate check failed",
+        "Batch add failed",
+        "Merge failed",
+        "Batch move failed",
+        "Citation key generation failed",
+        "Journal expansion failed",
+        "Batch resolve failed",
+        "Normalization failed",
+        "Enhanced search failed",
+        "ORCID search failed",
+        "ORCID profile lookup failed",
+        "ORCID ingest failed",
+    ];
+    for head in heads {
+        let rejected =
+            tool_result_after_promotion(&format!("{head}: 422 Unprocessable Entity: nope"));
+        assert_eq!(rejected.is_error, Some(true), "{head}");
+        let structured = rejected.structured_content.as_ref().unwrap();
+        assert_eq!(structured["http_status"], 422, "{head}");
+        let transport =
+            tool_result_after_promotion(&format!("{head}: error sending request for url"));
+        assert_eq!(transport.is_error, Some(true), "{head}");
+        assert!(
+            transport.structured_content.as_ref().unwrap()["http_status"].is_null(),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn a_miss_and_a_partial_answer_are_not_tool_errors() {
+    for text in [
+        "Not found",
+        "Could not resolve: 10.1/x",
+        "Resolved 2 of 3 citations.\nBatch format failed: 404 Not Found",
+        "[1] Not found: a title\n[2] VALID 10.1/ok : A paper",
+    ] {
+        let result = tool_result_after_promotion(text);
+        assert_eq!(result.is_error, Some(false), "{text}");
+        assert!(result.structured_content.is_none(), "{text}");
+    }
+}

@@ -225,6 +225,43 @@ pub fn upstream_failure_report(text: &str) -> Option<UpstreamFailureReport> {
     })
 }
 
+/// A bare `<Operation> failed: ...` answer.
+///
+/// [`failure_text`] writes it for a status with no marker of its own (a
+/// 400, 403, 404, or 422), and the tools write it for a transport error.
+/// Only the first line counts, so a list that reports one failed item
+/// further down stays a normal answer. The status is read from the start of
+/// the text after the first `: `, and is `None` for a transport error.
+pub fn operation_failure_report(text: &str) -> Option<UpstreamFailureReport> {
+    let first = indexed_line(text.trim_start().lines().next()?);
+    let (head, tail) = first.split_once(": ").unwrap_or((first.trim_end(), ""));
+    if !head.ends_with(" failed") || !head.chars().all(|ch| ch.is_ascii_alphabetic() || ch == ' ') {
+        return None;
+    }
+    Some(UpstreamFailureReport {
+        kind: "operation_failed",
+        http_status: leading_status(tail),
+        retry_after: extract_retry_after(tail),
+    })
+}
+
+/// The three-digit status at the start of `text`, when a space, a colon, or
+/// the end of the text follows it.
+fn leading_status(text: &str) -> Option<u16> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    let ends_cleanly = text[digits.len()..]
+        .chars()
+        .next()
+        .is_none_or(|next| next == ' ' || next == ':');
+    if digits.len() != 3 || !ends_cleanly {
+        return None;
+    }
+    digits
+        .parse()
+        .ok()
+        .filter(|status| (100..=599).contains(status))
+}
+
 /// A failure that stops a check: a throttle, a payment wall, a timeout, or a
 /// restart. Anything else the provider said, such as a 403 or a 422, only
 /// leaves the entry unchecked.
@@ -790,5 +827,84 @@ mod payment_required_tests {
         let report =
             upstream_failure_report("[3] PAYMENT REQUIRED 10.1/x : 402 Payment Required").unwrap();
         assert_eq!(report.http_status, Some(402));
+    }
+}
+
+#[cfg(test)]
+mod operation_failure_tests {
+    use super::*;
+
+    fn response(status: u16, body: &str) -> reqwest::Response {
+        reqwest::Response::from(
+            http::Response::builder()
+                .status(status)
+                .body(body.to_string())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_422_from_failure_text_is_an_operation_failure() {
+        let text = failure_text(
+            response(422, r#"{"message":"unknown variant"}"#),
+            "Format failed",
+        )
+        .await;
+        assert_eq!(
+            text,
+            "Format failed: 422 Unprocessable Entity: unknown variant"
+        );
+        assert!(upstream_failure_report(&text).is_none(), "{text}");
+        let report = operation_failure_report(&text).unwrap();
+        assert_eq!(report.kind, "operation_failed");
+        assert_eq!(report.http_status, Some(422));
+        assert_eq!(report.retry_after, None);
+    }
+
+    #[test]
+    fn a_transport_error_and_a_bare_head_are_operation_failures() {
+        let transport =
+            operation_failure_report("Format failed: error sending request for url (http://x/)")
+                .unwrap();
+        assert_eq!(transport.kind, "operation_failed");
+        assert_eq!(transport.http_status, None);
+        let bare = operation_failure_report("Debug resolve failed").unwrap();
+        assert_eq!(bare.http_status, None);
+        let numbered = operation_failure_report("[2] Resolve failed: 404 Not Found: gone").unwrap();
+        assert_eq!(numbered.http_status, Some(404));
+        let delayed =
+            operation_failure_report("Batch format failed: 400 Bad Request (Retry-After: 7)")
+                .unwrap();
+        assert_eq!(delayed.http_status, Some(400));
+        assert_eq!(delayed.retry_after.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn only_the_first_line_and_a_whole_head_count() {
+        for text in [
+            "",
+            "Not found",
+            "Could not resolve: 10.1/x",
+            "Resolved 2 of 3 citations.\nBatch format failed: 404 Not Found",
+            "Format failed but kept going: 404",
+            "Title: A paper that failed: 404",
+            "Lookup 2 failed: 404 Not Found",
+            "Failed to read usage: 404 Not Found",
+        ] {
+            assert!(operation_failure_report(text).is_none(), "{text}");
+        }
+        assert!(upstream_failure_report("Failed to read usage: 404 Not Found").is_some());
+    }
+
+    #[test]
+    fn a_status_needs_exactly_three_digits_and_a_clean_end() {
+        assert_eq!(leading_status("422 Unprocessable Entity"), Some(422));
+        assert_eq!(leading_status("503:"), Some(503));
+        assert_eq!(leading_status("599"), Some(599));
+        assert_eq!(leading_status("42 odd"), None);
+        assert_eq!(leading_status("4220 odd"), None);
+        assert_eq!(leading_status("422x"), None);
+        assert_eq!(leading_status("099 low"), None);
+        assert_eq!(leading_status(""), None);
     }
 }

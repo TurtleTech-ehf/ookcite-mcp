@@ -5593,8 +5593,9 @@ pub(crate) fn promote_structured_marker(result: &mut CallToolResult) {
     result.structured_content = Some(parsed);
 }
 
-/// A throttle, a timeout, or a restart is a tool error. The text stays,
-/// and the structured object carries the status and `Retry-After`.
+/// A throttle, a timeout, or a restart is a tool error. So is a bare
+/// `<Operation> failed:` answer on its first line. The text stays, and the
+/// structured object carries the status and `Retry-After`.
 fn promote_upstream_failure(result: &mut CallToolResult) {
     let text = tool_result_text(result);
     if text.trim() == crate::ridley_library::SAVE_INBOX_UNAVAILABLE {
@@ -5607,7 +5608,9 @@ fn promote_upstream_failure(result: &mut CallToolResult) {
         }));
         return;
     }
-    let Some(report) = upstream_failure_report(&text) else {
+    let Some(report) = upstream_failure_report(&text)
+        .or_else(|| crate::http_error::operation_failure_report(&text))
+    else {
         return;
     };
     result.is_error = Some(true);
