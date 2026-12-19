@@ -269,8 +269,8 @@ impl fmt::Debug for ExchangeResult {
 pub struct Readiness {
     pub authenticated: bool,
     pub plan: String,
-    pub lookups_remaining: u32,
-    pub lookups_limit: u32,
+    pub lookups_remaining: u64,
+    pub lookups_limit: u64,
 }
 
 #[derive(Clone)]

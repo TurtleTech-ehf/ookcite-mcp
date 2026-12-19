@@ -6,6 +6,16 @@ use ookcite_mcp::endpoints;
 
 use crate::constants::{ANON_DAILY_LOOKUPS, API};
 
+/// The `/me` fields the startup line reads. The counts are `u64` so a limit
+/// above `u32::MAX` still decodes and reads as unlimited.
+#[derive(Deserialize)]
+struct MeResponse {
+    authenticated: bool,
+    plan: String,
+    lookups_remaining: u64,
+    lookups_limit: u64,
+}
+
 pub async fn load_configured_auth() -> anyhow::Result<bool> {
     use ookcite_mcp::credentials::{load_credential, CredentialConfig, SystemKeyring};
     use secrecy::ExposeSecret as _;
@@ -43,14 +53,6 @@ pub async fn validate_auth() {
         .header("authorization", format!("Bearer {api_key}"))
         .send()
         .await;
-
-    #[derive(Deserialize)]
-    struct MeResponse {
-        authenticated: bool,
-        plan: String,
-        lookups_remaining: u32,
-        lookups_limit: u32,
-    }
 
     match resp {
         Ok(r) if r.status().is_success() => match r.json::<MeResponse>().await {
@@ -109,5 +111,23 @@ pub async fn check_for_updates() {
                  Run: npx @turtletech/ookcite-mcp@latest setup"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_above_u32_decodes_and_reads_as_unlimited() {
+        let me: MeResponse = serde_json::from_value(serde_json::json!({
+            "authenticated": true,
+            "plan": "operator",
+            "lookups_remaining": 5_000_000_000u64,
+            "lookups_limit": 5_000_000_000u64
+        }))
+        .unwrap();
+        assert!(crate::constants::is_unlimited_limit(me.lookups_limit));
+        assert_eq!(me.lookups_remaining, 5_000_000_000);
     }
 }

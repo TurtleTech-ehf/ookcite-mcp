@@ -21,8 +21,8 @@ struct MeResponse {
     #[serde(default)]
     username: Option<String>,
     plan: String,
-    lookups_remaining: u32,
-    lookups_limit: u32,
+    lookups_remaining: u64,
+    lookups_limit: u64,
 }
 
 fn find_binary() -> Option<String> {
@@ -493,6 +493,20 @@ mod tests {
         assert!(usage.contains("--help"));
         // `run` returns on this path before add-mcp and before any dashboard call.
         run(&["ookcite-mcp".into(), "setup".into(), "--help".into()]).await;
+    }
+
+    #[test]
+    fn a_limit_above_u32_still_decodes() {
+        let me: MeResponse = serde_json::from_value(serde_json::json!({
+            "authenticated": true,
+            "username": "op",
+            "plan": "operator",
+            "lookups_remaining": 5_000_000_000u64,
+            "lookups_limit": 5_000_000_000u64
+        }))
+        .unwrap();
+        assert!(me.authenticated);
+        assert!(crate::constants::is_unlimited_limit(me.lookups_limit));
     }
 
     #[test]
