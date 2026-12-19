@@ -185,7 +185,57 @@ jobs:
             exit 1
           fi
 
+      - name: Wait for npm package propagation
+        run: |
+          PACKAGE_NAME="$(jq -r '.packages[0].identifier' server.json)"
+          VERSION="$(jq -r '.packages[0].version' server.json)"
+          MAX_ATTEMPTS=30
+          SLEEP_SECONDS=15
+
+          if [ -z "$PACKAGE_NAME" ] || [ "$PACKAGE_NAME" = "null" ] || [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "Error: could not read npm package identifier/version from server.json" >&2
+            exit 1
+          fi
+
+          ENCODED_PACKAGE="${PACKAGE_NAME/\//%2F}"
+          echo "Waiting for ${PACKAGE_NAME}@${VERSION} to become visible on https://registry.npmjs.org..."
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            if PUBLISHED_VERSION="$(timeout 15 npm view "${PACKAGE_NAME}@${VERSION}" version --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)" \
+               && [ "$PUBLISHED_VERSION" = "$VERSION" ] \
+               && VERSION_DOC="$(curl -fsS --max-time 15 "https://registry.npmjs.org/${ENCODED_PACKAGE}/${VERSION}" 2>/dev/null)" \
+               && [ "$(printf '%s' "$VERSION_DOC" | jq -r '.version // empty')" = "$VERSION" ]; then
+              echo "Found ${PACKAGE_NAME}@${VERSION} on npm (attempt ${attempt}/${MAX_ATTEMPTS})"
+              exit 0
+            fi
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS}: ${PACKAGE_NAME}@${VERSION} not yet visible on npm; retrying in ${SLEEP_SECONDS}s..."
+              sleep "$SLEEP_SECONDS"
+            fi
+          done
+
+          echo "Error: ${PACKAGE_NAME}@${VERSION} still not visible on https://registry.npmjs.org after ${MAX_ATTEMPTS} attempts ($(( (MAX_ATTEMPTS - 1) * SLEEP_SECONDS ))s elapsed)" >&2
+          exit 1
+
       - name: Publish
+        shell: bash
         run: |
           ./mcp-publisher login github-oidc
-          ./mcp-publisher publish
+          # The MCP registry validates the package against npm from its own
+          # edge, which can lag slightly behind the runner's view. Retry up to
+          # twice on transient npm propagation/availability responses.
+          for attempt in 1 2 3; do
+            set +e
+            OUTPUT="$(./mcp-publisher publish 2>&1)"
+            STATUS=$?
+            set -e
+            printf '%s\n' "$OUTPUT"
+            if [ "$STATUS" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && [[ "$OUTPUT" == *package_version_not_found* || "$OUTPUT" == *package_registry_unavailable* ]]; then
+              echo "MCP registry reported transient npm visibility error (attempt ${attempt}/3); waiting 15s before retry..." >&2
+              sleep 15
+              continue
+            fi
+            exit "$STATUS"
+          done
