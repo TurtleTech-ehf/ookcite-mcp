@@ -622,7 +622,10 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
         }
         Found::Failed(error) => {
             row.status = Status::Upstream;
-            row.notes.push(format!("DOI lookup failed: {error}"));
+            // The provider line already starts with its marker (`PAYMENT
+            // REQUIRED`, `RATE LIMITED`, …). A lead-in on the same line
+            // would hide that marker from `upstream_failure_report`.
+            row.notes.push(error.clone());
             return row;
         }
         Found::Given(_) => {}
@@ -2046,6 +2049,136 @@ mod tests {
             result.structured_content.unwrap()["http_status"].as_u64(),
             Some(402)
         );
+    }
+
+    #[test]
+    fn a_failed_title_lookup_note_starts_with_the_provider_marker() {
+        let entry = parse_bibtex(
+            "@article{k, title={Fast crystallisation of sheared colloidal suspensions}}",
+        )
+        .unwrap()
+        .remove(0);
+        for (error, kind, status, retry_after) in [
+            (
+                "RATE LIMITED: 429 Too Many Requests: Daily limit reached (Retry-After: 30)",
+                "rate_limited",
+                429,
+                "30",
+            ),
+            (
+                "RATE LIMITED 10.5555/q.1 : 429 Too Many Requests: Daily limit reached (Retry-After: 30)",
+                "rate_limited",
+                429,
+                "30",
+            ),
+            (
+                "PAYMENT REQUIRED: 402 Payment Required: Plan required (Retry-After: 3600)",
+                "payment_required",
+                402,
+                "3600",
+            ),
+            (
+                "PAYMENT REQUIRED 10.5555/q.1 : 402 Payment Required: Plan required (Retry-After: 3600)",
+                "payment_required",
+                402,
+                "3600",
+            ),
+            (
+                "TEMPORARY ERROR: 503 Service Unavailable: restarting (Retry-After: 5)",
+                "temporary_error",
+                503,
+                "5",
+            ),
+            (
+                "TEMPORARY ERROR 10.5555/q.1 : 503 Service Unavailable: restarting (Retry-After: 5)",
+                "temporary_error",
+                503,
+                "5",
+            ),
+        ] {
+            let found = Found::Failed(error.into());
+            let row = row_for(&entry, &found, &HashMap::new());
+            assert_eq!(row.status, Status::Upstream, "{error}");
+            assert_eq!(row.notes, [error]);
+
+            let text = render_check(
+                "BibTeX",
+                std::slice::from_ref(&entry),
+                std::slice::from_ref(&found),
+                &HashMap::new(),
+            );
+            let report = crate::http_error::upstream_failure_report(&text)
+                .unwrap_or_else(|| panic!("no upstream failure in: {text}"));
+            assert_eq!(
+                (
+                    report.kind,
+                    report.http_status,
+                    report.retry_after.as_deref()
+                ),
+                (kind, Some(status), Some(retry_after)),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_stop_on_a_title_lookup_keeps_its_status_and_retry_after() {
+        let _key = EnvGuard::unset("OOKCITE_API_KEY");
+        // A plain title goes to /resolve. A title that compacts to a DOI goes
+        // to /lookup/doi, whose failure line is `<MARKER> <doi> : <status>`.
+        let titles = [
+            (
+                "/api/v1/resolve",
+                "Fast crystallisation of sheared colloidal suspensions",
+            ),
+            (
+                "/api/v1/lookup/doi",
+                "10.5555/queue.study of sheared colloids",
+            ),
+        ];
+        for (status, retry_after, marker, kind) in [
+            (429, "30", "RATE LIMITED", "rate_limited"),
+            (402, "3600", "PAYMENT REQUIRED", "payment_required"),
+            (503, "0", "TEMPORARY ERROR", "temporary_error"),
+        ] {
+            for (route, title) in titles {
+                let mock = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path(route))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("retry-after", retry_after)
+                            .set_body_json(json!({"message": "provider stop"})),
+                    )
+                    .mount(&mock)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/api/v1/reverse"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                    .mount(&mock)
+                    .await;
+                let bib = format!("@article{{k, title={{{title}}}}}");
+
+                let text = server(&mock)
+                    .check_bibliography(Parameters(args(&bib)))
+                    .await;
+
+                assert!(text.contains("[k] UPSTREAM ("), "{text}");
+                assert!(text.contains(&format!("\n    {marker}")), "{text}");
+                assert!(!text.contains("DOI lookup failed"), "{text}");
+                let report = crate::http_error::upstream_failure_report(&text)
+                    .unwrap_or_else(|| panic!("no upstream failure in: {text}"));
+                assert_eq!(
+                    (
+                        report.kind,
+                        report.http_status,
+                        report.retry_after.as_deref()
+                    ),
+                    (kind, Some(status), Some(retry_after)),
+                    "{route}: {text}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
