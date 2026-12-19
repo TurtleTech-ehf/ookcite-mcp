@@ -2,6 +2,11 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.4 - 2026-12-19
+#### Bugfixes
+- (**mcp**) harden OAuth bearer verification, DOI path segment safety (`doi_segments_safe`), bounded LaTeX accent depth, retraction audit non-2xx/429 handling, promoted status markers, URL/capability redaction, and `Server::try_new()` error propagation - (5453cfe) - Rohit Goswami
+
+- - -
 ## v0.8.3 - 2026-12-18
 #### Bugfixes
 - (**audit**) keep unread preprints unchecked and sync Cargo.lock in set-version.sh - (a7c93fb) - Rohit Goswami
