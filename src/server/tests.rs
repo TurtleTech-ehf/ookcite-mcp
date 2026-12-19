@@ -9403,6 +9403,7 @@ fn every_operation_failure_head_is_a_tool_error() {
         "ORCID search failed",
         "ORCID profile lookup failed",
         "ORCID ingest failed",
+        "List libraries failed",
     ];
     for head in heads {
         let rejected =

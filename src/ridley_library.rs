@@ -16,6 +16,9 @@ use crate::server::Server;
 use ookcite_mcp::endpoints;
 
 const DEFAULT_DASHBOARD_API: &str = "https://dashboard-api.turtletech.us/api/v1";
+/// The head of every `list_libraries` failure, so the tool error keeps the
+/// HTTP status.
+const LIST_LIBRARIES_FAILED: &str = "List libraries failed";
 pub(crate) const SAVE_INBOX_UNAVAILABLE: &str =
     "Ridley save inbox isn't available on this server yet.";
 
@@ -435,7 +438,7 @@ impl Server {
             .await
             .map_err(|error| {
                 format!(
-                    "Failed to list Ridley libraries: {}",
+                    "{LIST_LIBRARIES_FAILED}: {}",
                     crate::policy::scrub_error(&error)
                 )
             })?;
@@ -460,7 +463,7 @@ impl Server {
                     .into(),
             );
         }
-        Err(crate::http_error::prefixed_failure(response, "Failed to list Ridley libraries").await)
+        Err(crate::http_error::prefixed_failure(response, LIST_LIBRARIES_FAILED).await)
     }
 
     async fn resolve_library(&self, needle: &str) -> Result<LibrarySummary, String> {
@@ -1153,13 +1156,55 @@ mod tests {
             server.list_libraries(Parameters(ListLibrariesArgs {})),
         )
         .await;
-        assert!(
-            result.starts_with("Failed to list Ridley libraries:"),
-            "{result}"
-        );
+        assert!(result.starts_with("List libraries failed:"), "{result}");
         assert!(result.contains("TEMPORARY ERROR"), "{result}");
         let flagged = crate::http_error::upstream_failure_report(&result).unwrap();
         assert_eq!(flagged.http_status, Some(503));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_list_request_keeps_its_status() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(422).set_body_string("bad scope"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 422 Unprocessable Entity"),
+            "{result}"
+        );
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 422);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_ookcite_is_a_list_failure() {
+        let server = Server::new_with_base("http://127.0.0.1:9".into());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(result.starts_with("List libraries failed: "), "{result}");
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert!(structured["http_status"].is_null());
     }
 
     #[tokio::test]
