@@ -108,7 +108,7 @@ impl DiscoveryBases {
 pub(super) fn discovery_client(
     bases: Option<&DiscoveryBases>,
     timeout_secs: u64,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     let hosts = bases.map(DiscoveryBases::hosts).unwrap_or_default();
     crate::constants::build_provider_client(timeout_secs, hosts)
 }
@@ -127,11 +127,21 @@ pub(super) fn parse_doi_arg(raw: &str) -> Result<String, String> {
 
 /// Percent-encode a DOI for a provider path. The slash between the prefix
 /// and the suffix stays, because both indexes route on it.
-pub(super) fn doi_path(doi: &str) -> String {
-    doi.split('/')
+///
+/// A segment that is empty, `.`, or `..`, or that decodes to one of those,
+/// is rejected. URL parsers remove dot-segments before the request, so
+/// `10.1038/../../works/...` would leave `/works/doi:` and hit a different
+/// OpenAlex route. `?` and `#` are rejected for the same reason: they would
+/// start a query or a fragment if a caller forgot to encode them.
+pub(super) fn doi_path(doi: &str) -> Result<String, &'static str> {
+    if !crate::collection_entries::doi_segments_safe(doi) {
+        return Err("CLIENT ERROR: DOI is not safe to place in a provider path.");
+    }
+    Ok(doi
+        .split('/')
         .map(super::encode_path_segment)
         .collect::<Vec<_>>()
-        .join("/")
+        .join("/"))
 }
 
 /// A non-success provider answer: the status, and the body and `Retry-After`
@@ -297,9 +307,20 @@ mod tests {
     #[test]
     fn a_doi_path_keeps_the_prefix_slash_and_encodes_the_rest() {
         assert_eq!(
-            doi_path("10.1002/(sici)1097-4571(199806)49:8<693::aid-asi4>3.0.co;2-o"),
+            doi_path("10.1002/(sici)1097-4571(199806)49:8<693::aid-asi4>3.0.co;2-o").unwrap(),
             "10.1002/%28sici%291097-4571%28199806%2949%3A8%3C693%3A%3Aaid-asi4%3E3.0.co%3B2-o"
         );
+        let traversed = doi_path("10.1038/../../works/w2741809807").unwrap_err();
+        assert!(traversed.contains("not safe"), "{traversed}");
+        assert!(doi_path("10.1000/../../text/keywords").is_err());
+        assert!(doi_path("10.1000/foo?x=1").is_err());
+        assert!(doi_path("10.1000/foo#frag").is_err());
+        let encoded = doi_path("10.1000/nature.123").unwrap();
+        assert!(!encoded
+            .split('/')
+            .any(|segment| segment == "." || segment == ".."));
+        assert!(!encoded.contains('?'));
+        assert!(!encoded.contains('#'));
     }
 
     #[test]

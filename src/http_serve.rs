@@ -19,7 +19,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio_util::sync::CancellationToken;
 
-use crate::inbound_auth::{inbound_api_key, Gate, GateDeny, HttpAuthMode};
+use crate::inbound_auth::{oauth_bearer, Gate, GateDeny, HttpAuthMode};
 use crate::oidc_resource::{OidcPolicy, OidcVerifier};
 use crate::overrides::{OverrideStore, Transport};
 use crate::server::Server;
@@ -40,7 +40,11 @@ struct App {
 }
 
 impl App {
-    fn new(gate: Gate, cancel: CancellationToken, oauth: Option<OauthState>) -> Self {
+    fn new(
+        gate: Gate,
+        cancel: CancellationToken,
+        oauth: Option<OauthState>,
+    ) -> Result<Self, reqwest::Error> {
         // The SDK's default host list is loopback only. The gate already
         // decided which public names are this server, and the tool call
         // has to use that same list or a listed name stops at the
@@ -57,20 +61,19 @@ impl App {
         // Bearer and OAuth both front many accounts, so no request here may
         // borrow the process key.
         let shared = matches!(gate.auth, HttpAuthMode::Bearer | HttpAuthMode::Oauth);
+        let server = Server::try_new()?
+            .with_overrides(overrides)
+            .with_shared_http(shared);
         let service: McpService = StreamableHttpService::new(
-            move || {
-                Ok(Server::new()
-                    .with_overrides(overrides.clone())
-                    .with_shared_http(shared))
-            },
+            move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        Self {
+        Ok(Self {
             gate,
             service,
             oauth,
-        }
+        })
     }
 
     fn router(self) -> Router {
@@ -152,11 +155,13 @@ async fn dispatch(State(app): State<App>, mut req: Request) -> axum::response::R
         )
             .into_response();
     }
-    if let Err(deny) = app.gate.decide(req.headers()) {
-        return deny_response(&app, deny);
-    }
     if app.gate.auth == HttpAuthMode::Oauth {
-        let token = inbound_api_key(req.headers()).unwrap_or_default();
+        if let Err(deny) = host_and_origin(&app, req.headers()) {
+            return deny_response(&app, deny);
+        }
+        let Some(token) = oauth_bearer(req.headers()) else {
+            return deny_response(&app, GateDeny::Unauthorized);
+        };
         let accepted = match app.oauth.as_ref().and_then(|state| state.verifier.as_ref()) {
             Some(verifier) => verifier.verify(&token).await.is_ok(),
             None => false,
@@ -164,6 +169,8 @@ async fn dispatch(State(app): State<App>, mut req: Request) -> axum::response::R
         if !accepted {
             return deny_response(&app, GateDeny::Unauthorized);
         }
+    } else if let Err(deny) = app.gate.decide(req.headers()) {
+        return deny_response(&app, deny);
     }
     let (parts, body) = app.service.handle(req).await.into_parts();
     axum::response::Response::from_parts(parts, axum::body::Body::new(body))
@@ -266,7 +273,7 @@ pub async fn serve(bind: &str) -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         shutdown.cancel();
     });
-    let app = App::new(gate.clone(), cancel.clone(), oauth);
+    let app = App::new(gate.clone(), cancel.clone(), oauth)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     eprintln!(
@@ -315,7 +322,7 @@ mod tests {
             },
             verifier: None,
         });
-        let app = App::new(test_gate(auth), cancel.clone(), oauth);
+        let app = App::new(test_gate(auth), cancel.clone(), oauth).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let shutdown = cancel.clone();
@@ -439,7 +446,7 @@ mod tests {
 
     async fn spawn_gate(gate: Gate) -> (std::net::SocketAddr, CancellationToken) {
         let cancel = CancellationToken::new();
-        let app = App::new(gate, cancel.clone(), None);
+        let app = App::new(gate, cancel.clone(), None).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = cancel.clone();

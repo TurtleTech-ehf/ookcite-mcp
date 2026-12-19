@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(feature = "demo-mock")]
     if let Ok(base) = std::env::var("OOKCITE_DEMO_MOCK_BASE") {
-        let service = Server::new_demo(base)
+        let service = Server::new_demo(base)?
             .serve(rmcp::transport::io::stdio())
             .await?;
         service.waiting().await?;
@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "doctor") {
         // Stdout OK for human CLI; MCP never uses this path for JSON-RPC.
         println!("{}", Server::doctor_report_sync_prelude());
-        let report = Server::new().doctor_report().await;
+        let report = Server::try_new()?.doctor_report().await;
         println!("{report}");
         return Ok(());
     }
@@ -104,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // One person on this machine: keep the local override store.
-    let server = Server::new().with_overrides(overrides::OverrideStore::for_transport(
+    let server = Server::try_new()?.with_overrides(overrides::OverrideStore::for_transport(
         overrides::Transport::Stdio,
     ));
     let service = server.serve(rmcp::transport::io::stdio()).await?;
@@ -163,7 +163,7 @@ async fn run_cli_audit(args: &[String]) -> anyhow::Result<i32> {
         }
         return Ok(if local_issues.is_empty() { 0 } else { 1 });
     }
-    let report = Server::new().audit_bibliography_text(&content).await;
+    let report = Server::try_new()?.audit_bibliography_text(&content).await;
     println!("{report}");
     if !local_issues.is_empty() {
         println!("\nLocal syntax / ISBN check-digit findings:");

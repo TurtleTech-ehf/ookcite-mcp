@@ -114,6 +114,26 @@ pub fn sanitize_api_key(raw: &str) -> Option<String> {
     Some(key.to_string())
 }
 
+/// `Authorization: Bearer` for OAuth mode. An API key, including `Ookc_` /
+/// `OOKC_`, and `X-Api-Key` are not a sign-in token. The value still has to
+/// be a three-segment JWT; signature, issuer, audience, and expiry are
+/// checked separately and fail closed when no verifier is configured.
+pub fn oauth_bearer(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?;
+    let text = value.to_str().ok()?.trim();
+    let rest = text
+        .strip_prefix("Bearer ")
+        .or_else(|| text.strip_prefix("bearer "))?;
+    let token = sanitize_api_key(rest)?;
+    if token.to_ascii_lowercase().starts_with("ookc_") {
+        return None;
+    }
+    if token.chars().filter(|ch| *ch == '.').count() != 2 {
+        return None;
+    }
+    Some(token)
+}
+
 /// `Authorization: Bearer` or `X-Api-Key`. Other schemes are not a key.
 pub fn inbound_api_key(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get(AUTHORIZATION) {
@@ -196,6 +216,19 @@ impl Gate {
     }
 
     pub fn decide(&self, headers: &HeaderMap) -> Result<(), GateDeny> {
+        self.decide_with_oauth(headers, None)
+    }
+
+    /// OAuth admission. `proof` is the configured issuer policy and its JWKS.
+    /// `None` fails closed: a bearer that is not an API key is not a sign-in.
+    pub fn decide_with_oauth(
+        &self,
+        headers: &HeaderMap,
+        proof: Option<(
+            &crate::oidc_resource::OidcPolicy,
+            &jsonwebtoken::jwk::JwkSet,
+        )>,
+    ) -> Result<(), GateDeny> {
         let host = headers
             .get(reqwest::header::HOST)
             .and_then(|value| value.to_str().ok())
@@ -218,10 +251,18 @@ impl Gate {
                     Ok(())
                 }
             }
-            HttpAuthMode::Oauth => match inbound_api_key(headers).as_deref() {
-                Some(token) if !token.starts_with("ookc_") => Ok(()),
-                _ => Err(GateDeny::Unauthorized),
-            },
+            HttpAuthMode::Oauth => {
+                let Some(token) = oauth_bearer(headers) else {
+                    return Err(GateDeny::Unauthorized);
+                };
+                let Some((policy, jwks)) = proof else {
+                    return Err(GateDeny::Unauthorized);
+                };
+                match crate::oidc_resource::verify_access_token(&token, policy, jwks) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(GateDeny::Unauthorized),
+                }
+            }
         }
     }
 }
@@ -380,19 +421,163 @@ mod tests {
         headers.insert(reqwest::header::HOST, "localhost".parse().unwrap());
         headers.insert(AUTHORIZATION, "Bearer ookc_live".parse().unwrap());
         assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
+        headers.insert(AUTHORIZATION, "Bearer Ookc_live".parse().unwrap());
+        assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
+        headers.insert(AUTHORIZATION, "Bearer OOKC_live".parse().unwrap());
+        assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
 
         headers.insert(AUTHORIZATION, "Bearer a.b.c".parse().unwrap());
-        assert!(gate.decide(&headers).is_ok());
+        assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
 
         let long = format!("Bearer {}", "a".repeat(600));
         headers.insert(AUTHORIZATION, long.parse().unwrap());
-        assert!(
-            gate.decide(&headers).is_ok(),
-            "a sign-in token longer than an API key must reach verification"
-        );
+        assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
         let huge = format!("Bearer {}", "a".repeat(9000));
         headers.insert(AUTHORIZATION, huge.parse().unwrap());
         assert_eq!(gate.decide(&headers), Err(GateDeny::Unauthorized));
+
+        let mut api_key = HeaderMap::new();
+        api_key.insert(reqwest::header::HOST, "localhost".parse().unwrap());
+        api_key.insert("x-api-key", "not-an-api-key".parse().unwrap());
+        assert_eq!(gate.decide(&api_key), Err(GateDeny::Unauthorized));
+    }
+
+    #[test]
+    fn oauth_gate_verifies_a_signed_token_and_fails_closed_without_a_verifier() {
+        use base64::Engine;
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+
+        let mut rng = rand::thread_rng();
+        let private = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pem = private
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string();
+        let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.n().to_bytes_be());
+        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.e().to_bytes_be());
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "test",
+                "use": "sig",
+                "alg": "RS256",
+                "n": n,
+                "e": e
+            }]
+        }))
+        .unwrap();
+        let policy = crate::oidc_resource::OidcPolicy {
+            issuer: "https://id.example".into(),
+            audience: "https://api.example".into(),
+            extra: Vec::new(),
+            scope: "openid".into(),
+            resource: "https://api.example".into(),
+        };
+        let sign = |iss: &str, aud: &str, exp_offset: i64, alg_header: Header| {
+            let body = serde_json::json!({
+                "iss": iss,
+                "aud": aud,
+                "sub": "user-1",
+                "preferred_username": "ada",
+                "scope": "openid",
+                "iat": jsonwebtoken::get_current_timestamp(),
+                "exp": (jsonwebtoken::get_current_timestamp() as i64 + exp_offset) as u64,
+            });
+            encode(
+                &alg_header,
+                &body,
+                &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut rs = Header::new(jsonwebtoken::Algorithm::RS256);
+        rs.kid = Some("test".into());
+        let good = sign("https://id.example", "https://api.example", 60, rs.clone());
+        let gate = Gate {
+            auth: HttpAuthMode::Oauth,
+            origins: Vec::new(),
+            hosts: Gate::loopback_hosts(),
+            path: "/mcp".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::HOST, "localhost".parse().unwrap());
+        headers.insert(AUTHORIZATION, format!("Bearer {good}").parse().unwrap());
+        assert_eq!(
+            gate.decide(&headers),
+            Err(GateDeny::Unauthorized),
+            "an unconfigured verifier does not admit a signed token"
+        );
+        assert!(gate
+            .decide_with_oauth(&headers, Some((&policy, &jwks)))
+            .is_ok());
+
+        let wrong_aud = sign(
+            "https://id.example",
+            "https://other.example",
+            60,
+            rs.clone(),
+        );
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {wrong_aud}").parse().unwrap(),
+        );
+        assert_eq!(
+            gate.decide_with_oauth(&headers, Some((&policy, &jwks))),
+            Err(GateDeny::Unauthorized)
+        );
+
+        let wrong_iss = sign(
+            "https://evil.example",
+            "https://api.example",
+            60,
+            rs.clone(),
+        );
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {wrong_iss}").parse().unwrap(),
+        );
+        assert_eq!(
+            gate.decide_with_oauth(&headers, Some((&policy, &jwks))),
+            Err(GateDeny::Unauthorized)
+        );
+
+        let expired = sign("https://id.example", "https://api.example", -120, rs);
+        headers.insert(AUTHORIZATION, format!("Bearer {expired}").parse().unwrap());
+        assert_eq!(
+            gate.decide_with_oauth(&headers, Some((&policy, &jwks))),
+            Err(GateDeny::Unauthorized)
+        );
+
+        let mut hs = Header::new(jsonwebtoken::Algorithm::HS256);
+        hs.kid = Some("test".into());
+        let hmac = encode(
+            &hs,
+            &serde_json::json!({
+                "iss": "https://id.example",
+                "aud": "https://api.example",
+                "sub": "user-1",
+                "scope": "openid",
+                "iat": jsonwebtoken::get_current_timestamp(),
+                "exp": jsonwebtoken::get_current_timestamp() + 60,
+            }),
+            &EncodingKey::from_secret(b"not-the-jwks"),
+        )
+        .unwrap();
+        headers.insert(AUTHORIZATION, format!("Bearer {hmac}").parse().unwrap());
+        assert_eq!(
+            gate.decide_with_oauth(&headers, Some((&policy, &jwks))),
+            Err(GateDeny::Unauthorized)
+        );
+
+        let mut api_key = headers.clone();
+        api_key.insert("x-api-key", good.parse().unwrap());
+        api_key.remove(AUTHORIZATION);
+        assert_eq!(
+            gate.decide_with_oauth(&api_key, Some((&policy, &jwks))),
+            Err(GateDeny::Unauthorized)
+        );
     }
 
     #[tokio::test]

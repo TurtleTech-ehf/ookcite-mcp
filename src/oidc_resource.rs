@@ -168,7 +168,9 @@ fn verify_access_token_with(
     scope: &str,
     jwks: &JwkSet,
 ) -> Result<AccessSubject, VerifyFail> {
-    if token.starts_with("ookc_") || token.chars().filter(|c| *c == '.').count() != 2 {
+    if token.to_ascii_lowercase().starts_with("ookc_")
+        || token.chars().filter(|c| *c == '.').count() != 2
+    {
         return Err(VerifyFail::Rejected);
     }
     let header = decode_header(token).map_err(|_| VerifyFail::Rejected)?;

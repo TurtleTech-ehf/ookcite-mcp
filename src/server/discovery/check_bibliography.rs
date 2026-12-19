@@ -153,6 +153,7 @@ fn record_to_entry(record: &RisRecord, ordinal: usize) -> BibEntry {
         issue: first(&["IS"]),
         pages,
         doi,
+        alt_dois: Vec::new(),
         malformed_doi,
         isbn: first(&["SN"]),
     }
@@ -2707,6 +2708,7 @@ mod tests {
             issue: None,
             pages: None,
             doi: Some("10.1101/2025.01.02.123456".to_string()),
+            alt_dois: Vec::new(),
             malformed_doi: None,
             isbn: None,
         };
@@ -2803,6 +2805,7 @@ mod tests {
             issue: None,
             pages: None,
             doi: Some(doi.to_string()),
+            alt_dois: Vec::new(),
             malformed_doi: None,
             isbn: None,
         };

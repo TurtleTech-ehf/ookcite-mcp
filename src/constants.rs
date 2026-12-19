@@ -119,11 +119,10 @@ pub fn setup_help_block() -> String {
 pub fn build_api_client(
     timeout_secs: u64,
     default_headers: reqwest::header::HeaderMap,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     client_builder(timeout_secs)
         .default_headers(default_headers)
         .build()
-        .expect("ookcite-mcp: failed to build HTTP client")
 }
 
 /// Client for doi.org, Crossref, DataCite, and Zenodo.
@@ -135,7 +134,7 @@ pub fn build_api_client(
 pub fn build_provider_client(
     timeout_secs: u64,
     allowed_hosts: impl IntoIterator<Item = String>,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     let allowed = allowed_host_set(allowed_hosts);
     client_builder(timeout_secs)
         .https_only(true)
@@ -144,7 +143,6 @@ pub fn build_provider_client(
             redirect_action(attempt, allow)
         }))
         .build()
-        .expect("ookcite-mcp: failed to build provider HTTP client")
 }
 
 /// `true` when a redirect target is https on port 443, has no userinfo, and
@@ -295,7 +293,8 @@ mod tests {
 
     #[test]
     fn build_api_client_constructs() {
-        let client = build_api_client(5, reqwest::header::HeaderMap::new());
+        let client = build_api_client(5, reqwest::header::HeaderMap::new())
+            .expect("build_api_client constructs");
         // Client is cloneable/reusable; construction is the perf-critical path.
         let _ = client.clone();
     }
@@ -346,7 +345,8 @@ mod tests {
             .expect(0)
             .mount(&mock)
             .await;
-        let client = build_provider_client(5, ["127.0.0.1".to_string()]);
+        let client = build_provider_client(5, ["127.0.0.1".to_string()])
+            .expect("build_provider_client constructs");
         let error = client
             .get(format!("{}/handles/10.1000/x", mock.uri()))
             .send()

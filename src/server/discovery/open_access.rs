@@ -427,11 +427,11 @@ impl Server {
             // repository and preprint copies did not run.
             return self.degraded_open_access(&doi).await;
         };
-        let url = format!(
-            "{}/v2/{}",
-            bases.unpaywall.trim_end_matches('/'),
-            doi_path(&doi)
-        );
+        let path = match doi_path(&doi) {
+            Ok(path) => path,
+            Err(message) => return message.to_string(),
+        };
+        let url = format!("{}/v2/{}", bases.unpaywall.trim_end_matches('/'), path);
         match self
             .discovery_json("Unpaywall", &url, &[("email", email)])
             .await

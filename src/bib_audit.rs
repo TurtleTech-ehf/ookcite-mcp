@@ -4,12 +4,12 @@
 //! publisher-notice reading, and the text the tool returns. Counts in that
 //! text are the number of parsed entries in each status, not an estimate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::bibliographic::{claim_verdict, ClaimStatus};
-use crate::collection_entries::{looks_like_doi_token, normalize_doi_token};
+use crate::collection_entries::{doi_segments_safe, looks_like_doi_token, normalize_doi_token};
 use crate::tool_args::BibliographicClaim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +23,11 @@ pub struct BibEntry {
     pub volume: Option<String>,
     pub issue: Option<String>,
     pub pages: Option<String>,
-    /// Normalized DOI from the `doi` field or a doi.org `url`.
+    /// First normalized DOI from a `doi` field or a doi.org `url`.
     pub doi: Option<String>,
-    /// The `doi` field was present and was not a DOI.
+    /// Further distinct DOIs from repeated `doi` fields or doi.org `url`s.
+    pub alt_dois: Vec<String>,
+    /// A `doi` or `url` field was present and was not a DOI, and no DOI was recovered.
     pub malformed_doi: Option<String>,
     /// Optional ISBN field checked against ISO 2108 check digits.
     pub isbn: Option<String>,
@@ -42,7 +44,28 @@ pub struct RawBibEntry {
     pub separators: Vec<String>,
 }
 
+/// One entry may carry this many fields. Past that the parse is rejected
+/// so duplicate detection cannot scan an unbounded name list.
+const MAX_BIB_FIELDS: usize = 256;
+
+/// Brace groups deeper than this are rejected. Author unwrapping then
+/// stays a single bounded pass.
+const MAX_BRACE_DEPTH: usize = 32;
+
 impl BibEntry {
+    pub(crate) fn all_dois(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(doi) = self.doi.as_deref() {
+            out.push(doi);
+        }
+        for doi in &self.alt_dois {
+            if !out.contains(&doi.as_str()) {
+                out.push(doi.as_str());
+            }
+        }
+        out
+    }
+
     fn claim(&self) -> BibliographicClaim {
         BibliographicClaim {
             title: self.title.clone(),
@@ -298,7 +321,7 @@ pub fn parse_bibtex(content: &str) -> Result<Vec<BibEntry>, String> {
             crate::constants::AUDIT_BIB_MAX_BYTES
         ));
     }
-    let mut scan = Scan { src: content, i: 0 };
+    let mut scan = Scan::new(content, true);
     let mut entries = Vec::new();
     while scan.i < scan.src.len() {
         scan.skip_trivia();
@@ -316,7 +339,11 @@ pub fn parse_bibtex(content: &str) -> Result<Vec<BibEntry>, String> {
             continue;
         }
         if is_directive(&entry_type) {
-            scan.skip_directive()?;
+            if entry_type.eq_ignore_ascii_case("string") {
+                scan.read_string_defs()?;
+            } else {
+                scan.skip_directive()?;
+            }
             continue;
         }
         scan.skip_trivia();
@@ -330,8 +357,8 @@ pub fn parse_bibtex(content: &str) -> Result<Vec<BibEntry>, String> {
             }
         };
         let key = scan.read_key(closer)?;
-        let fields = scan.read_fields(closer)?;
-        entries.push(entry_from(entry_type, key, fields));
+        let ordered = scan.read_fields_ordered(closer)?;
+        entries.push(entry_from_ordered(entry_type, key, ordered));
         if entries.len() > crate::constants::AUDIT_BIB_MAX_ENTRIES {
             return Err(format!(
                 "bibliography has more than {} entries",
@@ -351,7 +378,7 @@ pub fn parse_bibtex_raw(content: &str) -> Result<Vec<RawBibEntry>, String> {
             crate::constants::AUDIT_BIB_MAX_BYTES
         ));
     }
-    let mut scan = Scan { src: content, i: 0 };
+    let mut scan = Scan::new(content, false);
     let mut entries = Vec::new();
     while scan.i < scan.src.len() {
         scan.skip_trivia();
@@ -409,9 +436,24 @@ fn is_directive(entry_type: &str) -> bool {
     )
 }
 
-fn entry_from(entry_type: String, key: String, fields: HashMap<String, String>) -> BibEntry {
+fn entry_from_ordered(entry_type: String, key: String, ordered: OrderedFields) -> BibEntry {
     let entry_type = entry_type.to_ascii_lowercase();
-    let (doi, malformed_doi) = doi_from_fields(&fields);
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut doi_values = Vec::new();
+    let mut url_values = Vec::new();
+    for (name, value) in ordered.fields {
+        let folded = name.to_ascii_lowercase();
+        if folded == "doi" {
+            doi_values.push(value.clone());
+        } else if folded == "url" {
+            url_values.push(value.clone());
+        }
+        fields.insert(folded, value);
+    }
+    let (dois, malformed_doi) = dois_from_values(&doi_values, &url_values);
+    let mut dois = dois.into_iter();
+    let doi = dois.next();
+    let alt_dois = dois.collect();
     BibEntry {
         key,
         title: fields.get("title").map(|value| plain_bib_text(value)),
@@ -428,6 +470,7 @@ fn entry_from(entry_type: String, key: String, fields: HashMap<String, String>) 
         issue: issue_field(&entry_type, &fields),
         pages: fields.get("pages").map(|value| plain_text(value)),
         doi,
+        alt_dois,
         malformed_doi,
         isbn: fields.get("isbn").map(|value| plain_text(value)),
         entry_type,
@@ -447,38 +490,82 @@ fn issue_field(entry_type: &str, fields: &HashMap<String, String>) -> Option<Str
     None
 }
 
-fn doi_from_fields(fields: &HashMap<String, String>) -> (Option<String>, Option<String>) {
-    if let Some(raw) = fields.get("doi") {
-        let shown = plain_text(raw);
-        return match clean_doi(&shown) {
-            Some(doi) => (Some(doi), None),
-            None => (None, Some(shown)),
-        };
+fn dois_from_values(doi_values: &[String], url_values: &[String]) -> (Vec<String>, Option<String>) {
+    let mut dois = Vec::new();
+    let mut malformed = None;
+    for raw in doi_values {
+        consider_locator(raw, true, &mut dois, &mut malformed);
     }
-    if let Some(raw) = fields.get("url") {
-        if let Some(doi) = clean_doi(&plain_text(raw)) {
-            return (Some(doi), None);
+    for raw in url_values {
+        consider_locator(raw, false, &mut dois, &mut malformed);
+    }
+    if dois.is_empty() {
+        (dois, malformed)
+    } else {
+        (dois, None)
+    }
+}
+
+fn consider_locator(
+    raw: &str,
+    from_doi_field: bool,
+    dois: &mut Vec<String>,
+    malformed: &mut Option<String>,
+) {
+    if let Some(expr) = crate::bib_source::bare_expr(raw) {
+        let expr = expr.trim();
+        let ident = !expr.is_empty()
+            && expr
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':'));
+        if ident {
+            if (from_doi_field || dois.is_empty()) && malformed.is_none() {
+                *malformed = Some(expr.to_string());
+            }
+            return;
         }
     }
-    (None, None)
+    let shown = plain_text(raw);
+    // Keep brace groups so `\href{url}{label}` can drop the label. `plain_text`
+    // deletes every brace first and would glue the label onto the DOI.
+    let candidate = crate::bib_source::bare_expr(raw).unwrap_or(raw);
+    match clean_doi(candidate) {
+        Some(doi) => {
+            if !dois.iter().any(|have| have == &doi) {
+                dois.push(doi);
+            }
+        }
+        None if from_doi_field && malformed.is_none() => *malformed = Some(shown),
+        None => {}
+    }
 }
 
 pub(crate) fn clean_doi(raw: &str) -> Option<String> {
     let glued: String = raw.split_whitespace().collect();
-    let unescaped = unescape_bib_specials(&glued);
-    let trimmed = unescaped.trim().trim_end_matches(['.', ',', ';', ')']);
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = strip_doi_prefix(&lower);
-    if looks_like_doi_token(rest) {
-        Some(normalize_doi_token(rest))
-    } else {
-        None
+    let decoded = decode_doi_literal(&glued);
+    let stripped = strip_latex_doi_commands(&decoded);
+    let lower = stripped.trim().to_ascii_lowercase();
+    let rest = strip_doi_prefixes(&lower);
+    let rest = rest.trim().trim_end_matches([',', ';', ')']);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if !doi_segments_safe(rest) {
+        return None;
     }
+    let rest = rest.trim_end_matches(['.', ',', ';', ')', '/']);
+    if !looks_like_doi_token(rest) {
+        return None;
+    }
+    let doi = normalize_doi_token(rest);
+    if !doi_segments_safe(&doi) {
+        return None;
+    }
+    Some(doi)
 }
 
-/// Turn `\_`, `\%`, `\#`, and `\&` back into the character. A DOI or URL copied
-/// from an escaped BibTeX field still has to match.
-fn unescape_bib_specials(value: &str) -> String {
+/// Unescape `\_`, `\%`, `\#`, and `\&`. An unescaped `?` or `#` ends a URL
+/// query or fragment; an escaped `\#` stays in the candidate so segment checks
+/// reject it instead of truncating.
+fn decode_doi_literal(value: &str) -> String {
     let mut out = String::new();
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -490,28 +577,138 @@ fn unescape_bib_specials(value: &str) -> String {
                     continue;
                 }
             }
+            out.push(ch);
+            continue;
+        }
+        if ch == '?' || ch == '#' {
+            break;
         }
         out.push(ch);
     }
     out
 }
 
-fn strip_doi_prefix(lower: &str) -> &str {
-    const PREFIXES: [&str; 7] = [
+fn strip_latex_doi_commands(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let rest = chars[index + 1..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if let Some(command) = ["url", "href", "doi"]
+                .into_iter()
+                .find(|command| rest.starts_with(*command))
+            {
+                index += 1 + command.len();
+                // `\href{url}{label}` has two arguments. The DOI lives in the
+                // URL. Copying both groups glues the label onto the DOI.
+                if command == "href" {
+                    skip_ascii_space(&chars, &mut index);
+                    if index < chars.len() && chars[index] == '{' {
+                        push_balanced_group(&chars, &mut index, &mut out);
+                    }
+                    skip_ascii_space(&chars, &mut index);
+                    if index < chars.len() && chars[index] == '{' {
+                        skip_balanced_group(&chars, &mut index);
+                    }
+                }
+                continue;
+            }
+        }
+        if matches!(chars[index], '<' | '>' | '{' | '}') {
+            index += 1;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn skip_ascii_space(chars: &[char], index: &mut usize) {
+    while *index < chars.len() && chars[*index].is_ascii_whitespace() {
+        *index += 1;
+    }
+}
+
+/// Copy the interior of a `{...}` group at `index`, dropping the braces.
+fn push_balanced_group(chars: &[char], index: &mut usize, out: &mut String) {
+    *index += 1;
+    let mut depth = 1usize;
+    while *index < chars.len() && depth > 0 {
+        let ch = chars[*index];
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                *index += 1;
+                return;
+            }
+        } else if !matches!(ch, '<' | '>') {
+            out.push(ch);
+        }
+        *index += 1;
+    }
+}
+
+/// Drop a `{...}` group at `index`, including nested groups.
+fn skip_balanced_group(chars: &[char], index: &mut usize) {
+    *index += 1;
+    let mut depth = 1usize;
+    while *index < chars.len() && depth > 0 {
+        if chars[*index] == '{' {
+            depth += 1;
+        } else if chars[*index] == '}' {
+            depth -= 1;
+        }
+        *index += 1;
+    }
+}
+
+fn strip_doi_prefixes(lower: &str) -> String {
+    const PREFIXES: [&str; 22] = [
+        "https://www.doi.org/doi/",
+        "http://www.doi.org/doi/",
+        "https://www.dx.doi.org/doi/",
+        "http://www.dx.doi.org/doi/",
         "https://doi.org/doi/",
         "http://doi.org/doi/",
+        "https://dx.doi.org/doi/",
+        "http://dx.doi.org/doi/",
+        "https://www.dx.doi.org/",
+        "http://www.dx.doi.org/",
+        "https://www.doi.org/",
+        "http://www.doi.org/",
         "https://dx.doi.org/",
         "http://dx.doi.org/",
         "https://doi.org/",
         "http://doi.org/",
+        "www.dx.doi.org/",
+        "www.doi.org/",
+        "dx.doi.org/",
+        "doi.org/",
         "doi:",
+        "doi/",
     ];
-    for prefix in PREFIXES {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            return rest;
+    let mut rest = lower;
+    loop {
+        let mut stripped = false;
+        for prefix in PREFIXES {
+            if let Some(next) = rest.strip_prefix(prefix) {
+                rest = next;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
-    lower
+    rest.to_string()
 }
 
 fn plain_text(value: &str) -> String {
@@ -596,15 +793,26 @@ fn push_author(authors: &mut Vec<String>, raw: &str) {
 }
 
 fn unwrap_outer_braces(value: &str) -> &str {
-    let mut current = value.trim();
-    while current.starts_with('{') && current.ends_with('}') && current.len() >= 2 {
-        let inner = &current[1..current.len() - 1];
-        if brace_depth_returns_to_zero(inner) {
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    for _ in 0..MAX_BRACE_DEPTH {
+        while start < end && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end.saturating_sub(start) < 2 || bytes[start] != b'{' || bytes[end - 1] != b'}' {
             break;
         }
-        current = inner.trim();
+        if brace_depth_returns_to_zero(&value[start + 1..end - 1]) {
+            break;
+        }
+        start += 1;
+        end -= 1;
     }
-    current
+    value[start..end].trim()
 }
 
 fn brace_depth_returns_to_zero(value: &str) -> bool {
@@ -632,9 +840,26 @@ fn brace_depth_returns_to_zero(value: &str) -> bool {
 /// Entries in `clean` map to an empty notice list (unless already flagged in
 /// `items`). Anything in `unchecked` or unrecognized is omitted so the caller
 /// falls back to external registration and publisher checks.
+///
+/// A top-level error document (non-`ok`/`200` status, an `error`/`errors`
+/// field, or a rate-limit, quota, or unavailable message) yields an empty map.
+/// `clean` on that document is not a corpus check.
 pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>> {
+    if error_payload(body) {
+        return HashMap::new();
+    }
     let mut out: HashMap<String, Vec<PublisherNotice>> = HashMap::new();
-    let mut seen_flagged: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_flagged: HashSet<String> = HashSet::new();
+    let unchecked: HashSet<String> = body
+        .get("unchecked")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().and_then(clean_doi))
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(items) = body.get("items").and_then(Value::as_array) {
         for item in items {
             let Some(doi) = item.get("id").and_then(Value::as_str).and_then(clean_doi) else {
@@ -693,7 +918,7 @@ pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>
             let Some(doi) = entry.as_str().and_then(clean_doi) else {
                 continue;
             };
-            if !seen_flagged.contains(&doi) {
+            if !seen_flagged.contains(&doi) && !unchecked.contains(&doi) {
                 out.entry(doi).or_default();
             }
         }
@@ -958,8 +1183,8 @@ pub fn render_audit(entries: &[BibEntry], outcomes: &HashMap<String, DoiOutcome>
     out.push(summary(&rows, with_doi));
     out.push(String::new());
     for (index, row) in rows.iter().enumerate() {
-        out.push(format!("{}. {}", index + 1, row.head));
-        out.extend(row.details.iter().cloned());
+        out.push(report_text(&format!("{}. {}", index + 1, row.head)));
+        out.extend(row.details.iter().map(|line| report_text(line)));
     }
     out.join("\n")
 }
@@ -981,55 +1206,142 @@ fn summary(rows: &[Row], with_doi: usize) -> String {
     format!("Audited {entries} entries, {with_doi} with a DOI.\n{breakdown}")
 }
 
+fn report_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\n' || ch == '\r' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn status_severity(status: AuditStatus) -> u8 {
+    match status {
+        AuditStatus::Retracted => 0,
+        AuditStatus::Withdrawn => 1,
+        AuditStatus::Concern => 2,
+        AuditStatus::Broken => 3,
+        AuditStatus::Mismatch => 4,
+        AuditStatus::Upstream => 5,
+        AuditStatus::Incomplete => 6,
+        AuditStatus::Unchecked => 7,
+        AuditStatus::NoDoi => 8,
+        AuditStatus::Ok => 9,
+    }
+}
+
+fn error_payload(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return true;
+    };
+    if obj.get("status").is_some_and(status_is_failure) {
+        return true;
+    }
+    if obj.get("error").is_some_and(error_field_set)
+        || obj.get("errors").is_some_and(error_field_set)
+    {
+        return true;
+    }
+    field_reports_failure(obj, "message")
+        || field_reports_failure(obj, "error")
+        || field_reports_failure(obj, "errors")
+}
+
+/// `ok` and HTTP 200 are the only success statuses. A missing status is not
+/// an error, so `{"crossref": {}}` stays a real empty publisher record.
+/// Any other status fails closed, even when `title`, `doi`, or `update-to`
+/// sit on the same object.
+fn status_is_failure(status: &Value) -> bool {
+    match status {
+        Value::Null => false,
+        Value::String(text) => {
+            let token = text.trim();
+            if token.is_empty() {
+                return false;
+            }
+            let lower = token.to_ascii_lowercase();
+            !(lower == "ok" || lower == "200")
+        }
+        Value::Number(number) => !number_is_http_ok(number),
+        _ => true,
+    }
+}
+
+fn number_is_http_ok(number: &serde_json::Number) -> bool {
+    number.as_u64() == Some(200) || number.as_i64() == Some(200)
+}
+
+fn error_field_set(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(_) | Value::Bool(true) => true,
+    }
+}
+
+fn field_reports_failure(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    obj.get(key).is_some_and(value_reports_failure)
+}
+
+fn value_reports_failure(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text_reports_failure(text),
+        Value::Array(items) => items.iter().any(value_reports_failure),
+        Value::Object(map) => map.values().any(value_reports_failure),
+        _ => false,
+    }
+}
+
+fn text_reports_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("quota")
+        || lower.contains("unavailable")
+}
+
+fn provider_was_checked(provider: Option<&Value>) -> bool {
+    let Some(provider) = provider else {
+        return false;
+    };
+    if error_payload(provider) {
+        return false;
+    }
+    if let Some(value) = provider.get("crossref") {
+        return value.is_object() && !error_payload(value);
+    }
+    if provider.get("update-to").is_some() || provider.get("relation").is_some() {
+        return !error_payload(provider);
+    }
+    if let Some(value) = provider.get("datacite") {
+        return value.is_object() && !error_payload(value);
+    }
+    provider.get("relatedIdentifiers").is_some() && !error_payload(provider)
+}
+
 fn row_for(entry: &BibEntry, outcomes: &HashMap<String, DoiOutcome>) -> Row {
-    let key = if entry.key.is_empty() {
+    let key_text = report_text(if entry.key.is_empty() {
         "(unnamed)"
     } else {
         entry.key.as_str()
-    };
-    let mut row = if let Some(raw) = &entry.malformed_doi {
+    });
+    let key = key_text.as_str();
+    let dois = entry.all_dois();
+    let mut row = if !dois.is_empty() {
+        merge_doi_rows(entry, key, &dois, outcomes)
+    } else if let Some(raw) = &entry.malformed_doi {
         Row {
             status: AuditStatus::Broken,
             head: format!("{key} | BROKEN | doi field is not a DOI: {raw}"),
             details: Vec::new(),
-        }
-    } else if let Some(doi) = &entry.doi {
-        if let Some(outcome) = outcomes.get(doi) {
-            match outcome {
-                DoiOutcome::Broken(reason) => Row {
-                    status: AuditStatus::Broken,
-                    head: format!("{key} | BROKEN | doi:{doi} | {reason}"),
-                    details: Vec::new(),
-                },
-                DoiOutcome::Upstream(detail) => {
-                    let title = entry.title.as_deref().unwrap_or("(no title)");
-                    Row {
-                        status: AuditStatus::Upstream,
-                        head: format!("{key} | UPSTREAM | doi:{doi} | {title}"),
-                        details: vec![detail.clone()],
-                    }
-                }
-                DoiOutcome::Resolved {
-                    metadata,
-                    provider,
-                    provider_error,
-                    corpus_notices,
-                } => resolved_row(
-                    entry,
-                    key,
-                    doi,
-                    metadata,
-                    provider.as_ref(),
-                    provider_error.as_deref(),
-                    corpus_notices.as_deref(),
-                ),
-            }
-        } else {
-            Row {
-                status: AuditStatus::Upstream,
-                head: format!("{key} | UPSTREAM | doi:{doi}"),
-                details: vec!["lookup did not return a result for this DOI".into()],
-            }
         }
     } else {
         let title = entry
@@ -1063,6 +1375,124 @@ fn row_for(entry: &BibEntry, outcomes: &HashMap<String, DoiOutcome>) -> Row {
         }
     }
     row
+}
+
+fn merge_doi_rows(
+    entry: &BibEntry,
+    key: &str,
+    dois: &[&str],
+    outcomes: &HashMap<String, DoiOutcome>,
+) -> Row {
+    let mut rows = Vec::with_capacity(dois.len());
+    let mut fingerprints = Vec::new();
+    for doi in dois {
+        if let Some(DoiOutcome::Resolved { metadata, .. }) = outcomes.get(*doi) {
+            if let Some(print) = record_fingerprint(metadata) {
+                fingerprints.push(print);
+            }
+        }
+        rows.push(one_doi_row(entry, key, doi, outcomes));
+    }
+    let mut best = 0usize;
+    for index in 1..rows.len() {
+        if status_severity(rows[index].status) < status_severity(rows[best].status) {
+            best = index;
+        }
+    }
+    let mut chosen = rows.swap_remove(best);
+    if chosen.status == AuditStatus::Ok && records_disagree(&fingerprints) {
+        let previous = chosen.status.label();
+        chosen.status = AuditStatus::Mismatch;
+        chosen.head = chosen.head.replacen(
+            &format!(" | {previous} | "),
+            &format!(" | {} | ", AuditStatus::Mismatch.label()),
+            1,
+        );
+        chosen
+            .details
+            .push("distinct DOIs resolved to different records".to_string());
+    }
+    chosen
+}
+
+fn one_doi_row(
+    entry: &BibEntry,
+    key: &str,
+    doi: &str,
+    outcomes: &HashMap<String, DoiOutcome>,
+) -> Row {
+    let Some(outcome) = outcomes.get(doi) else {
+        return Row {
+            status: AuditStatus::Upstream,
+            head: format!("{key} | UPSTREAM | doi:{doi}"),
+            details: vec!["lookup did not return a result for this DOI".into()],
+        };
+    };
+    match outcome {
+        DoiOutcome::Broken(reason) => Row {
+            status: AuditStatus::Broken,
+            head: format!("{key} | BROKEN | doi:{doi} | {reason}"),
+            details: Vec::new(),
+        },
+        DoiOutcome::Upstream(detail) => {
+            let title = entry.title.as_deref().unwrap_or("(no title)");
+            Row {
+                status: AuditStatus::Upstream,
+                head: format!("{key} | UPSTREAM | doi:{doi} | {title}"),
+                details: vec![report_text(detail)],
+            }
+        }
+        DoiOutcome::Resolved {
+            metadata,
+            provider,
+            provider_error,
+            corpus_notices,
+        } => resolved_row(
+            entry,
+            key,
+            doi,
+            metadata,
+            provider.as_ref(),
+            provider_error.as_deref(),
+            corpus_notices.as_deref(),
+        ),
+    }
+}
+
+fn record_fingerprint(metadata: &Value) -> Option<(String, Option<i32>)> {
+    let title = metadata.get("title").and_then(Value::as_str)?;
+    let title = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if title.is_empty() {
+        return None;
+    }
+    let year = metadata
+        .get("year")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            metadata
+                .get("date")
+                .and_then(|date| date.get("year"))
+                .and_then(Value::as_i64)
+        })
+        .and_then(|year| i32::try_from(year).ok());
+    Some((title, year))
+}
+
+fn records_disagree(prints: &[(String, Option<i32>)]) -> bool {
+    let Some((first_title, first_year)) = prints.first() else {
+        return false;
+    };
+    prints.iter().skip(1).any(|(title, year)| {
+        title != first_title
+            || match (first_year.as_ref(), year.as_ref()) {
+                (Some(left), Some(right)) => left != right,
+                _ => false,
+            }
+    })
 }
 
 /// Check every parsed entry for local syntax/check-digit issues (malformed DOI
@@ -1105,19 +1535,6 @@ fn resolved_row(
     provider_error: Option<&str>,
     corpus_notices: Option<&[PublisherNotice]>,
 ) -> Row {
-    let notices = resolved_notices(metadata, provider, corpus_notices);
-    let verdict = claim_verdict(metadata, &entry.claim());
-    let retraction_checked =
-        (provider.is_some() && provider_error.is_none()) || corpus_notices.is_some();
-    let (status, mut details) = classify(&notices, &verdict, retraction_checked);
-    if let Some(note) = manuscript_title_note(entry.title.as_deref(), &notices) {
-        details.push(note);
-    }
-    if let Some(error) = provider_error {
-        details.push(format!("retraction unchecked: {error}"));
-    } else if !retraction_checked {
-        details.push("retraction unchecked: no Crossref or DataCite record was read".to_string());
-    }
     let title = metadata
         .get("title")
         .and_then(Value::as_str)
@@ -1125,6 +1542,41 @@ fn resolved_row(
         .filter(|title| !title.is_empty())
         .or(entry.title.as_deref().filter(|title| !title.is_empty()))
         .unwrap_or("(no title)");
+    let has_corpus_notice = corpus_notices.is_some_and(|local| !local.is_empty());
+    if let Some(error) = provider_error
+        .filter(|error| !has_corpus_notice && crate::http_error::is_stopping_failure(error))
+    {
+        return Row {
+            status: AuditStatus::Upstream,
+            head: format!("{key} | UPSTREAM | doi:{doi} | {title}"),
+            details: vec![report_text(error)],
+        };
+    }
+    let notices = resolved_notices(metadata, provider, corpus_notices);
+    let verdict = claim_verdict(metadata, &entry.claim());
+    // Non-empty corpus notices are a completed local check. An empty `clean`
+    // list is authoritative only when the publisher read did not fail: a
+    // provider error still renders `retraction unchecked`, and the flag must
+    // agree with that line.
+    let corpus_authoritative = match corpus_notices {
+        Some(local) if !local.is_empty() => true,
+        Some(_) => provider_error.is_none() && provider.is_none_or(|p| !error_payload(p)),
+        None => false,
+    };
+    let retraction_checked =
+        (provider_was_checked(provider) && provider_error.is_none()) || corpus_authoritative;
+    let (status, mut details) = classify(&notices, &verdict, retraction_checked);
+    if let Some(note) = manuscript_title_note(entry.title.as_deref(), &notices) {
+        details.push(note);
+    }
+    if !retraction_checked {
+        if let Some(error) = provider_error {
+            details.push(format!("retraction unchecked: {error}"));
+        } else {
+            details
+                .push("retraction unchecked: no Crossref or DataCite record was read".to_string());
+        }
+    }
     Row {
         status,
         head: format!("{key} | {} | doi:{doi} | {title}", status.label()),
@@ -1208,9 +1660,20 @@ struct OrderedFields {
 struct Scan<'a> {
     src: &'a str,
     i: usize,
+    strings: HashMap<String, String>,
+    expand_strings: bool,
 }
 
 impl<'a> Scan<'a> {
+    fn new(src: &'a str, expand_strings: bool) -> Self {
+        Self {
+            src,
+            i: 0,
+            strings: HashMap::new(),
+            expand_strings,
+        }
+    }
+
     fn peek(&self) -> Option<char> {
         self.src[self.i..].chars().next()
     }
@@ -1289,6 +1752,57 @@ impl<'a> Scan<'a> {
         Err("unclosed BibTeX directive".into())
     }
 
+    fn read_string_defs(&mut self) -> Result<(), String> {
+        self.skip_trivia();
+        let closer = match self.bump() {
+            Some('{') => '}',
+            Some('(') => ')',
+            _ => return Ok(()),
+        };
+        self.skip_trivia();
+        if self.peek() == Some(',') {
+            self.bump();
+        }
+        loop {
+            self.skip_trivia();
+            let Some(ch) = self.peek() else {
+                return Err("BibTeX @string ended before it closed".into());
+            };
+            if ch == closer {
+                self.bump();
+                break;
+            }
+            if ch == ',' {
+                self.bump();
+                continue;
+            }
+            let name_at = self.i;
+            let name = self.read_ident();
+            if name.is_empty() {
+                return Err(format!("BibTeX string name missing at byte {name_at}"));
+            }
+            self.skip_trivia();
+            if self.bump() != Some('=') {
+                return Err(format!("BibTeX string {name} is missing '='"));
+            }
+            self.skip_trivia();
+            let value = self.read_value()?;
+            if value.len() > crate::constants::AUDIT_BIB_MAX_FIELD_BYTES {
+                return Err(format!(
+                    "BibTeX string {name} is {} bytes; the limit is {}",
+                    value.len(),
+                    crate::constants::AUDIT_BIB_MAX_FIELD_BYTES
+                ));
+            }
+            self.strings.insert(name.to_ascii_lowercase(), value);
+            self.skip_trivia();
+            if self.peek() == Some(',') {
+                self.bump();
+            }
+        }
+        Ok(())
+    }
+
     fn read_key(&mut self, closer: char) -> Result<String, String> {
         let mut key = String::new();
         loop {
@@ -1298,19 +1812,19 @@ impl<'a> Scan<'a> {
             if ch == ',' || ch == closer {
                 break;
             }
-            key.push(ch);
+            if ch == '{' || ch == '=' {
+                return Err(format!("citation key contains '{ch}'"));
+            }
             self.bump();
+            if ch == '\n' || ch == '\r' {
+                if !key.ends_with(' ') {
+                    key.push(' ');
+                }
+                continue;
+            }
+            key.push(ch);
         }
         Ok(key.trim().to_string())
-    }
-
-    fn read_fields(&mut self, closer: char) -> Result<HashMap<String, String>, String> {
-        let ordered = self.read_fields_ordered(closer)?;
-        let mut fields = HashMap::new();
-        for (name, value) in ordered.fields {
-            fields.insert(name.to_ascii_lowercase(), value);
-        }
-        Ok(fields)
     }
 
     fn read_fields_ordered(&mut self, closer: char) -> Result<OrderedFields, String> {
@@ -1320,6 +1834,7 @@ impl<'a> Scan<'a> {
         }
         let mut fields: Vec<(String, String)> = Vec::new();
         let mut separators: Vec<String> = Vec::new();
+        let mut field_at: HashMap<String, usize> = HashMap::new();
         loop {
             self.skip_trivia();
             let Some(ch) = self.peek() else {
@@ -1351,11 +1866,25 @@ impl<'a> Scan<'a> {
                     crate::constants::AUDIT_BIB_MAX_FIELD_BYTES
                 ));
             }
-            if let Some(existing) = fields
-                .iter_mut()
-                .find(|(field, _)| field.eq_ignore_ascii_case(&name))
-            {
-                existing.1 = value;
+            let folded = name.to_ascii_lowercase();
+            let repeatable = folded == "doi" || folded == "url";
+            if !repeatable {
+                if let Some(&index) = field_at.get(&folded) {
+                    fields[index].1 = value;
+                } else {
+                    if fields.len() >= MAX_BIB_FIELDS {
+                        return Err(format!(
+                            "BibTeX entry has more than {MAX_BIB_FIELDS} fields"
+                        ));
+                    }
+                    field_at.insert(folded, fields.len());
+                    fields.push((name, value));
+                    separators.push(format!("{before}={after}"));
+                }
+            } else if fields.len() >= MAX_BIB_FIELDS {
+                return Err(format!(
+                    "BibTeX entry has more than {MAX_BIB_FIELDS} fields"
+                ));
             } else {
                 fields.push((name, value));
                 separators.push(format!("{before}={after}"));
@@ -1384,8 +1913,18 @@ impl<'a> Scan<'a> {
                 Some('"') => ValuePart::Text(self.read_quoted()?),
                 Some(ch) if ch.is_ascii_digit() => ValuePart::Number(self.read_number()),
                 Some(_) => {
-                    bare = true;
-                    ValuePart::Macro(self.read_macro()?)
+                    let name = self.read_macro()?;
+                    if self.expand_strings {
+                        if let Some(value) = self.strings.get(&name.to_ascii_lowercase()).cloned() {
+                            ValuePart::Text(value)
+                        } else {
+                            bare = true;
+                            ValuePart::Macro(name)
+                        }
+                    } else {
+                        bare = true;
+                        ValuePart::Macro(name)
+                    }
                 }
                 None => return Err("BibTeX value ended early".into()),
             };
@@ -1426,6 +1965,11 @@ impl<'a> Scan<'a> {
         while let Some(ch) = self.bump() {
             if ch == '{' {
                 depth += 1;
+                if depth > MAX_BRACE_DEPTH {
+                    return Err(format!(
+                        "BibTeX value is nested more than {MAX_BRACE_DEPTH} braces deep"
+                    ));
+                }
                 out.push(ch);
             } else if ch == '}' {
                 depth -= 1;
@@ -1433,6 +1977,8 @@ impl<'a> Scan<'a> {
                     return Ok(out);
                 }
                 out.push(ch);
+            } else if ch == '%' {
+                self.take_percent(&mut out);
             } else {
                 out.push(ch);
             }
@@ -1447,17 +1993,46 @@ impl<'a> Scan<'a> {
         while let Some(ch) = self.bump() {
             if ch == '{' {
                 depth += 1;
+                if depth > MAX_BRACE_DEPTH {
+                    return Err(format!(
+                        "BibTeX value is nested more than {MAX_BRACE_DEPTH} braces deep"
+                    ));
+                }
                 out.push(ch);
             } else if ch == '}' {
                 depth = depth.saturating_sub(1);
                 out.push(ch);
             } else if ch == '"' && depth == 0 {
                 return Ok(out);
+            } else if ch == '%' {
+                self.take_percent(&mut out);
             } else {
                 out.push(ch);
             }
         }
         Err("unclosed quote in a BibTeX value".into())
+    }
+
+    fn take_percent(&mut self, out: &mut String) {
+        let escaped = out.chars().rev().take_while(|ch| *ch == '\\').count() % 2 == 1;
+        if escaped || self.percent_encoding_follows() {
+            out.push('%');
+            return;
+        }
+        while let Some(ch) = self.peek() {
+            if ch == '\n' {
+                break;
+            }
+            self.bump();
+        }
+    }
+
+    fn percent_encoding_follows(&self) -> bool {
+        let bytes = self.src.as_bytes();
+        let index = self.i;
+        index + 1 < bytes.len()
+            && bytes[index].is_ascii_hexdigit()
+            && bytes[index + 1].is_ascii_hexdigit()
     }
 
     fn read_number(&mut self) -> String {
@@ -1938,6 +2513,142 @@ mod tests {
     }
 
     #[test]
+    fn stopping_provider_error_overrides_clean_corpus_notices_as_upstream() {
+        let bib = parse_bibtex(
+            "@article{throttled, title={Left}, doi={10.1/throttled}}\n\
+             @article{restarting, title={Right}, doi={10.1/restarting}}\n\
+             @article{forbidden, title={Denied}, doi={10.1/forbidden}}",
+        )
+        .unwrap();
+        let flags = parse_library_flags(&json!({
+            "items": [],
+            "clean": ["doi:10.1/throttled", "doi:10.1/restarting", "doi:10.1/forbidden"],
+            "unchecked": []
+        }));
+        assert_eq!(flags.get("10.1/throttled"), Some(&Vec::new()));
+        assert_eq!(flags.get("10.1/restarting"), Some(&Vec::new()));
+        assert_eq!(flags.get("10.1/forbidden"), Some(&Vec::new()));
+
+        let throttled_err = "RATE LIMITED api.crossref.org for doi:10.1/throttled : \
+            429 Too Many Requests (Retry-After: 30)";
+        let restarting_err = "TEMPORARY ERROR api.crossref.org for doi:10.1/restarting : \
+            503 Service Unavailable";
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/throttled".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/throttled"}),
+                provider: None,
+                provider_error: Some(throttled_err.into()),
+                corpus_notices: flags.get("10.1/throttled").cloned(),
+            },
+        );
+        outcomes.insert(
+            "10.1/restarting".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Right", "doi": "10.1/restarting"}),
+                provider: None,
+                provider_error: Some(restarting_err.into()),
+                corpus_notices: flags.get("10.1/restarting").cloned(),
+            },
+        );
+        outcomes.insert(
+            "10.1/forbidden".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Denied", "doi": "10.1/forbidden"}),
+                provider: None,
+                provider_error: Some(
+                    "ACCESS DENIED api.crossref.org for doi:10.1/forbidden : 403 Forbidden".into(),
+                ),
+                corpus_notices: flags.get("10.1/forbidden").cloned(),
+            },
+        );
+
+        let report = render_audit(&bib, &outcomes);
+        assert!(
+            report.starts_with("Audited 3 entries, 3 with a DOI.\n1 UNCHECKED, 2 UPSTREAM."),
+            "{report}"
+        );
+        assert!(
+            report.contains("throttled | UPSTREAM | doi:10.1/throttled | Left"),
+            "{report}"
+        );
+        assert!(
+            report.contains("restarting | UPSTREAM | doi:10.1/restarting | Right"),
+            "{report}"
+        );
+        assert!(
+            report.contains("forbidden | UNCHECKED | doi:10.1/forbidden | Denied"),
+            "{report}"
+        );
+        assert!(!report.contains("| OK |"), "{report}");
+        let failure = crate::http_error::upstream_failure_report(&report)
+            .expect("stopping provider error must surface as an upstream failure report");
+        assert_eq!(failure.kind, "rate_limited");
+        assert_eq!(failure.http_status, Some(429));
+        assert_eq!(failure.retry_after.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn error_or_empty_provider_payload_is_never_marked_ok() {
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/x}}").unwrap();
+        let payloads = [
+            json!({"crossref": {"status": "429", "message": "Too Many Requests"}}),
+            json!({"crossref": {"status": 429, "message": "rate limit exceeded"}}),
+            json!({"status": "error", "message": "quota exceeded"}),
+            json!({"datacite": {"errors": [{"status": "429", "title": "Too many requests"}]}}),
+            json!({}),
+        ];
+        for payload in payloads {
+            let mut outcomes = HashMap::new();
+            outcomes.insert(
+                "10.1/x".into(),
+                DoiOutcome::Resolved {
+                    metadata: json!({"title": "Left", "doi": "10.1/x"}),
+                    provider: Some(payload.clone()),
+                    provider_error: None,
+                    corpus_notices: None,
+                },
+            );
+            let report = render_audit(&bib, &outcomes);
+            assert!(
+                report.contains("x | UNCHECKED | doi:10.1/x | Left"),
+                "payload {payload} must not be marked OK: {report}"
+            );
+            assert!(!report.contains("| OK |"), "{payload}: {report}");
+        }
+    }
+
+    #[test]
+    fn parse_library_flags_omits_clean_entries_also_listed_as_unchecked() {
+        let flags = parse_library_flags(&json!({
+            "items": [],
+            "clean": ["doi:10.1/overlap", "doi:10.1/clean"],
+            "unchecked": ["doi:10.1/overlap"]
+        }));
+        assert!(
+            !flags.contains_key("10.1/overlap"),
+            "DOI listed in both clean and unchecked must fall back externally: {flags:?}"
+        );
+        assert_eq!(flags.get("10.1/clean"), Some(&Vec::new()));
+
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/overlap}}").unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/overlap".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/overlap"}),
+                provider: None,
+                provider_error: None,
+                corpus_notices: flags.get("10.1/overlap").cloned(),
+            },
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| UNCHECKED |"), "{report}");
+        assert!(!report.contains("| OK |"), "{report}");
+    }
+
+    #[test]
     fn resolved_notices_detects_local_title_marks_and_deduplicates() {
         let dup = PublisherNotice {
             kind: NoticeKind::Retraction,
@@ -2045,6 +2756,442 @@ mod tests {
         assert!(
             report.contains("nodoi_ok | NO DOI | Valid ISBN Book"),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn rate_limit_quota_and_empty_provider_are_not_clean() {
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/x}}").unwrap();
+        let providers = [
+            json!({"crossref": {"status": "429", "message": "Too Many Requests"}}),
+            json!({"status": "error", "message": "quota exceeded"}),
+            json!({}),
+            json!({"crossref": {"status": 429, "message": "rate limit"}}),
+        ];
+        for provider in providers {
+            let mut outcomes = HashMap::new();
+            outcomes.insert(
+                "10.1/x".into(),
+                DoiOutcome::Resolved {
+                    metadata: json!({"title": "Left", "doi": "10.1/x"}),
+                    provider: Some(provider),
+                    provider_error: None,
+                    corpus_notices: None,
+                },
+            );
+            let report = render_audit(&bib, &outcomes);
+            assert!(
+                report.contains("| UNCHECKED |") || report.contains("| UPSTREAM |"),
+                "{report}"
+            );
+            assert!(!report.contains("| OK |"), "{report}");
+            assert!(!report.lines().nth(1).unwrap().contains("OK"), "{report}");
+        }
+    }
+
+    #[test]
+    fn error_status_beside_bibliographic_fields_is_not_ok() {
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/x}}").unwrap();
+        let providers = [
+            json!({
+                "crossref": {
+                    "status": "429",
+                    "message": "Too Many Requests",
+                    "title": ["Left"]
+                }
+            }),
+            json!({
+                "crossref": {
+                    "status": "error",
+                    "message": "quota exceeded",
+                    "doi": "10.1/x"
+                }
+            }),
+            json!({"status": "429", "message": "Too Many Requests", "update-to": []}),
+            json!({"crossref": {"status": "500", "message": "upstream unavailable"}}),
+            json!({
+                "crossref": {
+                    "status": "failed",
+                    "message": [{"message": "Too many requests"}]
+                }
+            }),
+        ];
+        for provider in providers {
+            let mut outcomes = HashMap::new();
+            outcomes.insert(
+                "10.1/x".into(),
+                DoiOutcome::Resolved {
+                    metadata: json!({"title": "Left", "doi": "10.1/x"}),
+                    provider: Some(provider),
+                    provider_error: None,
+                    corpus_notices: None,
+                },
+            );
+            let report = render_audit(&bib, &outcomes);
+            assert!(
+                report.contains("| UNCHECKED |") || report.contains("| UPSTREAM |"),
+                "{report}"
+            );
+            assert!(!report.contains("| OK |"), "{report}");
+            assert!(!report.lines().nth(1).unwrap().contains("OK"), "{report}");
+        }
+    }
+
+    #[test]
+    fn an_error_payload_does_not_mark_library_flags_clean() {
+        let flags = parse_library_flags(&json!({
+            "status": "429",
+            "message": "quota exceeded",
+            "clean": ["10.1/bad"],
+            "items": []
+        }));
+        assert!(
+            flags.is_empty(),
+            "clean on an error payload must not be stored: {flags:?}"
+        );
+        assert!(!flags.contains_key("10.1/bad"));
+    }
+
+    #[test]
+    fn an_empty_corpus_list_does_not_hide_a_provider_error() {
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/x}}").unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/x".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/x"}),
+                provider: Some(json!({"crossref": {"title": ["Left"]}})),
+                provider_error: Some("quota exceeded".to_string()),
+                corpus_notices: Some(Vec::new()),
+            },
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| UNCHECKED |"), "{report}");
+        assert!(
+            report.contains("retraction unchecked: quota exceeded"),
+            "{report}"
+        );
+        assert!(!report.contains("| OK |"), "{report}");
+
+        let notice = PublisherNotice {
+            kind: NoticeKind::Retraction,
+            doi: Some("10.5555/ret-1".to_string()),
+            date: Some("2024-05-01".to_string()),
+            from_title: false,
+            source: "ookcite-corpus".to_string(),
+        };
+        outcomes.insert(
+            "10.1/x".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/x"}),
+                provider: None,
+                provider_error: Some("quota exceeded".to_string()),
+                corpus_notices: Some(vec![notice]),
+            },
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| RETRACTED |"), "{report}");
+        assert!(
+            report.contains("retracted by doi:10.5555/ret-1 on 2024-05-01"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("retraction unchecked"),
+            "a corpus retraction is a completed check: {report}"
+        );
+    }
+
+    #[test]
+    fn an_href_label_is_not_glued_to_the_doi() {
+        assert_eq!(
+            clean_doi(r"\href{https://doi.org/10.5555/retracted}{paper}").as_deref(),
+            Some("10.5555/retracted")
+        );
+        let bib =
+            parse_bibtex(r"@article{k, url={\href{https://doi.org/10.5555/retracted}{paper}}}")
+                .unwrap();
+        assert_eq!(bib[0].doi.as_deref(), Some("10.5555/retracted"));
+    }
+
+    #[test]
+    fn unchecked_overlap_is_not_corpus_clean() {
+        let flags = parse_library_flags(&json!({
+            "items": [],
+            "clean": ["10.1/bad"],
+            "unchecked": ["10.1/bad"]
+        }));
+        assert!(
+            !flags.contains_key("10.1/bad"),
+            "a DOI listed as unchecked must not be stored as clean: {flags:?}"
+        );
+        let bib = parse_bibtex("@article{x, title={Left}, doi={10.1/bad}}").unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/bad".into(),
+            DoiOutcome::Resolved {
+                metadata: json!({"title": "Left", "doi": "10.1/bad"}),
+                provider: None,
+                provider_error: None,
+                corpus_notices: flags.get("10.1/bad").cloned(),
+            },
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(!report.contains("| OK |"), "{report}");
+        assert!(report.contains("| UNCHECKED |"), "{report}");
+    }
+
+    #[test]
+    fn a_retracted_sibling_doi_is_not_dropped() {
+        let bib = parse_bibtex(
+            "@article{k, title={Left}, year={2020}, doi={10.5555/retracted}, doi={10.1/fixed}}",
+        )
+        .unwrap();
+        assert_eq!(bib[0].doi.as_deref(), Some("10.5555/retracted"));
+        assert_eq!(bib[0].alt_dois, vec!["10.1/fixed".to_string()]);
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/fixed".into(),
+            resolved(
+                json!({"title": "Left", "date": {"year": 2020}}),
+                json!({
+                    "crossref": {
+                        "update-to": [{"type": "correction", "DOI": "10.1/erratum"}]
+                    }
+                }),
+            ),
+        );
+        outcomes.insert(
+            "10.5555/retracted".into(),
+            resolved(
+                json!({"title": "Left", "date": {"year": 2020}}),
+                json!({
+                    "crossref": {
+                        "update-to": [{"type": "retraction", "DOI": "10.5555/notice"}]
+                    }
+                }),
+            ),
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| RETRACTED |"), "{report}");
+        assert!(!report.contains("| OK |"), "{report}");
+        assert!(report.contains("1 RETRACTED."), "{report}");
+    }
+
+    #[test]
+    fn a_retracted_doi_in_the_url_is_kept_beside_the_doi_field() {
+        let bib = parse_bibtex(
+            "@article{k, title={Left}, year={2020}, doi={10.1/fixed}, \
+             url={https://doi.org/10.5555/retracted}}",
+        )
+        .unwrap();
+        assert_eq!(bib[0].doi.as_deref(), Some("10.1/fixed"));
+        assert_eq!(bib[0].alt_dois, vec!["10.5555/retracted".to_string()]);
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/fixed".into(),
+            resolved(
+                json!({"title": "Left", "date": {"year": 2020}}),
+                json!({"crossref": {}}),
+            ),
+        );
+        outcomes.insert(
+            "10.5555/retracted".into(),
+            resolved(
+                json!({"title": "Left", "date": {"year": 2020}}),
+                json!({
+                    "crossref": {
+                        "update-to": [{"type": "retraction", "DOI": "10.5555/notice"}]
+                    }
+                }),
+            ),
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| RETRACTED |"), "{report}");
+        assert!(!report.contains("| OK |"), "{report}");
+    }
+
+    #[test]
+    fn a_placeholder_doi_does_not_hide_a_doi_in_the_url() {
+        let bib = parse_bibtex(
+            "@article{k, title={Left}, doi={N/A}, url={https://doi.org/10.5555/retracted}}",
+        )
+        .unwrap();
+        assert_eq!(bib[0].doi.as_deref(), Some("10.5555/retracted"));
+        assert!(bib[0].malformed_doi.is_none());
+        assert!(bib[0].alt_dois.is_empty());
+    }
+
+    #[test]
+    fn wrapped_and_www_doi_strings_reduce_to_the_bare_doi() {
+        let from_url =
+            parse_bibtex(r"@article{k, url={\url{https://www.doi.org/10.1000/182}}}").unwrap();
+        assert_eq!(from_url[0].doi.as_deref(), Some("10.1000/182"));
+        let from_doi = parse_bibtex("@article{k, doi={doi:https://doi.org/10.1000/182}}").unwrap();
+        assert_eq!(from_doi[0].doi.as_deref(), Some("10.1000/182"));
+        assert_eq!(
+            clean_doi("https://doi.org/10.1000/182?nosfx=y#frag").as_deref(),
+            Some("10.1000/182")
+        );
+
+        let flags = parse_library_flags(&json!({
+            "items": [{
+                "id": "https://www.doi.org/10.1/bad",
+                "notices": [{"kind": "retraction", "doi": "10.5555/notice"}]
+            }],
+            "clean": ["10.1/bad"]
+        }));
+        let notices = flags
+            .get("10.1/bad")
+            .expect("www id and clean id share a key");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, NoticeKind::Retraction);
+    }
+
+    #[test]
+    fn a_string_macro_doi_is_the_defined_doi_and_an_unknown_macro_is_broken() {
+        let bib = parse_bibtex(
+            "@string{thedoi = {10.5555/retracted}}\n@article{k, title={Left}, doi = thedoi}",
+        )
+        .unwrap();
+        assert_eq!(bib[0].doi.as_deref(), Some("10.5555/retracted"));
+        assert!(bib[0].malformed_doi.is_none());
+
+        let unknown = parse_bibtex("@article{k, doi = notdefined}").unwrap();
+        assert!(unknown[0].doi.is_none());
+        assert_eq!(unknown[0].malformed_doi.as_deref(), Some("notdefined"));
+        let report = render_audit(&unknown, &HashMap::new());
+        assert!(report.contains("| BROKEN |"), "{report}");
+        assert!(!report.contains("| OK |"), "{report}");
+    }
+
+    #[test]
+    fn a_percent_comment_inside_a_doi_does_not_change_the_lookup_key() {
+        let bib = "@article{k, doi={10.5555/retracted% this is a comment\n}}\n";
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries[0].doi.as_deref(), Some("10.5555/retracted"));
+        let quoted =
+            parse_bibtex("@article{k, doi=\"10.5555/retracted% still a comment\n\"}\n").unwrap();
+        assert_eq!(quoted[0].doi.as_deref(), Some("10.5555/retracted"));
+        let encoded = parse_bibtex("@article{k, url={https://example.org/a%20b}}").unwrap();
+        assert!(encoded[0].doi.is_none());
+        let raw = parse_bibtex_raw("@article{k, url={https://example.org/a%20b}}\n").unwrap();
+        assert_eq!(
+            raw[0]
+                .fields
+                .iter()
+                .find(|(name, _)| name == "url")
+                .map(|(_, value)| value.as_str()),
+            Some("https://example.org/a%20b")
+        );
+    }
+
+    #[test]
+    fn a_brace_or_equals_in_the_citation_key_is_an_error() {
+        let err = parse_bibtex("@article{k title={Left}, doi={10.5555/retracted}}").unwrap_err();
+        assert!(err.contains("citation key contains"), "{err}");
+    }
+
+    #[test]
+    fn a_newline_in_the_key_or_upstream_detail_does_not_forge_a_report_line() {
+        let bib = "@article{a\n2. fake | OK | doi:10.1/nope | Clean, title={Left}, doi={10.1/x}}";
+        let entries = parse_bibtex(bib).unwrap();
+        assert!(!entries[0].key.contains('\n'), "{}", entries[0].key);
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/x".into(),
+            DoiOutcome::Upstream("provider down\n2. fake | OK | doi:10.1/nope | Clean".into()),
+        );
+        let report = render_audit(&entries, &outcomes);
+        assert!(report.contains("| UPSTREAM |"), "{report}");
+        assert!(
+            !report
+                .lines()
+                .any(|line| line.trim_start().starts_with("2. fake")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn too_many_fields_or_brace_layers_are_rejected() {
+        let mut fields = String::from("@article{k");
+        for index in 0..20_000 {
+            fields.push_str(&format!(", f{index}={{1}}"));
+        }
+        fields.push('}');
+        let too_many = parse_bibtex(&fields).unwrap_err();
+        assert!(too_many.contains("more than 256 fields"), "{too_many}");
+
+        let mut deep = String::from("@article{k, author={");
+        deep.push_str(&"{".repeat(20_000));
+        deep.push_str("Name");
+        deep.push_str(&"}".repeat(20_000));
+        deep.push_str("}}");
+        let too_deep = parse_bibtex(&deep).unwrap_err();
+        assert!(
+            too_deep.contains("nested more than 32 braces"),
+            "{too_deep}"
+        );
+    }
+
+    #[test]
+    fn disagreeing_records_for_two_dois_are_mismatch_not_ok() {
+        let bib = parse_bibtex("@article{k, doi={10.1/a}, doi={10.1/b}}").unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.1/a".into(),
+            resolved(json!({"title": "Alpha"}), json!({"crossref": {}})),
+        );
+        outcomes.insert(
+            "10.1/b".into(),
+            resolved(json!({"title": "Beta"}), json!({"crossref": {}})),
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("| MISMATCH |"), "{report}");
+        assert!(!report.contains("| OK |"), "{report}");
+        assert!(
+            report.contains("distinct DOIs resolved to different records"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn clean_doi_rejects_traversal_and_unsafe_segments() {
+        for rejected in [
+            "10.1038/../../works/W1",
+            "https://doi.org/10.1038/../../works/W1",
+            "10.1038/./works/W1",
+            "10.1038//works/W1",
+            "10.1038/works/..",
+            "10.1038/%2e%2e/works/W1",
+            "10.1038/%2E%2E",
+            "10.1038/%2e%2e%2fworks/W1",
+            "10.1000/foo%2Fbar",
+            "10.1000/foo%5cbar",
+            "10.1000/foo\x00bar",
+            "10.1000/foo%0abar",
+            r"10.1000/foo\#frag",
+        ] {
+            assert_eq!(clean_doi(rejected), None, "must reject {rejected:?}");
+        }
+
+        assert_eq!(
+            clean_doi("https://doi.org/10.1016/0304-5102(84)85118-4").as_deref(),
+            Some("10.1016/0304-5102(84)85118-4")
+        );
+        assert_eq!(
+            clean_doi("10.1088/0965-0393/22/5/055002").as_deref(),
+            Some("10.1088/0965-0393/22/5/055002")
+        );
+        assert_eq!(
+            clean_doi("https://dx.doi.org/10.1016/0022-3697(57)90059-8").as_deref(),
+            Some("10.1016/0022-3697(57)90059-8")
+        );
+
+        let bib = parse_bibtex("@article{k, doi={10.1038/../../works/W1}}").unwrap();
+        assert!(bib[0].doi.is_none());
+        assert_eq!(
+            bib[0].malformed_doi.as_deref(),
+            Some("10.1038/../../works/W1")
         );
     }
 

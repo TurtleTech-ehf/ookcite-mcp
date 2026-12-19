@@ -645,10 +645,19 @@ fn is_combining_mark(ch: char) -> bool {
     )
 }
 
+/// Nested braced accent arguments stop at this depth. Deeper text is copied
+/// with the braces and backslashes removed, so a few kilobytes of `\'{`
+/// cannot overflow the stack.
+const MAX_LATEX_ACCENT_DEPTH: usize = 8;
+
 /// Decode common BibTeX/LaTeX accent escapes (`\'e`, `\'{e}`, `\c{s}`, `\v c`,
 /// `\"{o}`, `{\o}`, `{\l}`, `\'{\i}`) and strip protective braces `{`/`}`
 /// while preserving inner text.
 pub(crate) fn decode_latex_accents(input: &str) -> String {
+    decode_latex_accents_at(input, 0)
+}
+
+fn decode_latex_accents_at(input: &str, depth: usize) -> String {
     if !input.contains('\\') && !input.contains('{') && !input.contains('}') {
         return input.to_string();
     }
@@ -676,7 +685,7 @@ pub(crate) fn decode_latex_accents(input: &str) -> String {
             while i < chars.len() && chars[i].is_whitespace() {
                 i += 1;
             }
-            i = consume_latex_accent_arg(&chars, i, &mut out);
+            i = consume_latex_accent_arg(&chars, i, &mut out, depth);
             continue;
         }
         if next.is_ascii_alphabetic() {
@@ -699,7 +708,7 @@ pub(crate) fn decode_latex_accents(input: &str) -> String {
                 if arg_pos < chars.len()
                     && (chars[arg_pos] == '{' || had_space || chars[arg_pos] == '\\')
                 {
-                    i = consume_latex_accent_arg(&chars, arg_pos, &mut out);
+                    i = consume_latex_accent_arg(&chars, arg_pos, &mut out, depth);
                     continue;
                 }
             }
@@ -724,27 +733,35 @@ pub(crate) fn decode_latex_accents(input: &str) -> String {
     out
 }
 
-fn consume_latex_accent_arg(chars: &[char], mut i: usize, out: &mut String) -> usize {
+fn consume_latex_accent_arg(chars: &[char], mut i: usize, out: &mut String, depth: usize) -> usize {
     if i >= chars.len() {
         return i;
     }
     if chars[i] == '{' {
         i += 1;
-        let mut depth = 1usize;
+        let mut brace_depth = 1usize;
         let start = i;
-        while i < chars.len() && depth > 0 {
+        while i < chars.len() && brace_depth > 0 {
             if chars[i] == '{' {
-                depth += 1;
+                brace_depth += 1;
             } else if chars[i] == '}' {
-                depth -= 1;
-                if depth == 0 {
+                brace_depth -= 1;
+                if brace_depth == 0 {
                     break;
                 }
             }
             i += 1;
         }
-        let inner: String = chars[start..i].iter().collect();
-        out.push_str(&decode_latex_accents(&inner));
+        if depth >= MAX_LATEX_ACCENT_DEPTH {
+            for ch in &chars[start..i] {
+                if *ch != '{' && *ch != '}' && *ch != '\\' {
+                    out.push(*ch);
+                }
+            }
+        } else {
+            let inner: String = chars[start..i].iter().collect();
+            out.push_str(&decode_latex_accents_at(&inner, depth + 1));
+        }
         if i < chars.len() && chars[i] == '}' {
             i += 1;
         }
@@ -977,12 +994,7 @@ fn iso4_tokens(value: &str) -> Vec<String> {
         .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
         .map(fold_alnum_token)
         .filter(|token| !token.is_empty())
-        .filter(|token| {
-            !matches!(
-                token.as_str(),
-                "the" | "of" | "and" | "a" | "an" | "for" | "in" | "on"
-            )
-        })
+        .filter(|token| !matches!(token.as_str(), "the" | "of" | "and" | "for" | "in" | "on"))
         .collect()
 }
 
@@ -1028,7 +1040,7 @@ fn journal_tokens(value: &str) -> Vec<String> {
             continue;
         }
         let expanded = match lower.as_str() {
-            "the" | "of" | "and" | "a" | "an" | "for" | "in" => continue,
+            "the" | "of" | "and" | "for" | "in" => continue,
             "j" | "jour" | "jrnl" | "journal" => "journal",
             "phys" | "physical" | "physics" => "phys",
             "chem" | "chemical" | "chemistry" => "chem",
@@ -1057,29 +1069,37 @@ fn journal_tokens(value: &str) -> Vec<String> {
     tokens
 }
 
+const MIN_TITLE_TOKENS: usize = 4;
+const MIN_TITLE_COVERAGE: f64 = 0.5;
+
 fn title_relation(claimed: &str, record: &str) -> Relation {
     let claim = content_tokens(claimed);
     let record_tokens = content_tokens(record);
     if claim.is_empty() || record_tokens.is_empty() {
         return Relation::Unchecked(format!("claimed {claimed}, record {record}"));
     }
-    if is_subsequence(&claim, &record_tokens) || is_subsequence(&record_tokens, &claim) {
+    if claim == record_tokens {
         return Relation::Agree;
     }
     let shared = claim
         .iter()
         .filter(|token| record_tokens.iter().any(|have| have == *token))
         .count();
+    if shared == 0 {
+        return Relation::Disagree(format!("claimed {claimed}, record {record}"));
+    }
+    let longer = claim.len().max(record_tokens.len());
+    let coverage = shared as f64 / longer as f64;
     let union = claim.len() + record_tokens.len() - shared;
-    let jaccard = if union == 0 {
-        1.0
-    } else {
-        shared as f64 / union as f64
-    };
-    if claim.len() >= 4 && record_tokens.len() >= 4 && jaccard < 0.25 {
-        Relation::Disagree(format!("claimed {claimed}, record {record}"))
-    } else {
+    let jaccard = shared as f64 / union as f64;
+    let enough = claim.len() >= MIN_TITLE_TOKENS && record_tokens.len() >= MIN_TITLE_TOKENS;
+    let overlapped = is_subsequence(&claim, &record_tokens)
+        || is_subsequence(&record_tokens, &claim)
+        || jaccard >= 0.25;
+    if enough && coverage >= MIN_TITLE_COVERAGE && overlapped {
         Relation::Agree
+    } else {
+        Relation::Disagree(format!("claimed {claimed}, record {record}"))
     }
 }
 
@@ -1454,5 +1474,103 @@ mod tests {
             format_verify_line("10.1051/0004-6361/202243940", &meta, Some(&other_corp))
                 .starts_with("MISMATCH ")
         );
+    }
+
+    #[test]
+    fn a_deeply_nested_latex_accent_returns() {
+        let depth = 1500;
+        let mut input = String::new();
+        for _ in 0..depth {
+            input.push_str(r"\'{");
+        }
+        input.push('e');
+        for _ in 0..depth {
+            input.push('}');
+        }
+        let decoded = decode_latex_accents(&input);
+        assert!(decoded.contains('e'), "{decoded}");
+        assert!(decoded.len() < input.len(), "{decoded}");
+    }
+
+    #[test]
+    fn a_short_or_trivial_title_does_not_verify_a_different_paper() {
+        let zebra = BibliographicClaim {
+            title: Some("Zebra".into()),
+            ..BibliographicClaim::default()
+        };
+        let line = format_verify_line("10.1021/j100134a002", &voth_1993(), Some(&zebra));
+        assert!(line.starts_with("MISMATCH "), "{line}");
+        assert!(line.contains("title:"), "{line}");
+
+        let one_word = BibliographicClaim {
+            title: Some("Feynman".into()),
+            ..BibliographicClaim::default()
+        };
+        let subsequence = format_verify_line("10.1021/j100134a002", &voth_1993(), Some(&one_word));
+        assert!(subsequence.starts_with("MISMATCH "), "{subsequence}");
+
+        let fragment = BibliographicClaim {
+            title: Some("Feynman path integral formulation".into()),
+            ..BibliographicClaim::default()
+        };
+        let low_coverage = format_verify_line("10.1021/j100134a002", &voth_1993(), Some(&fragment));
+        assert!(low_coverage.starts_with("MISMATCH "), "{low_coverage}");
+
+        let same = json!({
+            "title": "Zebra",
+            "authors": [{"family": "Ng"}],
+            "date": {"year": 2020}
+        });
+        let same_claim = BibliographicClaim {
+            title: Some("Zebra".into()),
+            ..BibliographicClaim::default()
+        };
+        assert!(
+            format_verify_line("10.1000/zebra", &same, Some(&same_claim)).starts_with("VALID "),
+            "the same one-word title still agrees"
+        );
+    }
+
+    #[test]
+    fn a_journal_section_letter_stays_distinct() {
+        let parent = json!({
+            "title": "Section test",
+            "authors": [{"family": "Ng"}],
+            "date": {"year": 2020},
+            "journal": "Physical Review"
+        });
+        let section_a = BibliographicClaim {
+            journal: Some("Physical Review A".into()),
+            ..BibliographicClaim::default()
+        };
+        let line = format_verify_line("10.1103/pra", &parent, Some(&section_a));
+        assert!(line.starts_with("MISMATCH "), "{line}");
+
+        let record_a = json!({
+            "title": "Section test",
+            "authors": [{"family": "Ng"}],
+            "date": {"year": 2020},
+            "journal": "Physical Review A"
+        });
+        for claimed in ["Physical Review A", "Phys. Rev. A", "PRA"] {
+            let claim = BibliographicClaim {
+                journal: Some(claimed.into()),
+                ..BibliographicClaim::default()
+            };
+            let line = format_verify_line("10.1103/pra", &record_a, Some(&claim));
+            assert!(line.starts_with("VALID "), "{claimed}: {line}");
+        }
+        let jpca = json!({
+            "title": "Section test",
+            "authors": [{"family": "Ng"}],
+            "date": {"year": 2020},
+            "journal": "The Journal of Physical Chemistry"
+        });
+        let claim_a = BibliographicClaim {
+            journal: Some("Journal of Physical Chemistry A".into()),
+            ..BibliographicClaim::default()
+        };
+        let line = format_verify_line("10.1021/jpca", &jpca, Some(&claim_a));
+        assert!(line.starts_with("MISMATCH "), "{line}");
     }
 }

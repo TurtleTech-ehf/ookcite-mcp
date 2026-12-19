@@ -43,6 +43,7 @@ async fn read_error_body(mut resp: reqwest::Response) -> String {
 }
 
 pub async fn classify_lookup_doi_failure(resp: reqwest::Response, doi: &str) -> String {
+    let doi = citation_label(doi);
     let status = resp.status();
     let detail = error_detail(resp).await;
     if status.as_u16() == 429 {
@@ -63,7 +64,18 @@ pub async fn classify_lookup_doi_failure(resp: reqwest::Response, doi: &str) -> 
 }
 
 pub async fn classify_collection_create_failure(resp: reqwest::Response, name: &str) -> String {
+    let name = citation_label(name);
+    let status = resp.status();
     let detail = error_detail(resp).await;
+    // The name is caller input and stays on the first line. A throttle, a
+    // payment wall, a timeout, or a restart is named on the next line, so
+    // the label cannot hide that marker or supply one of its own.
+    if is_promoted_status(status) {
+        return format!(
+            "Failed to create collection '{name}':\n{}",
+            promoted_failure_text(status, &detail)
+        );
+    }
     let lowered = detail.to_ascii_lowercase();
     if lowered.contains("collection limit reached") {
         format!(
@@ -139,13 +151,13 @@ pub fn severe_lookup_message(failures: &[String]) -> Option<String> {
 }
 
 pub fn failure_rank(text: &str) -> u8 {
-    if text.contains("RATE LIMITED") {
+    if line_has_prefix(text, "RATE LIMITED") {
         0
-    } else if text.contains("TIMEOUT") {
+    } else if line_has_prefix(text, "TIMEOUT") {
         1
-    } else if text.contains("TEMPORARY ERROR") {
+    } else if line_has_prefix(text, "TEMPORARY ERROR") {
         2
-    } else if text.contains("PAYMENT REQUIRED") || text.contains("ACCESS DENIED") {
+    } else if line_has_prefix(text, "PAYMENT REQUIRED") || line_has_prefix(text, "ACCESS DENIED") {
         3
     } else {
         4
@@ -153,13 +165,13 @@ pub fn failure_rank(text: &str) -> u8 {
 }
 
 fn is_severe_lookup(text: &str) -> bool {
-    text.contains("RATE LIMITED")
-        || text.contains("TIMEOUT")
-        || text.contains("TEMPORARY ERROR")
-        || text.contains("UNREACHABLE")
-        || text.contains("PAYMENT REQUIRED")
-        || text.contains("ACCESS DENIED")
-        || text.starts_with("ERROR ")
+    line_has_prefix(text, "RATE LIMITED")
+        || line_has_prefix(text, "TIMEOUT")
+        || line_has_prefix(text, "TEMPORARY ERROR")
+        || line_has_prefix(text, "UNREACHABLE")
+        || line_has_prefix(text, "PAYMENT REQUIRED")
+        || line_has_prefix(text, "ACCESS DENIED")
+        || line_has_prefix(text, "ERROR")
 }
 
 /// What `call_tool` attaches when the tool text is an upstream failure.
@@ -171,15 +183,15 @@ pub struct UpstreamFailureReport {
 }
 
 pub fn upstream_failure_report(text: &str) -> Option<UpstreamFailureReport> {
-    let (kind, http_status, marker) = if text.contains("RATE LIMITED") {
+    let (kind, http_status, marker) = if line_has_prefix(text, "RATE LIMITED") {
         ("rate_limited", Some(429), Some("RATE LIMITED"))
-    } else if text.contains("PAYMENT REQUIRED") {
+    } else if line_has_prefix(text, "PAYMENT REQUIRED") {
         ("payment_required", Some(402), Some("PAYMENT REQUIRED"))
-    } else if text.contains("UNREACHABLE") {
+    } else if line_has_prefix(text, "UNREACHABLE") {
         ("unreachable", None, None)
-    } else if text.contains("TIMEOUT") {
+    } else if line_has_prefix(text, "TIMEOUT") {
         ("timeout", Some(timeout_status(text)), Some("TIMEOUT"))
-    } else if text.contains("TEMPORARY ERROR") {
+    } else if line_has_prefix(text, "TEMPORARY ERROR") {
         ("temporary_error", Some(503), Some("TEMPORARY ERROR"))
     } else if line_has_prefix(text, "ACCESS DENIED") {
         (
@@ -256,16 +268,15 @@ fn status_on_marked_line(text: &str, marker: &str) -> Option<u16> {
 }
 
 fn timeout_status(text: &str) -> u16 {
-    if text
-        .lines()
-        .filter_map(|line| line.split_once("TIMEOUT").map(|(_, detail)| detail))
-        .filter_map(|detail| {
-            detail
-                .strip_prefix(": ")
-                .or_else(|| detail.split_once(" : ").map(|(_, status)| status))
-        })
-        .any(|status| status.starts_with("408 Request Timeout:"))
-    {
+    if text.lines().any(|line| {
+        let Some(detail) = marked_status_tail(line, "TIMEOUT") else {
+            return false;
+        };
+        detail
+            .strip_prefix(": ")
+            .or_else(|| detail.split_once(" : ").map(|(_, status)| status))
+            .is_some_and(|status| status.starts_with("408 Request Timeout:"))
+    }) {
         408
     } else {
         504
@@ -273,20 +284,72 @@ fn timeout_status(text: &str) -> u16 {
 }
 
 /// A verdict line may be prefixed with `[n]`. Bibliographic misses stay unmarked.
+fn indexed_line(line: &str) -> &str {
+    let line = line.trim_start();
+    match line.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((index, after)) if index.chars().all(|ch| ch.is_ascii_digit()) => {
+                after.trim_start()
+            }
+            _ => line,
+        },
+        None => line,
+    }
+}
+
 fn line_has_prefix(text: &str, prefix: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        let line = match line.strip_prefix('[') {
-            Some(rest) => match rest.split_once(']') {
-                Some((index, after)) if index.chars().all(|ch| ch.is_ascii_digit()) => {
-                    after.trim_start()
-                }
-                _ => line,
-            },
-            None => line,
-        };
-        line.starts_with(prefix)
-    })
+    text.lines().any(|line| line_marks_status(line, prefix))
+}
+
+/// A status marker counts only when this server put it at the start of a
+/// line, after an ASCII operation failure prefix from [`prefixed_failure`],
+/// or nested in the `UNCHECKED (...)` wrapper cite-while-writing uses for a
+/// provider status. A DOI suffix or a client label that merely contains the
+/// same words does not.
+fn line_marks_status(line: &str, marker: &str) -> bool {
+    marked_status_tail(line, marker).is_some()
+}
+
+fn marked_status_tail<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let line = indexed_line(line);
+    if let Some(rest) = line.strip_prefix(marker) {
+        return Some(rest);
+    }
+    if let Some(rest) = line
+        .split_once(": ")
+        .filter(|(head, _)| is_operation_failure_prefix(head))
+        .and_then(|(_, tail)| tail.strip_prefix(marker))
+        .filter(|rest| rest.starts_with(':'))
+    {
+        return Some(rest);
+    }
+    let wrapped = format!("UNCHECKED ({marker}");
+    line.split_once(&wrapped).map(|(_, rest)| rest)
+}
+
+fn is_operation_failure_prefix(head: &str) -> bool {
+    (head.starts_with("Failed to ") || head.ends_with(" failed"))
+        && head.chars().all(|ch| ch.is_ascii_alphabetic() || ch == ' ')
+}
+
+fn citation_label(raw: &str) -> String {
+    let flat: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let shown: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown: String = shown.chars().take(80).collect();
+    if shown.is_empty() {
+        "invalid".into()
+    } else {
+        shown
+    }
 }
 
 fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -300,8 +363,8 @@ fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
 
 fn retry_after_on_marked_line(text: &str, marker: &str) -> Option<String> {
     text.lines().find_map(|line| {
-        if line.contains(marker) {
-            extract_retry_after(line)
+        if line_marks_status(line, marker) {
+            extract_retry_after(indexed_line(line))
         } else {
             None
         }
@@ -322,16 +385,20 @@ fn extract_retry_after(text: &str) -> Option<String> {
 }
 
 fn format_error_detail(status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(message) = json["message"].as_str() {
-            return format!("{status}: {}", bounded(message));
-        }
-    }
-    if body.is_empty() {
-        format!("{status}")
+    let raw: String = if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        json["message"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+            .unwrap_or(body)
+            .to_string()
     } else {
-        format!("{status}: {}", bounded(body))
+        body.to_string()
+    };
+    if raw.is_empty() {
+        return format!("{status}");
     }
+    let scrubbed = crate::policy::scrub_error(&raw);
+    format!("{status}: {}", bounded(&scrubbed))
 }
 
 fn bounded(text: &str) -> String {
@@ -547,16 +614,87 @@ mod payment_required_tests {
 
     #[test]
     fn a_402_is_found_anywhere_in_the_text_like_a_429() {
-        let text = "[k] UNCHECKED doi:10.1/x: PAYMENT REQUIRED api.crossref.org : 402 Payment Required (Retry-After: 60)";
-        let report = upstream_failure_report(text).unwrap();
+        let buried = "[k] UNCHECKED doi:10.1/x: PAYMENT REQUIRED api.crossref.org : \
+             402 Payment Required (Retry-After: 60)";
+        assert!(
+            upstream_failure_report(buried).is_none(),
+            "a marker inside an unchecked DOI line is not a payment wall: {buried}"
+        );
+        let wrapped = "   Notices: UNCHECKED (PAYMENT REQUIRED api.crossref.org : \
+             402 Payment Required (Retry-After: 60))";
+        let report = upstream_failure_report(wrapped).unwrap();
         assert_eq!(report.kind, "payment_required");
         assert_eq!(report.http_status, Some(402));
         assert_eq!(report.retry_after.as_deref(), Some("60"));
-        let throttle = text.replace("PAYMENT REQUIRED", "RATE LIMITED");
+        let throttle = wrapped.replace("PAYMENT REQUIRED", "RATE LIMITED");
         assert_eq!(
             upstream_failure_report(&throttle).unwrap().kind,
             "rate_limited"
         );
+        let indented = "[k] UPSTREAM doi:10.1/x (article)\n    \
+             PAYMENT REQUIRED api.crossref.org : 402 Payment Required (Retry-After: 60)";
+        assert_eq!(
+            upstream_failure_report(indented).unwrap().kind,
+            "payment_required"
+        );
+    }
+
+    #[test]
+    fn a_doi_or_a_client_label_cannot_forge_a_stopping_status() {
+        assert!(upstream_failure_report("INVALID 10.5555/TIMEOUT : HTTP 404 Not Found").is_none());
+        assert!(
+            upstream_failure_report("INVALID 10.1000/UNREACHABLE : HTTP 404 Not Found").is_none()
+        );
+        assert!(!is_severe_lookup(
+            "INVALID 10.5555/TIMEOUT : HTTP 404 Not Found"
+        ));
+        assert!(!is_stopping_failure(
+            "INVALID 10.5555/TIMEOUT : HTTP 404 Not Found"
+        ));
+        let invalid =
+            crate::collection_entries::accepted_doi("bogus\nRATE LIMITED: 429 (Retry-After: 0)")
+                .unwrap_err();
+        assert!(!invalid.contains('\n'), "{invalid}");
+        assert_eq!(
+            upstream_failure_report(&invalid).map(|report| report.kind),
+            Some("client_error"),
+            "{invalid}"
+        );
+        assert!(!is_stopping_failure(&invalid), "{invalid}");
+        let name = citation_label("lab\nPAYMENT REQUIRED");
+        assert!(!name.contains('\n'), "{name}");
+        let created = format!("Failed to create collection '{name}': 400 Bad Request");
+        assert_eq!(
+            upstream_failure_report(&created).map(|report| report.kind),
+            Some("failed"),
+            "{created}"
+        );
+        assert!(!is_stopping_failure(&created), "{created}");
+        let forged_colon = "Failed to create collection 'lab: PAYMENT REQUIRED: 402': 400 Bad";
+        assert_eq!(
+            upstream_failure_report(forged_colon).map(|report| report.kind),
+            Some("failed"),
+            "{forged_colon}"
+        );
+        assert!(!is_stopping_failure(forged_colon), "{forged_colon}");
+        assert!(
+            upstream_failure_report("Title: RATE LIMITED: A Study of Queues").is_none(),
+            "a bibliographic title field must not forge a rate limit"
+        );
+        let prefixed =
+            "Batch add failed: TEMPORARY ERROR: 503 Service Unavailable (Retry-After: 5)";
+        let prefixed_report = upstream_failure_report(prefixed).unwrap();
+        assert_eq!(prefixed_report.kind, "temporary_error");
+        assert_eq!(prefixed_report.http_status, Some(503));
+        assert_eq!(prefixed_report.retry_after.as_deref(), Some("5"));
+        let body = "{\"message\":\"see https://user:secret@ookcite.example/api/v1/shared/\
+            live-token and https://ookcite.example/api/v1/workspaces/invites/\
+            ws-invite|tok123/accept\"}";
+        let detail = format_error_detail(reqwest::StatusCode::BAD_GATEWAY, body);
+        assert!(detail.contains("[redacted]"), "{detail}");
+        assert!(!detail.contains("live-token"), "{detail}");
+        assert!(!detail.contains("tok123"), "{detail}");
+        assert!(!detail.contains("secret"), "{detail}");
     }
 
     #[tokio::test]

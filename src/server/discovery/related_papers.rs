@@ -254,11 +254,11 @@ impl Server {
             return format!("ERROR {SOURCE} : provider access is disabled");
         };
         let base = bases.openalex.clone();
-        let seed_url = format!(
-            "{}/works/doi:{}",
-            base.trim_end_matches('/'),
-            doi_path(&doi)
-        );
+        let path = match doi_path(&doi) {
+            Ok(path) => path,
+            Err(message) => return message.to_string(),
+        };
+        let seed_url = format!("{}/works/doi:{}", base.trim_end_matches('/'), path);
         let seed = match self
             .openalex_get(&seed_url, &[("select", SEED_FIELDS.to_string())])
             .await

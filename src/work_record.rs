@@ -975,12 +975,11 @@ pub fn output_schema() -> Arc<JsonObject> {
         "additionalProperties": false
     });
 
-    Arc::new(
-        schema
-            .as_object()
-            .cloned()
-            .expect("schema literal is an object"),
-    )
+    let object = match schema {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    Arc::new(object)
 }
 
 /// Begin marker that a tool handler prepends to the record JSON.

@@ -107,7 +107,51 @@ pub fn redact_url(raw: &str) -> String {
         .split_once('?')
         .map(|(head, _)| head)
         .unwrap_or(without_fragment);
-    strip_encoded_userinfo(&strip_userinfo(without_query))
+    redact_capability_path(&strip_encoded_userinfo(&strip_userinfo(without_query)))
+}
+
+/// Share links and workspace invites keep the capability in the path.
+/// Drop that segment after userinfo is gone. Query and fragment are already
+/// removed by [`redact_url`].
+fn redact_capability_path(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        let lower = rest.to_ascii_lowercase();
+        let shared = lower.find("/shared/");
+        let invites = lower.find("/invites/");
+        let Some(at) = (match (shared, invites) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        }) else {
+            out.push_str(rest);
+            break;
+        };
+        let marker_len = if shared == Some(at) {
+            "/shared/".len()
+        } else {
+            "/invites/".len()
+        };
+        out.push_str(&rest[..at + marker_len]);
+        let after = &rest[at + marker_len..];
+        let seg_end = after
+            .find(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | ')' | '>' | '"' | '\'')
+            })
+            .unwrap_or(after.len());
+        if seg_end == 0 {
+            rest = after;
+            continue;
+        }
+        out.push_str("[redacted]");
+        rest = &after[seg_end..];
+    }
+    out
 }
 
 /// `scheme_end + "://".len()` is one offset shared by the prefix and the
@@ -151,7 +195,9 @@ fn strip_encoded_userinfo(url: &str) -> String {
             index = after;
             continue;
         }
-        let ch = url[index..].chars().next().unwrap();
+        let Some(ch) = url[index..].chars().next() else {
+            break;
+        };
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -231,7 +277,7 @@ fn find_url_start(text: &str) -> Option<usize> {
 
 /// A reqwest `Display` includes the full URL. Diagnostics print this instead.
 pub fn scrub_error(error: &impl std::fmt::Display) -> String {
-    redact_urls_in_text(&error.to_string())
+    redact_capability_path(&redact_urls_in_text(&error.to_string()))
 }
 
 #[cfg(test)]
@@ -392,6 +438,36 @@ mod tests {
             redact_urls_in_text("HtTpS://alice:hunter2@example.test/a?api_key=secret#frag"),
             "HtTpS://example.test/a"
         );
+    }
+
+    #[test]
+    fn share_and_invite_tokens_are_not_left_in_the_path() {
+        let shared = redact_url(
+            "https://user:secret@ookcite.example/api/v1/shared/share-token-value?x=1#frag",
+        );
+        assert_eq!(shared, "https://ookcite.example/api/v1/shared/[redacted]");
+        assert!(!shared.contains("share-token-value"), "{shared}");
+        assert!(!shared.contains("secret"), "{shared}");
+
+        let invite =
+            redact_url("https://ookcite.example/api/v1/workspaces/invites/ws-invite|tok123/accept");
+        assert_eq!(
+            invite,
+            "https://ookcite.example/api/v1/workspaces/invites/[redacted]/accept"
+        );
+        assert!(!invite.contains("tok123"), "{invite}");
+
+        let scrubbed = scrub_error(
+            &"error sending request for url \
+              (https://ookcite.example/api/v1/shared/live-share-token)",
+        );
+        assert!(scrubbed.contains("/shared/[redacted])"), "{scrubbed}");
+        assert!(!scrubbed.contains("live-share-token"), "{scrubbed}");
+
+        let bare =
+            scrub_error(&"upstream echoed /api/v1/workspaces/invites/ws-invite|tok123/accept");
+        assert!(bare.contains("/invites/[redacted]/accept"), "{bare}");
+        assert!(!bare.contains("tok123"), "{bare}");
     }
 
     #[test]

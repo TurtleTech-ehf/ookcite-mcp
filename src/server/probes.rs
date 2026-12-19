@@ -77,7 +77,9 @@ fn redact_bearer_tokens(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[index..].chars().next().unwrap();
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -121,7 +123,9 @@ fn redact_key_assignments(text: &str) -> String {
             index = end;
             continue;
         }
-        let ch = text[index..].chars().next().unwrap();
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -173,7 +177,9 @@ fn redact_ookc_keys(text: &str) -> String {
             index = end;
             continue;
         }
-        let ch = text[index..].chars().next().unwrap();
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
         out.push(ch);
         index += ch.len_utf8();
     }

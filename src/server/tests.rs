@@ -1,5 +1,7 @@
 //! Unit tests for MCP server handlers, provider stubs, and probe redaction.
 
+#![cfg(test)]
+
 use super::*;
 use crate::collection_entries::{
     format_collection_entry_line, person_from_name, resolve_entry_id_in_collection,
@@ -4315,18 +4317,26 @@ fn test_resolve_entry_id_accepts_bare_doi_and_doi_prefix() {
         }
     })];
     assert_eq!(
-        resolve_entry_id_in_collection(&entries, "10.1038/nature14539").as_deref(),
+        resolve_entry_id_in_collection(&entries, "10.1038/nature14539")
+            .unwrap()
+            .as_deref(),
         Some("doi:10.1038/nature14539")
     );
     assert_eq!(
-        resolve_entry_id_in_collection(&entries, "doi:10.1038/nature14539").as_deref(),
+        resolve_entry_id_in_collection(&entries, "doi:10.1038/nature14539")
+            .unwrap()
+            .as_deref(),
         Some("doi:10.1038/nature14539")
     );
     assert_eq!(
-        resolve_entry_id_in_collection(&entries, "DOI:10.1038/NATURE14539").as_deref(),
+        resolve_entry_id_in_collection(&entries, "DOI:10.1038/NATURE14539")
+            .unwrap()
+            .as_deref(),
         Some("doi:10.1038/nature14539")
     );
-    assert!(resolve_entry_id_in_collection(&entries, "10.9999/missing").is_none());
+    assert!(resolve_entry_id_in_collection(&entries, "10.9999/missing")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -4336,7 +4346,9 @@ fn test_resolve_entry_id_matches_opaque_id_case_insensitively() {
         "metadata": { "title": "X" }
     })];
     assert_eq!(
-        resolve_entry_id_in_collection(&entries, "entry-abc").as_deref(),
+        resolve_entry_id_in_collection(&entries, "entry-abc")
+            .unwrap()
+            .as_deref(),
         Some("entry-ABC")
     );
 }

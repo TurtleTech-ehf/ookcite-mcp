@@ -30,7 +30,13 @@ pub async fn validate_auth() {
         }
     };
 
-    let client = crate::constants::build_api_client(5, reqwest::header::HeaderMap::new());
+    let client = match crate::constants::build_api_client(5, reqwest::header::HeaderMap::new()) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("ookcite-mcp: WARNING: could not build HTTP client: {err}");
+            return;
+        }
+    };
     let resp = client
         .get(endpoints::ME.url(API, &[]))
         .header("origin", "https://ookcite.turtletech.us")
@@ -66,7 +72,10 @@ pub async fn validate_auth() {
 
 pub async fn check_for_updates() {
     let current = env!("CARGO_PKG_VERSION");
-    let client = crate::constants::build_api_client(3, reqwest::header::HeaderMap::new());
+    let client = match crate::constants::build_api_client(3, reqwest::header::HeaderMap::new()) {
+        Ok(client) => client,
+        Err(_) => return,
+    };
 
     #[derive(Deserialize)]
     struct NpmPackage {

@@ -8,7 +8,7 @@ use std::time::Instant;
 pub(super) fn provider_client(
     bases: Option<&crate::providers::ProviderBases>,
     timeout_secs: u64,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     let hosts = bases
         .map(crate::providers::ProviderBases::hosts)
         .unwrap_or_default();

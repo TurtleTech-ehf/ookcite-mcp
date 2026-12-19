@@ -831,11 +831,17 @@ fn server_page_url(record: &Value) -> Option<String> {
     meta_str(record, "url").and_then(normalized_url)
 }
 
-/// The first valid DOI among the `doi` field and then the `url` field.
+/// The first valid DOI among every `doi` field and then every `url` field.
 fn source_doi(entry: &RawBibEntry) -> Option<String> {
     for name in ["doi", "url"] {
-        if let Some(doi) = field_raw(entry, name).and_then(crate::bib_audit::clean_doi) {
-            return Some(doi);
+        for (_, value) in entry
+            .fields
+            .iter()
+            .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+        {
+            if let Some(doi) = crate::bib_audit::clean_doi(value) {
+                return Some(doi);
+            }
         }
     }
     None
@@ -1974,9 +1980,11 @@ mod tests {
         assert!(!out.contains("month = {jan}"), "{out}");
         let escaped = crate::bib_audit::clean_doi(r"10.1142/S021963361850016\_0016").unwrap();
         assert_eq!(escaped, "10.1142/s021963361850016_0016");
-        let mixed =
-            crate::bib_audit::clean_doi(r"https://doi.org/10.1000/abc\%20def\#frag").unwrap();
-        assert_eq!(mixed, "10.1000/abc%20def#frag");
+        let mixed = crate::bib_audit::clean_doi(r"https://doi.org/10.1000/a\_b\&c\%2bd").unwrap();
+        assert_eq!(mixed, "10.1000/a_b&c%2bd");
+        let unsafe_escaped =
+            crate::bib_audit::clean_doi(r"https://doi.org/10.1000/abc\%20def\#frag");
+        assert!(unsafe_escaped.is_none());
     }
 
     #[test]

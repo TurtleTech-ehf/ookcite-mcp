@@ -214,14 +214,17 @@ pub fn plan_metered_batch(
     }
 }
 
+/// Format one collection-member line for verify_references output.
+pub fn format_member_valid_line(doi: &str, title: Option<&str>) -> String {
+    let t = title.unwrap_or("(in your collection)");
+    format!("VALID {doi} : {t} [collection — not metered]")
+}
+
 /// Format collection-member lines for verify_references output.
 pub fn format_member_valid_lines(members: &[(String, Option<String>)]) -> Vec<String> {
     members
         .iter()
-        .map(|(doi, title)| {
-            let t = title.as_deref().unwrap_or("(in your collection)");
-            format!("VALID {doi} : {t} [collection — not metered]")
-        })
+        .map(|(doi, title)| format_member_valid_line(doi, title.as_deref()))
         .collect()
 }
 

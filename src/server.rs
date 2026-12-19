@@ -1,9 +1,9 @@
 //! MCP server: tool router, HTTP client, and handlers.
 
 use crate::batch_limits::{
-    batch_add_shortfall_line, collect_dois_from_collection_body, format_member_valid_lines,
-    format_usage_report, plan_metered_batch, read_only_concurrency, BatchLookupItem,
-    DoiResponseCache, MeQuota,
+    batch_add_shortfall_line, collect_dois_from_collection_body, format_member_valid_line,
+    format_member_valid_lines, format_usage_report, plan_metered_batch, read_only_concurrency,
+    BatchLookupItem, DoiResponseCache, MeQuota,
 };
 use crate::bib_audit::{audit_quota_refusal, parse_bibtex, render_audit, AuditQuota, DoiOutcome};
 use crate::bib_export::{self, BibOptions};
@@ -185,25 +185,25 @@ pub struct Server {
 
 #[tool_router]
 impl Server {
-    pub fn new() -> Self {
+    pub fn try_new() -> Result<Self, reqwest::Error> {
         // The bearer is attached per request. A default header would leak a
         // process key onto HTTP calls that did not present one.
         let providers = crate::providers::ProviderBases::from_env();
         let discovery = discovery::DiscoveryBases::production();
-        Self {
+        Ok(Self {
             tool_router: Self::tool_router()
                 + Self::ridley_tool_router()
                 + discovery::discovery_routers(),
-            http: build_api_client(30, reqwest::header::HeaderMap::new()),
-            provider_http: provider_client(providers.as_ref(), 30),
-            discovery_http: discovery::discovery_client(Some(&discovery), 30),
+            http: build_api_client(30, reqwest::header::HeaderMap::new())?,
+            provider_http: provider_client(providers.as_ref(), 30)?,
+            discovery_http: discovery::discovery_client(Some(&discovery), 30)?,
             discovery: Some(discovery),
             api_base: api_base_url(),
             doi_cache: shared_doi_cache().clone(),
             providers,
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
-        }
+        })
     }
 
     /// Use the override store the entry point chose with
@@ -694,10 +694,9 @@ impl Server {
             if doi.to_ascii_lowercase().starts_with("10.5281/zenodo.") {
                 match self.zenodo_record(doi).await {
                     Ok(Some(zenodo)) => {
-                        record
-                            .as_object_mut()
-                            .expect("provider record is an object")
-                            .insert("zenodo".into(), zenodo);
+                        if let Some(map) = record.as_object_mut() {
+                            map.insert("zenodo".into(), zenodo);
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => return Err(provider_failure(doi, error)),
@@ -1869,10 +1868,7 @@ impl Server {
                             "DEGRADED {doi} : {shown_title} [collection — publisher read failed: {reason}]"
                         )
                     }
-                    _ => format_member_valid_lines(&[(doi.clone(), title.clone())])
-                        .into_iter()
-                        .next()
-                        .expect("one member produces one line"),
+                    _ => format_member_valid_line(doi, title.as_deref()),
                 };
                 (doi.clone(), line)
             })
@@ -1980,9 +1976,9 @@ impl Server {
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for entry in &entries {
-            if let Some(doi) = &entry.doi {
-                if seen.insert(doi.clone()) {
-                    unique.push(doi.clone());
+            for doi in entry.all_dois() {
+                if seen.insert(doi.to_string()) {
+                    unique.push(doi.to_string());
                 }
             }
         }
@@ -2628,7 +2624,7 @@ impl Server {
         needle: &str,
     ) -> Result<String, String> {
         let entries = self.fetch_collection_entries(col_id).await?;
-        if let Some(id) = resolve_entry_id_in_collection(&entries, needle) {
+        if let Some(id) = resolve_entry_id_in_collection(&entries, needle)? {
             return Ok(id);
         }
         // If it already looks like an opaque id (not a DOI alias), pass through for the API
@@ -4381,11 +4377,15 @@ impl Server {
             Ok(e) => e,
             Err(e) => return e,
         };
-        let Some(eid) = resolve_entry_id_in_collection(&entries, &args.entry_id) else {
-            return format!(
-                "Entry not found in collection for reference '{}'. Use search_collection to list entry_id values (or pass a bare DOI / doi:10.x/y).",
-                args.entry_id.trim()
-            );
+        let eid = match resolve_entry_id_in_collection(&entries, &args.entry_id) {
+            Ok(Some(eid)) => eid,
+            Ok(None) => {
+                return format!(
+                    "Entry not found in collection for reference '{}'. Use search_collection to list entry_id values (or pass a bare DOI / doi:10.x/y).",
+                    args.entry_id.trim()
+                );
+            }
+            Err(error) => return error,
         };
         let Some(current) = entry_metadata_by_id(&entries, &eid) else {
             return format!("Entry {eid} has no stored metadata to edit.");
@@ -5720,41 +5720,47 @@ impl Server {
     /// A server whose OokCite, Crossref, DataCite, Zenodo, doi.org, Unpaywall
     /// and OpenAlex calls all go to one mock base URL over plain http. Built
     /// only with the `demo-mock` feature, for the recorded demo.
-    pub fn new_demo(base: String) -> Self {
+    pub fn new_demo(base: String) -> Result<Self, reqwest::Error> {
         let base = base.trim_end_matches('/').to_string();
-        let client = || {
+        let build_client = || {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
-                .expect("ookcite-mcp: failed to build demo HTTP client")
         };
-        Self {
+        Ok(Self {
             tool_router: Self::tool_router()
                 + Self::ridley_tool_router()
                 + discovery::discovery_routers(),
-            http: client(),
-            provider_http: client(),
-            discovery_http: client(),
+            http: build_client()?,
+            provider_http: build_client()?,
+            discovery_http: build_client()?,
             discovery: Some(discovery::DiscoveryBases::shared(base.clone())),
             api_base: base.clone(),
             doi_cache: DoiResponseCache::with_default_ttl(),
             providers: Some(crate::providers::ProviderBases::shared(base)),
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
-        }
+        })
     }
 }
 
 #[cfg(test)]
 impl Server {
+    pub(crate) fn new() -> Self {
+        Self::try_new().expect("ookcite-mcp: failed to build test HTTP client")
+    }
+
     fn new_with_base(api_base: String) -> Self {
         Self {
             tool_router: Self::tool_router()
                 + Self::ridley_tool_router()
                 + discovery::discovery_routers(),
-            http: build_api_client(5, reqwest::header::HeaderMap::new()),
-            provider_http: provider_client(None, 5),
-            discovery_http: discovery::discovery_client(None, 5),
+            http: build_api_client(5, reqwest::header::HeaderMap::new())
+                .expect("ookcite-mcp: failed to build test HTTP client"),
+            provider_http: provider_client(None, 5)
+                .expect("ookcite-mcp: failed to build test provider HTTP client"),
+            discovery_http: discovery::discovery_client(None, 5)
+                .expect("ookcite-mcp: failed to build test discovery HTTP client"),
             discovery: None,
             api_base,
             doi_cache: DoiResponseCache::with_default_ttl(),
