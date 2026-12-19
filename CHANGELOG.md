@@ -2,6 +2,11 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.5 - 2026-12-19
+#### Bugfixes
+- (**audit**) preserve raw provider error markers (`status` and `Retry-After`) on failed DOI-shaped title lookups in `check_bibliography`
+
+- - -
 ## v0.8.4 - 2026-12-19
 #### Bugfixes
 - (**mcp**) harden OAuth bearer verification, DOI path segment safety (`doi_segments_safe`), bounded LaTeX accent depth, retraction audit non-2xx/429 handling, promoted status markers, URL/capability redaction, and `Server::try_new()` error propagation - (5453cfe) - Rohit Goswami
