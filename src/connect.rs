@@ -529,16 +529,62 @@ pub fn random_journey_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-async fn decode_response<T: for<'de> Deserialize<'de>>(
+/// Largest 2xx JSON response body read from the connect dashboard or `/me` (1 MiB).
+const CONNECT_BODY_LIMIT: usize = 1024 * 1024;
+/// Largest non-2xx error body parsed for a structured connect error code (64 KiB).
+const CONNECT_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+fn declared_content_length(response: &reqwest::Response) -> Option<u64> {
+    response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    })
+}
+
+/// Read and deserialize an HTTP JSON body while enforcing a hard byte cap.
+///
+/// Rejects responses whose declared `Content-Length` exceeds `max_bytes`
+/// before reading any body bytes, and aborts streaming as soon as received
+/// chunks would cross `max_bytes`.
+async fn read_capped_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, ConnectError> {
+    let declared_length = declared_content_length(&response);
+    if declared_length.is_some_and(|len| u64::try_from(max_bytes).is_ok_and(|limit| len > limit)) {
+        return Err(ConnectError::InvalidResponse);
+    }
+    let initial_capacity = declared_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ConnectError::InvalidResponse)?
+    {
+        if buf
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|next_len| next_len > max_bytes)
+        {
+            return Err(ConnectError::InvalidResponse);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| ConnectError::InvalidResponse)
+}
+
+async fn decode_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, ConnectError> {
     if !response.status().is_success() {
         return Err(response_error(response).await);
     }
-    response
-        .json::<T>()
-        .await
-        .map_err(|_| ConnectError::InvalidResponse)
+    read_capped_json(response, CONNECT_BODY_LIMIT).await
 }
 
 async fn response_error(response: reqwest::Response) -> ConnectError {
@@ -547,8 +593,7 @@ async fn response_error(response: reqwest::Response) -> ConnectError {
         error: Option<String>,
     }
     let status = response.status();
-    let code = response
-        .json::<ErrorBody>()
+    let code = read_capped_json::<ErrorBody>(response, CONNECT_ERROR_BODY_LIMIT)
         .await
         .ok()
         .and_then(|body| body.error);
@@ -594,4 +639,124 @@ pub fn redact_diagnostic(message: &str, secrets: &ConnectSecrets) -> String {
         redacted = redacted.replace(secret, "[redacted]");
     }
     redacted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_capped_json_accepts_valid_json_at_exact_cap() {
+        let body =
+            r#"{"authenticated":true,"plan":"Free","lookups_remaining":60,"lookups_limit":60}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response_bytes = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&response_bytes).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let readiness: Readiness = read_capped_json(resp, body.len())
+            .await
+            .expect("valid JSON at the exact byte cap should succeed");
+        assert!(readiness.authenticated);
+        assert_eq!(readiness.plan, "Free");
+        assert_eq!(readiness.lookups_remaining, 60);
+        assert_eq!(readiness.lookups_limit, 60);
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_content_length_without_reading_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 999999999\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = done_rx.await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 1024),
+        )
+        .await
+        .expect("read_capped_json should reject oversized Content-Length immediately");
+        let _ = done_tx.send(());
+
+        assert_eq!(result, Err(ConnectError::InvalidResponse));
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_chunked_stream_without_oom() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = format!("400\r\n{}\r\n", "a".repeat(1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 4096),
+        )
+        .await
+        .expect("read_capped_json should abort an oversized chunked stream");
+
+        assert_eq!(result, Err(ConnectError::InvalidResponse));
+    }
+
+    #[tokio::test]
+    async fn response_error_falls_back_to_status_when_error_body_exceeds_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = format!("400\r\n{}\r\n", "x".repeat(1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), response_error(resp))
+            .await
+            .expect("response_error should abort an oversized error stream");
+
+        assert_eq!(error, ConnectError::Denied);
+    }
 }

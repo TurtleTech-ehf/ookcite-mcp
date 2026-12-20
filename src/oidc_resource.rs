@@ -13,6 +13,10 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
 const JWKS_TTL: Duration = Duration::from_secs(600);
+/// Largest OIDC discovery document or JWKS JSON response body read (512 KiB).
+const OIDC_BODY_LIMIT: usize = 512 * 1024;
+/// Largest OIDC userinfo JSON response body read (64 KiB).
+const USERINFO_BODY_LIMIT: usize = 64 * 1024;
 
 /// One extra authorization server, paired with the audience that server writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +313,7 @@ impl OidcVerifier {
         if !same_origin(&url, issuer) {
             return Err("account name endpoint is not on the issuer origin".into());
         }
-        let doc = self
+        let response = self
             .http
             .get(&url)
             .bearer_auth(token)
@@ -317,10 +321,8 @@ impl OidcVerifier {
             .await
             .map_err(|err| err.to_string())?
             .error_for_status()
-            .map_err(|err| err.to_string())?
-            .json::<AccountInfo>()
-            .await
             .map_err(|err| err.to_string())?;
+        let doc: AccountInfo = read_capped_json(response, USERINFO_BODY_LIMIT).await?;
         let name = doc
             .preferred_username
             .as_deref()
@@ -402,19 +404,57 @@ impl OidcVerifier {
 
     async fn load_jwks(&self, issuer: &str) -> Result<(JwkSet, Option<String>), String> {
         let discovery = discovery_document(&self.http, issuer).await?;
-        let set = self
+        let response = self
             .http
             .get(&discovery.jwks_uri)
             .send()
             .await
             .map_err(|err| err.to_string())?
             .error_for_status()
-            .map_err(|err| err.to_string())?
-            .json::<JwkSet>()
-            .await
             .map_err(|err| err.to_string())?;
+        let set: JwkSet = read_capped_json(response, OIDC_BODY_LIMIT).await?;
         Ok((set, discovery.userinfo_endpoint))
     }
+}
+
+fn declared_content_length(response: &reqwest::Response) -> Option<u64> {
+    response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    })
+}
+
+/// Read and deserialize an OIDC JSON body while enforcing a hard byte cap.
+///
+/// Rejects responses whose declared `Content-Length` exceeds `max_bytes`
+/// before reading any body bytes, and aborts streaming as soon as received
+/// chunks would cross `max_bytes`.
+async fn read_capped_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let declared_length = declared_content_length(&response);
+    if declared_length.is_some_and(|len| u64::try_from(max_bytes).is_ok_and(|limit| len > limit)) {
+        return Err(format!("OIDC response body exceeded {max_bytes} bytes"));
+    }
+    let initial_capacity = declared_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        if buf
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|next_len| next_len > max_bytes)
+        {
+            return Err(format!("OIDC response body exceeded {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|err| format!("OIDC response was not valid JSON: {err}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,16 +484,14 @@ async fn discovery_document(http: &reqwest::Client, issuer: &str) -> Result<Disc
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let doc = http
+    let response = http
         .get(&url)
         .send()
         .await
         .map_err(|err| err.to_string())?
         .error_for_status()
-        .map_err(|err| err.to_string())?
-        .json::<Discovery>()
-        .await
         .map_err(|err| err.to_string())?;
+    let doc: Discovery = read_capped_json(response, OIDC_BODY_LIMIT).await?;
     if doc.issuer.trim_end_matches('/') != issuer.trim_end_matches('/') {
         return Err("issuer discovery document does not match the configured issuer".into());
     }
@@ -755,5 +793,95 @@ mod tests {
         );
         assert_eq!(policy.extra[0].audience, "second-client");
         assert!(OidcPolicy::from_env().is_err());
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_accepts_valid_oidc_document_within_cap() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let body = r#"{"preferred_username":"ada"}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response_bytes = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&response_bytes).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let doc: AccountInfo = read_capped_json(resp, body.len())
+            .await
+            .expect("valid OIDC JSON at exact byte cap should succeed");
+        assert_eq!(doc.preferred_username.as_deref(), Some("ada"));
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_content_length() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 999999999\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = done_rx.await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 1024),
+        )
+        .await
+        .expect("read_capped_json should reject oversized Content-Length immediately")
+        .expect_err("oversized Content-Length should fail");
+        let _ = done_tx.send(());
+
+        assert!(err.contains("exceeded 1024 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_chunked_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = format!("400\r\n{}\r\n", "a".repeat(1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 4096),
+        )
+        .await
+        .expect("read_capped_json should abort an oversized chunked stream")
+        .expect_err("oversized chunked stream should fail");
+
+        assert!(err.contains("exceeded 4096 bytes"), "{err}");
     }
 }
