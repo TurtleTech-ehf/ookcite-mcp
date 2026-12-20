@@ -20,6 +20,7 @@ use crate::constants::{
     ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MIN_CONFIDENT_REVERSE_LOOKUP_SCORE,
     MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
+use crate::entry_type::{wire_entries, wire_entry};
 use crate::http_error::{
     classify_collection_create_failure, classify_lookup_doi_failure, error_detail, failure_text,
     is_promoted_status, prefixed_failure, severe_lookup_message, upstream_failure_report,
@@ -48,6 +49,7 @@ use rmcp::{
     model::*,
     tool, tool_router, RoleServer,
 };
+use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -71,6 +73,47 @@ pub(crate) use providers_io::{read_capped_api_body, transport_cause, DoiLookup, 
 fn shared_doi_cache() -> &'static DoiResponseCache {
     static CACHE: OnceLock<DoiResponseCache> = OnceLock::new();
     CACHE.get_or_init(DoiResponseCache::with_default_ttl)
+}
+
+/// Largest 2xx OokCite API JSON response body read into memory (16 MiB).
+const API_JSON_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Read and deserialize a 2xx OokCite API JSON response up to `max_bytes`.
+///
+/// Rejects responses whose `Content-Length` exceeds `max_bytes` upfront and
+/// aborts streaming as soon as cumulative bytes from `resp.chunk()` pass
+/// `max_bytes`, mirroring [`read_capped_body`] so a runaway or hostile 2xx
+/// response cannot exhaust memory.
+async fn read_capped_api_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let declared_len = resp.content_length().or_else(|| {
+        resp.headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    });
+    if declared_len.is_some_and(|len| len > max_u64) {
+        return Err(format!("API response body exceeded {max_bytes} bytes"));
+    }
+    let mut buf = Vec::new();
+    loop {
+        let next = resp
+            .chunk()
+            .await
+            .map_err(|error| policy::scrub_error(&error))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("API response body exceeded {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|error| format!("API response was not valid JSON: {error}"))
 }
 
 /// BibTeX for one DOI, rendered from the provider-merged metadata already
@@ -255,7 +298,7 @@ impl Server {
         if !resp.status().is_success() {
             return None;
         }
-        let v: serde_json::Value = resp.json().await.ok()?;
+        let v: serde_json::Value = read_capped_api_json(resp, API_JSON_BODY_LIMIT).await.ok()?;
         Some(MeQuota::from_json(&v))
     }
 
@@ -277,7 +320,10 @@ impl Server {
         if !resp.status().is_success() {
             return (dois, titles);
         }
-        let list: serde_json::Value = resp.json().await.unwrap_or_default();
+        let Ok(list) = read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+        else {
+            return (dois, titles);
+        };
         let cols = list
             .as_array()
             .cloned()
@@ -298,7 +344,10 @@ impl Server {
             if !cr.status().is_success() {
                 continue;
             }
-            let body: serde_json::Value = cr.json().await.unwrap_or_default();
+            let Ok(body) = read_capped_api_json::<serde_json::Value>(cr, API_JSON_BODY_LIMIT).await
+            else {
+                continue;
+            };
             collect_dois_from_collection_body(&body, &mut dois, &mut titles);
         }
         (dois, titles)
@@ -335,7 +384,9 @@ impl Server {
         let r = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let raw: serde_json::Value = resp.json().await.unwrap_or_default();
+                let raw: serde_json::Value = read_capped_api_json(resp, API_JSON_BODY_LIMIT)
+                    .await
+                    .map_err(|error| format!("ERROR {doi} : {error}"))?;
                 let mut meta = raw.clone();
                 let mut provider_record = None;
                 if self.providers.is_some() {
@@ -448,7 +499,9 @@ impl Server {
                 Ok(resp) if resp.status().is_success() => resp,
                 _ => continue,
             };
-            let Ok(body) = resp.json::<serde_json::Value>().await else {
+            let Ok(body) =
+                read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+            else {
                 continue;
             };
             checked.extend(crate::bib_audit::parse_library_flags(&body));
@@ -495,7 +548,9 @@ impl Server {
             let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
             match lookup {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Ok(metadata) = resp.json::<serde_json::Value>().await {
+                    if let Ok(metadata) =
+                        read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+                    {
                         if metadata.as_object().is_some_and(|obj| !obj.is_empty()) {
                             return DoiOutcome::Resolved {
                                 metadata,
@@ -543,7 +598,13 @@ impl Server {
             let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
             match lookup {
                 Ok(resp) if resp.status().is_success() => {
-                    resp.json::<serde_json::Value>().await.unwrap_or_default()
+                    match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+                    {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            return DoiOutcome::Upstream(format!("ERROR {doi} : {error}"));
+                        }
+                    }
                 }
                 Ok(resp) => {
                     let failure = classify_lookup_doi_failure(resp, doi).await;
@@ -789,31 +850,44 @@ impl Server {
         entries: &[serde_json::Value],
         options: BibOptions,
     ) -> String {
+        let conc = read_only_concurrency();
+        let enrich = options.enrich;
+        // `buffered` preserves input order so exported BibTeX stays in the
+        // collection's entry order while provider lookups run concurrently.
+        // Build owned `'static` futures up front so no `&self` or `&entry`
+        // borrow lives inside the stream combinator across `.await`.
+        let futs: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let server = self.clone();
+                let stored = collection_entry_metadata(entry);
+                async move {
+                    let doi = stored
+                        .get("doi")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|doi| !doi.is_empty())
+                        .map(str::to_string);
+                    let has_source = crate::bib_source::source_from_meta(&stored).is_some();
+                    if server.providers.is_none() || (has_source && !enrich) {
+                        return Ok((stored, None));
+                    }
+                    let Some(doi) = doi else {
+                        return Ok((stored, None));
+                    };
+                    server.require_registered(&doi).await?;
+                    let record = server.provider_record(&doi).await?;
+                    Ok((stored, record))
+                }
+            })
+            .collect();
+        let resolved: Vec<Result<(serde_json::Value, Option<serde_json::Value>), String>> =
+            stream::iter(futs).buffered(conc).collect().await;
         let mut pairs = Vec::with_capacity(entries.len());
         let mut errors = Vec::new();
-        for entry in entries {
-            let stored = collection_entry_metadata(entry);
-            let doi = stored
-                .get("doi")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|doi| !doi.is_empty())
-                .map(str::to_string);
-            let has_source = crate::bib_source::source_from_meta(&stored).is_some();
-            if self.providers.is_none() || (has_source && !options.enrich) {
-                pairs.push((stored, None));
-                continue;
-            }
-            let Some(doi) = doi else {
-                pairs.push((stored, None));
-                continue;
-            };
-            if let Err(error) = self.require_registered(&doi).await {
-                errors.push(error);
-                continue;
-            }
-            match self.provider_record(&doi).await {
-                Ok(record) => pairs.push((stored, record)),
+        for outcome in resolved {
+            match outcome {
+                Ok(pair) => pairs.push(pair),
                 Err(error) => errors.push(error),
             }
         }
@@ -998,10 +1072,17 @@ impl Server {
             .await;
         match health {
             Ok(resp) if resp.status().is_success() => {
-                let data: serde_json::Value = resp.json().await.unwrap_or_default();
-                let status = data["status"].as_str().unwrap_or("unknown");
-                let version = data["version"].as_str().unwrap_or("unknown");
-                out.push(format!("API health: {status} (server version {version})"));
+                match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await {
+                    Ok(data) => {
+                        let status = data["status"].as_str().unwrap_or("unknown");
+                        let version = data["version"].as_str().unwrap_or("unknown");
+                        out.push(format!("API health: {status} (server version {version})"));
+                    }
+                    Err(error) => {
+                        out.push(format!("API health: invalid response ({error})"));
+                        out.push(setup_help_block());
+                    }
+                }
             }
             Ok(resp) => {
                 out.push(format!("API health: HTTP {} (unhealthy)", resp.status()));
@@ -1019,17 +1100,19 @@ impl Server {
         if inbound_auth::has_api_key() {
             match self.send_read(|| self.request(endpoints::ME, &[])).await {
                 Ok(resp) if resp.status().is_success() => {
-                    let data: serde_json::Value = resp.json().await.unwrap_or_default();
-                    let plan = data["plan"].as_str().unwrap_or("?");
-                    let user = data["username"].as_str().unwrap_or("?");
-                    let rem = data["lookups_remaining"].as_u64();
-                    let lim = data["lookups_limit"].as_u64();
-                    let quota = match (rem, lim) {
-                        (Some(r), Some(l)) => format!("{r}/{l} lookups remaining"),
-                        _ => "quota n/a".into(),
-                    };
-                    // Never include token material from the response body.
-                    out.push(format!("Auth /me: ok user={user} plan={plan} ({quota})"));
+                    match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+                    {
+                        Ok(data) => {
+                            let plan = data["plan"].as_str().unwrap_or("?");
+                            let user = data["username"].as_str().unwrap_or("?");
+                            let rem = data["lookups_remaining"].as_u64();
+                            let lim = data["lookups_limit"].as_u64();
+                            let quota = crate::constants::lookups_phrase(rem, lim);
+                            // Never include token material from the response body.
+                            out.push(format!("Auth /me: ok user={user} plan={plan} ({quota})"));
+                        }
+                        Err(error) => out.push(format!("Auth /me: invalid response ({error})")),
+                    }
                 }
                 Ok(resp) => {
                     out.push(format!(
@@ -1161,7 +1244,7 @@ impl Server {
     /// Build a request to a registered endpoint, substituting any path
     /// placeholders. Method is taken from the registry, ensuring the call
     /// site cannot drift from the contract.
-    fn request(&self, ep: Endpoint, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, ep: Endpoint, params: &[(&str, &str)]) -> reqwest::RequestBuilder {
         let url = format!("{}{}", self.api_base, ep.render(params));
         let builder = match ep.method {
             "GET" => self.http.get(url),
@@ -1205,7 +1288,11 @@ impl Server {
             .await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let styles: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+                let styles: Vec<serde_json::Value> =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(styles) => styles,
+                        Err(error) => return format!("Style search failed: {error}"),
+                    };
                 let mut out = Vec::new();
                 for s in styles.iter().take(15) {
                     let id = s["id"].as_str().unwrap_or("?");
@@ -1296,7 +1383,11 @@ impl Server {
             .await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let meta: serde_json::Value = resp.json().await.unwrap_or_default();
+                let meta: serde_json::Value =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(meta) => meta,
+                        Err(error) => return format!("ERROR: {error}"),
+                    };
                 let title = meta["title"].as_str().unwrap_or("?");
                 let authors = meta["authors"]
                     .as_array()
@@ -1492,7 +1583,11 @@ impl Server {
             .await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                let body: serde_json::Value =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(body) => body,
+                        Err(error) => return format!("Parse citations failed: {error}"),
+                    };
                 let citations = body["citations"].as_array();
                 match citations {
                     Some(arr) if arr.is_empty() => "No citations found in text".into(),
@@ -1570,7 +1665,11 @@ impl Server {
             .await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                let body: serde_json::Value =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(body) => body,
+                        Err(error) => return format!("Debug resolve failed: {error}"),
+                    };
 
                 let mut out = Vec::new();
 
@@ -1715,7 +1814,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": [meta.clone()],
+                        "entries": [wire_entry(&meta)],
                         "style": args.style,
                         "locale": args.locale
                     }))
@@ -1723,7 +1822,11 @@ impl Server {
             .await;
         match fmt {
             Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value = r.json().await.unwrap_or_default();
+                let result: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(result) => result,
+                        Err(error) => return format!("Format failed: {error}"),
+                    };
                 let plain = result["plain"].as_str().unwrap_or("").trim();
                 let intext = result["citations"]
                     .as_array()
@@ -1767,7 +1870,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT_GROUP_CITE, &[])
                     .json(&serde_json::json!({
-                        "entries": &entries,
+                        "entries": &wire_entries(&entries),
                         "indices": &indices,
                         "style": args.style
                     }))
@@ -1776,7 +1879,11 @@ impl Server {
 
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let result: serde_json::Value = resp.json().await.unwrap_or_default();
+                let result: serde_json::Value =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(result) => result,
+                        Err(error) => return format!("Group citation failed: {error}"),
+                    };
                 let plain = result["plain"].as_str().unwrap_or("");
                 format!("Grouped Citation: {plain}")
             }
@@ -1938,7 +2045,10 @@ impl Server {
         if !resp.status().is_success() {
             return AuditAccess::unchecked();
         }
-        let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        let Ok(body) = read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
+        else {
+            return AuditAccess::unchecked();
+        };
         let quota = MeQuota::from_json(&body);
         AuditAccess {
             has_key: true,
@@ -2164,7 +2274,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": &entries,
+                        "entries": &wire_entries(&entries),
                         "style": args.style,
                         "locale": args.locale,
                     }))
@@ -2172,7 +2282,11 @@ impl Server {
             .await;
         match fmt {
             Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value = r.json().await.unwrap_or_default();
+                let result: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(result) => result,
+                        Err(error) => return format!("Batch format failed: {error}"),
+                    };
                 let mut out = Vec::new();
                 if let Some(fe) = result["entries"].as_array() {
                     for entry in fe {
@@ -2211,7 +2325,11 @@ impl Server {
         .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let cols: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                let cols: Vec<serde_json::Value> =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(cols) => cols,
+                        Err(error) => return format!("Failed to list collections: {error}"),
+                    };
                 if cols.is_empty() {
                     return "No collections found. Create one with add_to_collection.".into();
                 }
@@ -2291,7 +2409,11 @@ impl Server {
                     .await;
                 match resolve {
                     Ok(r) if r.status().is_success() => {
-                        let payload: serde_json::Value = r.json().await.unwrap_or_default();
+                        let payload: serde_json::Value =
+                            match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                                Ok(payload) => payload,
+                                Err(error) => return format!("Could not resolve: {error}"),
+                            };
                         if let Some(metadata) = resolve_payload_metadata(&payload) {
                             metadata
                         } else if let Some(candidates) =
@@ -2380,7 +2502,11 @@ impl Server {
             .await;
         match response {
             Ok(response) if response.status().is_success() => {
-                let payload: serde_json::Value = response.json().await.unwrap_or_default();
+                let payload: serde_json::Value =
+                    match read_capped_api_json(response, API_JSON_BODY_LIMIT).await {
+                        Ok(payload) => payload,
+                        Err(error) => return format!("Failed to queue the Ridley save: {error}"),
+                    };
                 let status = payload["status"].as_str().unwrap_or("pending");
                 let id = payload["id"].as_str().unwrap_or("");
                 format!("Queued for Ridley ({status}) {id}")
@@ -2436,7 +2562,12 @@ impl Server {
                     .send_read(|| self.request(endpoints::COLLECTION_GET, &[("id", &col_id)]))
                     .await;
                 let collection: serde_json::Value = match r {
-                    Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                    Ok(r) if r.status().is_success() => {
+                        match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                            Ok(collection) => collection,
+                            Err(error) => return format!("Failed to load collection: {error}"),
+                        }
+                    }
                     Ok(r) => return failure_text(r, "Failed to load collection").await,
                     Err(error) => {
                         return format!(
@@ -2456,7 +2587,7 @@ impl Server {
                 let mut entries = entries;
                 let mut warning = None;
                 if args.local_overrides {
-                    match self.overrides.load_for_export(&args.collection) {
+                    match self.load_overrides_for_export(&args.collection).await {
                         overrides::Loaded::Store(store) => {
                             store.apply_to_entries(&mut entries);
                             if let Some(note) = overrides::source_gap_note(&entries) {
@@ -2483,7 +2614,12 @@ impl Server {
                     .send_read(|| self.request(endpoints::COLLECTION_GET, &[("id", &col_id)]))
                     .await;
                 let collection: serde_json::Value = match r {
-                    Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                    Ok(r) if r.status().is_success() => {
+                        match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                            Ok(collection) => collection,
+                            Err(error) => return format!("Failed to load collection: {error}"),
+                        }
+                    }
                     Ok(r) => return failure_text(r, "Failed to load collection").await,
                     Err(error) => {
                         return format!(
@@ -2533,7 +2669,12 @@ impl Server {
             .send_read(|| self.request(endpoints::COLLECTION_GET, &[("id", &col_id)]))
             .await;
         let collection: serde_json::Value = match r {
-            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+            Ok(r) if r.status().is_success() => {
+                match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                    Ok(collection) => collection,
+                    Err(error) => return format!("Failed to load collection: {error}"),
+                }
+            }
             Ok(r) => return failure_text(r, "Failed to load collection").await,
             Err(error) => {
                 return format!("Failed to load collection: {}", policy::scrub_error(&error))
@@ -2599,7 +2740,9 @@ impl Server {
             .send_read(|| self.request(endpoints::COLLECTION_GET, &[("id", col_id)]))
             .await;
         let collection: serde_json::Value = match r {
-            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+            Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                .await
+                .map_err(|error| format!("Failed to load collection for entry lookup: {error}"))?,
             Ok(r) => {
                 return Err(
                     prefixed_failure(r, "Failed to load collection for entry lookup").await,
@@ -2660,7 +2803,9 @@ impl Server {
             })
             .await
             {
-                Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                    .await
+                    .map_err(|error| format!("Failed to list collections: {error}"))?,
                 Ok(r) if r.status().as_u16() == 401 => {
                     return Err(inbound_auth::auth_required_text().into());
                 }
@@ -2697,7 +2842,9 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let c: serde_json::Value = r.json().await.unwrap_or_default();
+                let c: serde_json::Value = read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                    .await
+                    .map_err(|error| format!("Failed to create collection '{name}': {error}"))?;
                 c["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
                     format!(
                         "Collection '{}' was created but the API response did not include an id.",
@@ -2732,9 +2879,10 @@ impl Server {
             // before a batch add is posted.
             let r = lookup_doi_with_retry(&self.http, &self.api_base, &q).await;
             return match r {
-                Ok(r) if r.status().is_success() => Ok(Some(
-                    r.json::<serde_json::Value>().await.unwrap_or_default(),
-                )),
+                Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                    .await
+                    .map(Some)
+                    .map_err(|error| format!("ERROR {q} : {error}")),
                 Ok(r) if r.status().as_u16() == 404 => Ok(None),
                 Ok(r) => Err(classify_lookup_doi_failure(r, &q).await),
                 Err(error) => Err(format!("ERROR {q} : {}", policy::scrub_error(&error))),
@@ -2750,8 +2898,13 @@ impl Server {
         .await;
         let resolved = match resolve {
             Ok(r) if r.status().is_success() => {
-                let payload: serde_json::Value = r.json().await.unwrap_or_default();
-                resolve_payload_metadata(&payload)
+                match read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await {
+                    Ok(payload) => resolve_payload_metadata(&payload),
+                    Err(error) => {
+                        failures.push(format!("Resolve failed: {error}"));
+                        None
+                    }
+                }
             }
             Ok(r) if r.status().as_u16() == 404 => None,
             Ok(r) => {
@@ -2776,7 +2929,15 @@ impl Server {
             })
             .await
             {
-                Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                Ok(r) if r.status().is_success() => {
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            failures.push(format!("Reverse failed: {error}"));
+                            Vec::new()
+                        }
+                    }
+                }
                 Ok(r) if r.status().as_u16() == 404 => Vec::new(),
                 Ok(r) => {
                     failures.push(failure_text(r, "Reverse failed").await);
@@ -2828,8 +2989,10 @@ impl Server {
             .await;
         let from_api = match r {
             Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                citation_units_from_parse_payload(&body)
+                match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await {
+                    Ok(body) => citation_units_from_parse_payload(&body),
+                    Err(_) => Vec::new(),
+                }
             }
             _ => Vec::new(),
         };
@@ -2888,7 +3051,7 @@ impl Server {
             .send_read(|| {
                 self.request(endpoints::FORMAT, &[])
                     .json(&serde_json::json!({
-                        "entries": entries,
+                        "entries": &wire_entries(entries),
                         "style": style,
                         "locale": locale,
                     }))
@@ -2896,7 +3059,9 @@ impl Server {
             .await;
         match fmt {
             Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value = r.json().await.unwrap_or_default();
+                let result: serde_json::Value = read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                    .await
+                    .map_err(|error| format!("Format failed: {error}"))?;
                 let plain = result["plain"].as_str().unwrap_or("").trim();
                 if !plain.is_empty() {
                     return Ok(plain.to_string());
@@ -2979,15 +3144,21 @@ impl Server {
             let r = self
                 .send_read(|| {
                     self.request(endpoints::COLLECTION_ENTRIES_BATCH, &[("id", &col_id)])
-                        .json(&serde_json::json!({ "entries": &entries }))
+                        .json(&serde_json::json!({ "entries": &wire_entries(&entries) }))
                 })
                 .await;
             let saved = match r {
                 Ok(r) if r.status().is_success() => {
-                    let data: serde_json::Value = r.json().await.unwrap_or_default();
-                    let added = data["added"].as_u64().unwrap_or(0);
-                    let dupes = data["duplicates_skipped"].as_u64().unwrap_or(0);
-                    format!("Imported into '{name}': {added} added, {dupes} duplicates skipped")
+                    match read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => {
+                            let added = data["added"].as_u64().unwrap_or(0);
+                            let dupes = data["duplicates_skipped"].as_u64().unwrap_or(0);
+                            format!(
+                                "Imported into '{name}': {added} added, {dupes} duplicates skipped"
+                            )
+                        }
+                        Err(error) => format!("Import failed: {error}"),
+                    }
                 }
                 Ok(r) if r.status().as_u16() == 401 => inbound_auth::auth_required_text().into(),
                 Ok(r) => failure_text(r, "Import failed").await,
@@ -3021,7 +3192,13 @@ impl Server {
             .await;
         match r {
             Ok(resp) if resp.status().is_success() => {
-                let data: serde_json::Value = resp.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => {
+                            return format!("API unhealthy: {error}\n\n{}", setup_help_block());
+                        }
+                    };
                 let status = data["status"].as_str().unwrap_or("unknown");
                 let version = data["version"].as_str().unwrap_or("unknown");
                 let mut out = format!("Status: {status}\nVersion: {version}");
@@ -3144,7 +3321,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Import failed: {error}"),
+                    };
                 let added = data["added"].as_u64().unwrap_or(0);
                 let dupes = data["duplicates_skipped"].as_u64().unwrap_or(0);
                 let message = format!(
@@ -3227,9 +3408,10 @@ impl Server {
                         return message;
                     }
                 };
-                match self.overrides.record_sources(collection, &paired) {
+                let offered = paired.len();
+                match self.record_override_sources(collection, paired).await {
                     Ok(recorded) => {
-                        Self::append_kept_sources(&mut message, &recorded, paired.len());
+                        Self::append_kept_sources(&mut message, &recorded, offered);
                         message
                     }
                     Err(error) => {
@@ -3275,7 +3457,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let matches: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                let matches: Vec<serde_json::Value> =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(matches) => matches,
+                        Err(error) => return format!("Duplicate check failed: {error}"),
+                    };
                 if matches.is_empty() {
                     "No duplicates found.".into()
                 } else {
@@ -3371,12 +3557,16 @@ impl Server {
         // this body does not insert that reference again.
         let r = crate::resolve_helpers::send_idempotent_with_retry(|| {
             self.request(endpoints::COLLECTION_ENTRIES_BATCH, &[("id", &col_id)])
-                .json(&serde_json::json!({ "entries": &entries }))
+                .json(&serde_json::json!({ "entries": &wire_entries(&entries) }))
         })
         .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Batch add failed: {error}"),
+                    };
                 let added = data["added"].as_u64().unwrap_or(0);
                 let dupes = data["duplicates_skipped"].as_u64().unwrap_or(0);
                 let mut out = format!(
@@ -3523,7 +3713,11 @@ impl Server {
                 if r.status().as_u16() == 204 {
                     return format!("Removed entry {resolved_eid} from '{}'.", args.collection);
                 }
-                let removed: serde_json::Value = r.json().await.unwrap_or_default();
+                let removed: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(removed) => removed,
+                        Err(error) => return format!("Failed to remove entry: {error}"),
+                    };
                 let entry_id = removed["id"].as_str().unwrap_or(&resolved_eid);
                 let title = removed["metadata"]["title"].as_str().unwrap_or("");
                 if title.is_empty() {
@@ -3633,7 +3827,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Failed to share collection: {error}"),
+                    };
                 let share_url = data["url"].as_str().unwrap_or("?");
                 format!("Shared '{}': {share_url}", args.collection)
             }
@@ -3703,7 +3901,12 @@ impl Server {
             })
             .await
             {
-                Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                Ok(r) if r.status().is_success() => {
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(cols) => cols,
+                        Err(error) => return format!("Failed to list collections: {error}"),
+                    }
+                }
                 Ok(r) => return prefixed_failure(r, "Failed to list collections").await,
                 Err(e) => {
                     return format!("Failed to list collections: {}", policy::scrub_error(&e))
@@ -3722,7 +3925,13 @@ impl Server {
                 .await;
             match r {
                 Ok(r) if r.status().is_success() => {
-                    let full: serde_json::Value = r.json().await.unwrap_or_default();
+                    let full: serde_json::Value =
+                        match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                            Ok(full) => full,
+                            Err(error) => {
+                                return format!("Failed to load collection '{name}': {error}");
+                            }
+                        };
                     resolved.push(full);
                 }
                 Ok(r) => {
@@ -3747,7 +3956,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Merge failed: {error}"),
+                    };
                 let merged = data["merged"].as_u64().unwrap_or(0);
                 let created = data["created"].as_u64().unwrap_or(0);
                 let dupes = data["duplicates_skipped"].as_u64().unwrap_or(0);
@@ -3791,7 +4004,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Batch move failed: {error}"),
+                    };
                 let moved = data["moved"].as_u64().unwrap_or(0);
                 format!(
                     "Moved {moved} entries from '{}' to '{}'.",
@@ -3818,7 +4035,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let col: serde_json::Value = r.json().await.unwrap_or_default();
+                let col: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(col) => col,
+                        Err(error) => return format!("Failed to load shared collection: {error}"),
+                    };
                 let name = col["name"].as_str().unwrap_or("?");
                 let entries = col["entries"].as_array().map(|a| a.len()).unwrap_or(0);
                 let mut out = vec![format!("Shared collection: {name} ({entries} entries)")];
@@ -3885,12 +4106,16 @@ impl Server {
         let r = self
             .send_read(|| {
                 self.request(endpoints::CITATION_KEYS, &[])
-                    .json(&serde_json::json!({"entries": &entries}))
+                    .json(&serde_json::json!({"entries": &wire_entries(&entries)}))
             })
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Citation key generation failed: {error}"),
+                    };
                 let keys = data["keys"]
                     .as_array()
                     .map(|a| {
@@ -3932,7 +4157,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Journal expansion failed: {error}"),
+                    };
                 let found = data["found"].as_bool().unwrap_or(false);
                 if found {
                     let full = data["full_name"].as_str().unwrap_or("?");
@@ -3963,7 +4192,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Failed to read usage: {error}"),
+                    };
                 format_usage_report(&data)
             }
             Ok(r) => failure_text(r, "Failed to read usage").await,
@@ -3991,7 +4224,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let styles: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                let styles: Vec<serde_json::Value> =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(styles) => styles,
+                        Err(error) => return format!("Failed to list styles: {error}"),
+                    };
                 if styles.is_empty() {
                     return format!("No styles at offset {offset}.");
                 }
@@ -4044,7 +4281,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let payload: serde_json::Value = r.json().await.unwrap_or_default();
+                let payload: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(payload) => payload,
+                        Err(error) => return format!("Batch resolve failed: {error}"),
+                    };
                 format_batch_resolve_results(&args.citations, &payload).join("\n")
             }
             Ok(r) => failure_text(r, "Batch resolve failed").await,
@@ -4076,7 +4317,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Normalization failed: {error}"),
+                    };
                 let count = data["count"].as_u64().unwrap_or(0);
                 let content = data["content"].as_str().unwrap_or("");
                 format!("Normalized {count} entries.\n\n{content}")
@@ -4170,7 +4415,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Enhanced search failed: {error}"),
+                    };
                 format_enhanced_search(&data)
             }
             Ok(r) if r.status().as_u16() == 401 => {
@@ -4234,7 +4483,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("ORCID search failed: {error}"),
+                    };
                 let hits = data["hits"].as_array().cloned().unwrap_or_default();
                 if hits.is_empty() {
                     return "No ORCID profiles matched.".into();
@@ -4272,7 +4525,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let hit: serde_json::Value = r.json().await.unwrap_or_default();
+                let hit: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(hit) => hit,
+                        Err(error) => return format!("ORCID profile lookup failed: {error}"),
+                    };
                 format_orcid_hit(&hit)
             }
             Ok(r) if r.status().as_u16() == 404 => {
@@ -4314,7 +4571,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("ORCID ingest failed: {error}"),
+                    };
                 let count = |key: &str| data[key].as_u64().unwrap_or(0);
                 let mut out = vec![format!(
                     "Ingested {orcid}: {} fetched, {} indexed, {} enriched, {} skipped.",
@@ -4391,8 +4652,10 @@ impl Server {
             return format!("Entry {eid} has no stored metadata to edit.");
         };
         let metadata = apply_entry_metadata_overrides(current, &args);
-        let local = self.record_local_override(&args, &eid, current);
-        if args.local_only {
+        let local_only = args.local_only;
+        let collection = args.collection.clone();
+        let local = self.record_local_override(args, &eid, current).await;
+        if local_only {
             return match local {
                 LocalOverride::Saved(saved) => {
                     format!("{saved} The server record was not changed.")
@@ -4421,18 +4684,21 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let entry: serde_json::Value = r.json().await.unwrap_or_default();
+                let entry: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            return format!("Failed to update entry metadata: {error}{local_note}");
+                        }
+                    };
                 let title = entry["metadata"]["title"]
                     .as_str()
                     .or_else(|| metadata["title"].as_str())
                     .unwrap_or("");
                 if title.is_empty() {
-                    format!("Updated entry {eid} in '{}'.{local_note}", args.collection)
+                    format!("Updated entry {eid} in '{collection}'.{local_note}")
                 } else {
-                    format!(
-                        "Updated entry {eid} in '{}': {title}{local_note}",
-                        args.collection
-                    )
+                    format!("Updated entry {eid} in '{collection}': {title}{local_note}")
                 }
             }
             Ok(r) => {
@@ -4493,7 +4759,11 @@ impl Server {
             .await;
         match r {
             Ok(r) if r.status().is_success() => {
-                let entry: serde_json::Value = r.json().await.unwrap_or_default();
+                let entry: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(entry) => entry,
+                        Err(error) => return format!("Failed to merge entries: {error}"),
+                    };
                 let title = entry["metadata"]["title"].as_str().unwrap_or("");
                 if title.is_empty() {
                     format!("Merged {absorb} into {keep} in '{}'.", args.collection)
@@ -4526,7 +4796,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let body: serde_json::Value = r.json().await.unwrap_or_default();
+                let body: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(body) => body,
+                        Err(error) => return format!("Failed to inspect API key balance: {error}"),
+                    };
                 let data = body.get("data").unwrap_or(&body);
                 let label = data["label"].as_str().unwrap_or("?");
                 let tier = if data["is_free_tier"].as_bool().unwrap_or(false) {
@@ -4618,7 +4892,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => return format!("Failed to list workspaces: {error}"),
+                    };
                 let list = data
                     .as_array()
                     .or_else(|| data["workspaces"].as_array())
@@ -4668,7 +4946,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let ws: serde_json::Value = r.json().await.unwrap_or_default();
+                let ws: serde_json::Value = match read_capped_api_json(r, API_JSON_BODY_LIMIT).await
+                {
+                    Ok(ws) => ws,
+                    Err(error) => return format!("Failed to inspect workspace: {error}"),
+                };
                 let id = ws["id"].as_str().unwrap_or(&wid);
                 let name = ws["name"].as_str().unwrap_or("?");
                 let owner = ws["owner"].as_str().unwrap_or("?");
@@ -4721,7 +5003,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let ws: serde_json::Value = r.json().await.unwrap_or_default();
+                let ws: serde_json::Value = match read_capped_api_json(r, API_JSON_BODY_LIMIT).await
+                {
+                    Ok(ws) => ws,
+                    Err(error) => return format!("Failed to create workspace: {error}"),
+                };
                 let id = ws["id"].as_str().unwrap_or("?");
                 let name = ws["name"].as_str().unwrap_or(&args.name);
                 let seats = ws["seat_limit"].as_u64().unwrap_or(5);
@@ -4773,7 +5059,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let inv: serde_json::Value = r.json().await.unwrap_or_default();
+                let inv: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(inv) => inv,
+                        Err(error) => return format!("Failed to create workspace invite: {error}"),
+                    };
                 let token = inv["token"].as_str().unwrap_or("?");
                 let role = inv["role"].as_str().unwrap_or(&args.role);
                 let url = inv["invite_url"].as_str().unwrap_or("");
@@ -4822,7 +5112,11 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let res: serde_json::Value = r.json().await.unwrap_or_default();
+                let res: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(res) => res,
+                        Err(error) => return format!("Failed to accept workspace invite: {error}"),
+                    };
                 let wid = res["id"]
                     .as_str()
                     .or_else(|| res["workspace_id"].as_str())
@@ -4968,7 +5262,13 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value = r.json().await.unwrap_or_default();
+                let data: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(data) => data,
+                        Err(error) => {
+                            return format!("Failed to list workspace collections: {error}");
+                        }
+                    };
                 let cols = data
                     .as_array()
                     .or_else(|| data["collections"].as_array())
@@ -5031,7 +5331,13 @@ impl Server {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let col: serde_json::Value = r.json().await.unwrap_or_default();
+                let col: serde_json::Value =
+                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
+                        Ok(col) => col,
+                        Err(error) => {
+                            return format!("Failed to create workspace collection: {error}");
+                        }
+                    };
                 let id = col["id"].as_str().unwrap_or("?");
                 let name = col["name"].as_str().unwrap_or(&args.name);
                 let updated = col["updated_at"].as_str().unwrap_or("?");
@@ -5131,7 +5437,9 @@ impl Server {
                 .await
             {
                 Ok(r) if r.status().is_success() => {
-                    if let Ok(meta) = r.json::<serde_json::Value>().await {
+                    if let Ok(meta) =
+                        read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await
+                    {
                         entries.push(meta);
                     } else {
                         failed.push(trimmed.to_string());
@@ -5169,7 +5477,7 @@ impl Server {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let body = serde_json::json!({
-            "entries": entries,
+            "entries": wire_entries(&entries),
             "expected_updated_at": expected_updated_at,
         });
         let mut req = self.request(
@@ -5181,7 +5489,14 @@ impl Server {
         }
         match req.json(&body).send().await {
             Ok(r) if r.status().is_success() => {
-                let res: serde_json::Value = r.json().await.unwrap_or_default();
+                let res: serde_json::Value = match read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(error) => {
+                        return format!("Failed to add entries to workspace collection: {error}");
+                    }
+                };
                 let added = res["added"].as_u64().unwrap_or(0);
                 let skipped = res["duplicates_skipped"]
                     .as_u64()
@@ -5264,11 +5579,54 @@ enum LocalOverride {
 }
 
 impl Server {
-    /// Record an edit in the local override file of its collection. The server
-    /// does not yet persist every field, so export reads this file back.
-    fn record_local_override(
+    /// Load a collection's local override file off the Tokio worker threads so
+    /// slow disk I/O never stalls async tasks.
+    async fn load_overrides_for_export(&self, collection: &str) -> overrides::Loaded {
+        if !matches!(self.overrides, overrides::OverrideStore::Enabled(_)) {
+            return overrides::Loaded::Skipped(None);
+        }
+        let store = self.overrides.clone();
+        let collection_name = collection.to_string();
+        match tokio::task::spawn_blocking(move || store.load_for_export(&collection_name)).await {
+            Ok(loaded) => loaded,
+            Err(error) => overrides::Loaded::Skipped(Some(format!(
+                "Warning: the local override file for collection '{collection}' could not be read (background I/O task failed: {error}), so it was not applied."
+            ))),
+        }
+    }
+
+    /// Persist imported BibTeX source entries under the advisory lock off the
+    /// Tokio worker threads so lock contention or fsync never stalls async
+    /// tasks.
+    async fn record_override_sources(
         &self,
-        args: &UpdateEntryMetadataArgs,
+        collection: &str,
+        paired: Vec<crate::bib_source::PairedSource>,
+    ) -> Result<overrides::RecordedSources, String> {
+        match &self.overrides {
+            overrides::OverrideStore::Enabled(_) => {
+                let store = self.overrides.clone();
+                let collection = collection.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    store.record_sources(&collection, &paired)
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("override write task failed: {error}")),
+                }
+            }
+            overrides::OverrideStore::Unavailable => Err(overrides::UNAVAILABLE_MESSAGE.into()),
+            overrides::OverrideStore::Disabled => Err(overrides::DISABLED_MESSAGE.into()),
+        }
+    }
+
+    /// Record an edit in the local override file of its collection off the
+    /// Tokio worker threads. The server does not yet persist every field, so
+    /// export reads this file back.
+    async fn record_local_override(
+        &self,
+        args: UpdateEntryMetadataArgs,
         entry_id: &str,
         current: &serde_json::Value,
     ) -> LocalOverride {
@@ -5279,13 +5637,30 @@ impl Server {
             .get("doi")
             .and_then(|value| value.as_str())
             .map(str::trim)
-            .filter(|doi| !doi.is_empty());
-        let key = overrides::CollectionOverrides::key_for(entry_id, doi);
-        match self.overrides.record(&args.collection, key, args) {
+            .filter(|doi| !doi.is_empty())
+            .map(str::to_string);
+        let key = overrides::CollectionOverrides::key_for(entry_id, doi.as_deref());
+        let label = doi.unwrap_or_else(|| format!("entry {entry_id}"));
+        let collection = args.collection.clone();
+        let store = self.overrides.clone();
+        let outcome = match store {
+            overrides::OverrideStore::Enabled(_) => {
+                let collection_for_task = collection.clone();
+                match tokio::task::spawn_blocking(move || {
+                    store.record(&collection_for_task, key, &args)
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("override write task failed: {error}")),
+                }
+            }
+            overrides::OverrideStore::Unavailable => Err(overrides::UNAVAILABLE_MESSAGE.into()),
+            overrides::OverrideStore::Disabled => return LocalOverride::Off,
+        };
+        match outcome {
             Ok(()) => LocalOverride::Saved(format!(
-                "Saved a local override for {} in collection '{}'.",
-                doi.map_or_else(|| format!("entry {entry_id}"), str::to_string),
-                args.collection
+                "Saved a local override for {label} in collection '{collection}'."
             )),
             Err(error) => LocalOverride::Failed(format!("Local override not saved: {error}")),
         }
@@ -5593,8 +5968,9 @@ pub(crate) fn promote_structured_marker(result: &mut CallToolResult) {
     result.structured_content = Some(parsed);
 }
 
-/// A throttle, a timeout, or a restart is a tool error. The text stays,
-/// and the structured object carries the status and `Retry-After`.
+/// A throttle, a timeout, or a restart is a tool error. So is a bare
+/// `<Operation> failed:` answer on its first line. The text stays, and the
+/// structured object carries the status and `Retry-After`.
 fn promote_upstream_failure(result: &mut CallToolResult) {
     let text = tool_result_text(result);
     if text.trim() == crate::ridley_library::SAVE_INBOX_UNAVAILABLE {
@@ -5607,7 +5983,9 @@ fn promote_upstream_failure(result: &mut CallToolResult) {
         }));
         return;
     }
-    let Some(report) = upstream_failure_report(&text) else {
+    let Some(report) = upstream_failure_report(&text)
+        .or_else(|| crate::http_error::operation_failure_report(&text))
+    else {
         return;
     };
     result.is_error = Some(true);
@@ -5750,7 +6128,7 @@ impl Server {
         Self::try_new().expect("ookcite-mcp: failed to build test HTTP client")
     }
 
-    fn new_with_base(api_base: String) -> Self {
+    pub(crate) fn new_with_base(api_base: String) -> Self {
         Self {
             tool_router: Self::tool_router()
                 + Self::ridley_tool_router()

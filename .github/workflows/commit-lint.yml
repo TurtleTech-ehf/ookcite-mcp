@@ -10,4 +10,31 @@ permissions:
 
 jobs:
   cog:
-    uses: TurtleTech-ehf/ttech-dev-standards/.github/workflows/reusable-commit-lint.yml@main
+    name: Cocogitto Check
+    runs-on: ubuntu-latest
+    # ookcite-mcp is a public repository; GitHub Actions forbids public repos
+    # from calling reusable workflows hosted in private repositories
+    # (TurtleTech-ehf/ttech-dev-standards), so run Cocogitto inline here.
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect existing semver tags
+        id: tags
+        shell: bash
+        run: |
+          MERGED_TAGS="$(git tag --merged HEAD -l 'v*')"
+          if printf '%s\n' "$MERGED_TAGS" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$' >/dev/null; then
+            echo "args=--from-latest-tag --ignore-merge-commits" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=--ignore-merge-commits" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify Conventional Commits
+        uses: cocogitto/cocogitto-action@52d0023b4396897f1815648e553db2ab8d782f3a # v4.2.0
+        with:
+          command: check
+          args: ${{ steps.tags.outputs.args }}

@@ -1753,11 +1753,11 @@ async fn batch_format_keeps_mixed_member_and_lookup_entries_in_input_order() {
         .and(path("/api/v1/format"))
         .and(body_json(serde_json::json!({
             "entries": [
-                {"doi": "10.1/live", "title": "Live paper"},
+                {"doi": "10.1/live", "title": "Live paper", "entry_type": "Article"},
                 {
                     "doi": "10.1/member",
                     "title": "Member paper",
-                    "entry_type": "article",
+                    "entry_type": "Article",
                     "authors": []
                 }
             ],
@@ -9326,4 +9326,894 @@ async fn add_to_workspace_collection_propagates_auth_throttle_and_handles_blank_
     };
     assert_eq!(report.http_status, Some(429));
     assert_eq!(report.retry_after.as_deref(), Some("30"));
+}
+
+fn tool_result_after_promotion(text: &str) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text.to_string())]);
+    finish_tool_result(&mut result);
+    result
+}
+
+#[tokio::test]
+async fn a_rejected_format_call_is_a_tool_error() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/format.reject.1";
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .and(body_string_contains(doi))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "e1",
+            "doi": doi,
+            "title": "A paper the format route refuses",
+            "entry_type": "Article",
+            "authors": [{"family": "Example", "given": "A."}],
+            "date": {"year": 2026}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "message": "entries[0].entry_type: unknown variant"
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .format_citation(Parameters(FormatArgs {
+            doi: doi.into(),
+            style: "apa".into(),
+            locale: "en-US".into(),
+            format: "csl".into(),
+        }))
+        .await;
+
+    assert!(text.starts_with("Format failed: 422"), "{text}");
+    let result = tool_result_after_promotion(&text);
+    assert_eq!(result.is_error, Some(true), "{text}");
+    let structured = result.structured_content.as_ref().unwrap();
+    assert_eq!(structured["kind"], "operation_failed");
+    assert_eq!(structured["http_status"], 422);
+    assert_eq!(structured_keys(&result), 4);
+}
+
+#[test]
+fn every_operation_failure_head_is_a_tool_error() {
+    // Refresh with: grep -rhoE '"[A-Za-z ]+ failed' src --include=*.rs
+    let heads = [
+        "Style search failed",
+        "Parse citations failed",
+        "Debug resolve failed",
+        "Format failed",
+        "Group citation failed",
+        "Batch format failed",
+        "Resolve failed",
+        "Reverse failed",
+        "Reverse lookup failed",
+        "Import failed",
+        "Duplicate check failed",
+        "Batch add failed",
+        "Merge failed",
+        "Batch move failed",
+        "Citation key generation failed",
+        "Journal expansion failed",
+        "Batch resolve failed",
+        "Normalization failed",
+        "Enhanced search failed",
+        "ORCID search failed",
+        "ORCID profile lookup failed",
+        "ORCID ingest failed",
+        "List libraries failed",
+    ];
+    for head in heads {
+        let rejected =
+            tool_result_after_promotion(&format!("{head}: 422 Unprocessable Entity: nope"));
+        assert_eq!(rejected.is_error, Some(true), "{head}");
+        let structured = rejected.structured_content.as_ref().unwrap();
+        assert_eq!(structured["http_status"], 422, "{head}");
+        let transport =
+            tool_result_after_promotion(&format!("{head}: error sending request for url"));
+        assert_eq!(transport.is_error, Some(true), "{head}");
+        assert!(
+            transport.structured_content.as_ref().unwrap()["http_status"].is_null(),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn a_miss_and_a_partial_answer_are_not_tool_errors() {
+    for text in [
+        "Not found",
+        "Could not resolve: 10.1/x",
+        "Resolved 2 of 3 citations.\nBatch format failed: 404 Not Found",
+        "[1] Not found: a title\n[2] VALID 10.1/ok : A paper",
+    ] {
+        let result = tool_result_after_promotion(text);
+        assert_eq!(result.is_error, Some(false), "{text}");
+        assert!(result.structured_content.is_none(), "{text}");
+    }
+}
+
+/// A Rust mirror of the server's `EntryType` deserializer: the variant names and
+/// the aliases ttech-cite accepts. Any other string is an unknown variant.
+const SERVER_ENTRY_NAMES: [(&str, &[&str]); 11] = [
+    (
+        "Article",
+        &[
+            "Article",
+            "article",
+            "article-journal",
+            "article-magazine",
+            "article-newspaper",
+        ],
+    ),
+    ("Book", &["Book", "book"]),
+    ("InBook", &["InBook", "in-book", "inbook"]),
+    (
+        "InCollection",
+        &["InCollection", "in-collection", "incollection", "chapter"],
+    ),
+    (
+        "InProceedings",
+        &[
+            "InProceedings",
+            "in-proceedings",
+            "inproceedings",
+            "paper-conference",
+            "proceedings-article",
+            "conference-paper",
+        ],
+    ),
+    (
+        "Thesis",
+        &["Thesis", "thesis", "phdthesis", "mastersthesis"],
+    ),
+    ("Report", &["Report", "report", "techreport"]),
+    (
+        "Webpage",
+        &[
+            "Webpage",
+            "webpage",
+            "web",
+            "page",
+            "post",
+            "post-weblog",
+            "online",
+        ],
+    ),
+    ("Patent", &["Patent", "patent"]),
+    ("Dataset", &["Dataset", "dataset"]),
+    ("Software", &["Software", "software"]),
+];
+
+fn server_entry_type_check(value: &serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(name) => {
+            if SERVER_ENTRY_NAMES
+                .iter()
+                .any(|(_, names)| names.contains(&name.as_str()))
+            {
+                Ok(())
+            } else {
+                Err(format!("unknown variant `{name}`"))
+            }
+        }
+        serde_json::Value::Object(map)
+            if map.len() == 1 && map.get("Other").is_some_and(serde_json::Value::is_string) =>
+        {
+            Ok(())
+        }
+        other => Err(format!("invalid type: {other}, expected an entry type")),
+    }
+}
+
+/// What the server checks before it formats: `entries` is a list, and each entry has
+/// the required fields and a type its enum accepts.
+fn server_format_check(body: &serde_json::Value) -> Result<(), String> {
+    let entries = body["entries"]
+        .as_array()
+        .ok_or("missing field `entries`")?;
+    for (index, entry) in entries.iter().enumerate() {
+        for field in ["id", "entry_type", "title", "authors"] {
+            if entry.get(field).is_none() {
+                return Err(format!("entries[{index}]: missing field `{field}`"));
+            }
+        }
+        server_entry_type_check(&entry["entry_type"])
+            .map_err(|error| format!("entries[{index}].entry_type: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A /format responder that answers `reply` for a body the server would accept
+/// and a 422 for one it would reject.
+fn strict_server(
+    reply: serde_json::Value,
+) -> impl Fn(&wiremock::Request) -> ResponseTemplate + Send + Sync + 'static {
+    move |request: &wiremock::Request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        match server_format_check(&body) {
+            Ok(()) => ResponseTemplate::new(200).set_body_json(reply.clone()),
+            Err(message) => {
+                ResponseTemplate::new(422).set_body_json(serde_json::json!({ "message": message }))
+            }
+        }
+    }
+}
+
+fn typed_record(doi: &str, entry_type: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("rec-{doi}"),
+        "doi": doi,
+        "title": "A record with a provider type",
+        "entry_type": entry_type,
+        "authors": [{"family": "Example", "given": "A."}],
+        "date": {"year": 2026}
+    })
+}
+
+async fn mount_typed_lookup(mock: &MockServer, doi: &str, entry_type: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/lookup/doi"))
+        .and(body_string_contains(doi))
+        .respond_with(ResponseTemplate::new(200).set_body_json(typed_record(doi, entry_type)))
+        .mount(mock)
+        .await;
+}
+
+fn posted_bodies(requests: &[wiremock::Request], route: &str) -> Vec<serde_json::Value> {
+    requests
+        .iter()
+        .filter(|request| request.url.path() == route)
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_strict_server_mirror_rejects_what_the_server_rejects() {
+    assert!(server_entry_type_check(&serde_json::json!("journal-article")).is_err());
+    assert!(server_entry_type_check(&serde_json::json!("Other")).is_err());
+    assert!(server_entry_type_check(&serde_json::json!("Article")).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!("chapter")).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!({"Other": "misc"})).is_ok());
+    assert!(server_entry_type_check(&serde_json::json!("misc")).is_err());
+    let missing = server_format_check(&serde_json::json!({
+        "entries": [{"id": "e1", "entry_type": "Article", "title": "T"}]
+    }));
+    assert_eq!(missing.unwrap_err(), "entries[0]: missing field `authors`");
+}
+
+#[tokio::test]
+async fn format_citation_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.format.1";
+    mount_typed_lookup(&mock, doi, "book-chapter").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "plain": "Example (2026).",
+            "citations": [{"plain": "(Example, 2026)"}]
+        })))
+        .mount(&mock)
+        .await;
+    let server = test_server(&mock.uri());
+    let args = |format: &str| FormatArgs {
+        doi: doi.into(),
+        style: "apa".into(),
+        locale: "en-US".into(),
+        format: format.into(),
+    };
+
+    let csl = server.format_citation(Parameters(args("csl"))).await;
+    assert!(csl.contains("Reference: Example (2026)."), "{csl}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+
+    // BibTeX and RIS still read the raw provider type.
+    let ris = server.format_citation(Parameters(args("ris"))).await;
+    assert!(ris.contains("TY  - CHAP"), "{ris}");
+}
+
+#[tokio::test]
+async fn an_unknown_provider_type_is_sent_under_other() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.format.2";
+    mount_typed_lookup(&mock, doi, "peer-review").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "plain": "Review (2026).",
+            "citations": [{"plain": "(Review, 2026)"}]
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .format_citation(Parameters(FormatArgs {
+            doi: doi.into(),
+            style: "apa".into(),
+            locale: "en-US".into(),
+            format: "csl".into(),
+        }))
+        .await;
+
+    assert!(text.contains("Reference: Review (2026)."), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(
+        bodies[0]["entries"][0]["entry_type"],
+        serde_json::json!({"Other": "peer-review"})
+    );
+}
+
+#[tokio::test]
+async fn group_cite_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.group.1";
+    mount_typed_lookup(&mock, doi, "journal-article").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format/group-cite"))
+        .respond_with(strict_server(
+            serde_json::json!({"plain": "(Example, 2026)"}),
+        ))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .group_cite(Parameters(GroupCiteArgs {
+            dois: vec![doi.into()],
+            style: "apa".into(),
+        }))
+        .await;
+
+    assert_eq!(text, "Grouped Citation: (Example, 2026)");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format/group-cite");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
+}
+
+#[tokio::test]
+async fn batch_format_sends_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.batch.1";
+    mount_typed_lookup(&mock, doi, "proceedings-article").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(serde_json::json!({
+            "entries": [{"intext_plain": "[1]", "bib_plain": "Example (2026)."}]
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .batch_format(Parameters(crate::tool_args::BatchArgs {
+            citations: vec![doi.into()],
+            style: default_style(),
+            locale: "en-US".into(),
+            use_live_queries: false,
+        }))
+        .await;
+
+    assert!(text.starts_with("[1] Example (2026)."), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InProceedings");
+}
+
+#[tokio::test]
+async fn citation_keys_send_a_type_the_server_accepts() {
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.keys.1";
+    mount_typed_lookup(&mock, doi, "book-chapter").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/citation-keys"))
+        .respond_with(strict_server(serde_json::json!({"keys": ["example2026"]})))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .generate_citation_keys(Parameters(GenerateCitationKeysArgs {
+            dois: vec![doi.into()],
+        }))
+        .await;
+
+    assert!(text.contains("example2026"), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/citation-keys");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+}
+
+#[tokio::test]
+async fn batch_add_sends_a_type_the_server_accepts() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/wire.add.1";
+    mount_typed_lookup(&mock, doi, "journal-article").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "col-1", "name": "Wire"}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/collections/col-1/entries/batch"))
+        .respond_with(strict_server(serde_json::json!({
+            "added": 1,
+            "duplicates_skipped": 0
+        })))
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .batch_add_to_collection(Parameters(BatchAddArgs {
+            collection: "Wire".into(),
+            queries: vec![doi.into()],
+            use_live_queries: false,
+        }))
+        .await;
+
+    assert!(text.contains("Added 1 to 'Wire'"), "{text}");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/collections/col-1/entries/batch");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
+}
+
+#[tokio::test]
+async fn format_entries_csl_sends_a_type_the_server_accepts() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/format"))
+        .respond_with(strict_server(
+            serde_json::json!({"plain": "Thesis (2026)."}),
+        ))
+        .mount(&mock)
+        .await;
+    let entry = typed_record("10.5555/wire.csl.1", "dissertation");
+
+    let text = test_server(&mock.uri())
+        .format_entries_csl(std::slice::from_ref(&entry), "apa", "en-US")
+        .await;
+
+    assert_eq!(text.unwrap(), "Thesis (2026).");
+    let requests = mock.received_requests().await.expect("recorded");
+    let bodies = posted_bodies(&requests, "/api/v1/format");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Thesis");
+    assert_eq!(entry["entry_type"], "dissertation");
+}
+
+#[tokio::test]
+async fn usage_for_an_unlimited_plan_says_unlimited() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan": "operator",
+            "authenticated": true,
+            "daily": {"limit": 4294967295u64, "remaining": 4294967295u64}
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let out = test_server(&mock.uri())
+        .usage(Parameters(UsageArgs {}))
+        .await;
+
+    assert!(out.contains("Plan: operator"), "{out}");
+    assert!(out.contains("Daily lookups: unlimited"), "{out}");
+    assert!(!out.contains("4294967295"), "{out}");
+    assert!(!out.contains("Near"), "{out}");
+}
+
+#[tokio::test]
+async fn usage_near_the_cap_still_warns() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan": "free",
+            "authenticated": true,
+            "daily": {"limit": 60, "remaining": 6}
+        })))
+        .mount(&mock)
+        .await;
+
+    let out = test_server(&mock.uri())
+        .usage(Parameters(UsageArgs {}))
+        .await;
+
+    assert!(out.contains("Daily lookups: 6 remaining of 60"), "{out}");
+    assert!(out.contains("(6/60)"), "{out}");
+}
+
+#[tokio::test]
+async fn render_collection_bib_preserves_entry_order_under_concurrent_execution() {
+    let mock = MockServer::start().await;
+    let delayed_items = [
+        (
+            "10.5555/order.1",
+            "Alpha ordering study",
+            "Alpha",
+            2021,
+            120u64,
+        ),
+        (
+            "10.5555/order.2",
+            "Beta ordering study",
+            "Beta",
+            2022,
+            80u64,
+        ),
+        (
+            "10.5555/order.3",
+            "Gamma ordering study",
+            "Gamma",
+            2023,
+            40u64,
+        ),
+        (
+            "10.5555/order.4",
+            "Delta ordering study",
+            "Delta",
+            2024,
+            0u64,
+        ),
+    ];
+
+    for (doi, title, family, year, delay_ms) in delayed_items {
+        mount_registered(&mock, doi).await;
+        Mock::given(method("GET"))
+            .and(path(doi_http_path("/works", doi)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(delay_ms))
+                    .set_body_json(serde_json::json!({
+                        "message": {
+                            "type": "journal-article",
+                            "title": [title],
+                            "container-title": ["Journal of Ordering"],
+                            "DOI": doi,
+                            "author": [{"given": "A.", "family": family}],
+                            "issued": {"date-parts": [[year]]}
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+
+    let entries = vec![
+        serde_json::json!({
+            "id": "e1",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Alpha ordering study",
+                "doi": "10.5555/order.1",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Alpha", "given": "A."}],
+                "date": {"year": 2021}
+            }
+        }),
+        serde_json::json!({
+            "id": "e2",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Beta ordering study",
+                "doi": "10.5555/order.2",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Beta", "given": "A."}],
+                "date": {"year": 2022}
+            }
+        }),
+        serde_json::json!({
+            "id": "e-local",
+            "metadata": {
+                "entry_type": "misc",
+                "title": "Local interleaved note",
+                "authors": [{"family": "Middle", "given": "M."}],
+                "date": {"year": 2022}
+            }
+        }),
+        serde_json::json!({
+            "id": "e3",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Gamma ordering study",
+                "doi": "10.5555/order.3",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Gamma", "given": "A."}],
+                "date": {"year": 2023}
+            }
+        }),
+        serde_json::json!({
+            "id": "e4",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Delta ordering study",
+                "doi": "10.5555/order.4",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Delta", "given": "A."}],
+                "date": {"year": 2024}
+            }
+        }),
+    ];
+
+    let bib = test_server(&mock.uri())
+        .with_providers(mock.uri())
+        .render_collection_bib(&entries, BibOptions::default())
+        .await;
+
+    let expected_titles = [
+        "Alpha ordering study",
+        "Beta ordering study",
+        "Local interleaved note",
+        "Gamma ordering study",
+        "Delta ordering study",
+    ];
+    let positions: Vec<usize> = expected_titles
+        .iter()
+        .map(|title| {
+            bib.find(title)
+                .unwrap_or_else(|| panic!("missing {title:?} in rendered BibTeX:\n{bib}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "rendered BibTeX must preserve entry order: positions={positions:?}\n{bib}"
+    );
+    for (doi, _, _, _, _) in delayed_items {
+        assert!(
+            bib.contains(doi),
+            "missing {doi} in rendered BibTeX:\n{bib}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_capped_api_json_parses_within_cap_and_rejects_oversized_2xx() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mock = MockServer::start().await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build local test client");
+
+    // Valid JSON within cap parses cleanly.
+    Mock::given(method("GET"))
+        .and(path("/ok"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"title": "Small Record", "count": 3})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let ok_resp = client
+        .get(format!("{}/ok", mock.uri()))
+        .send()
+        .await
+        .expect("send /ok");
+    let parsed: serde_json::Value = read_capped_api_json(ok_resp, 256)
+        .await
+        .expect("valid JSON within cap should parse");
+    assert_eq!(parsed["title"], "Small Record");
+    assert_eq!(parsed["count"], 3);
+
+    // Exact boundary (`body.len() == max_bytes`) is accepted.
+    let exact_body = br#"{"ok":true}"#;
+    Mock::given(method("GET"))
+        .and(path("/exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(exact_body.to_vec()))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let exact_resp = client
+        .get(format!("{}/exact", mock.uri()))
+        .send()
+        .await
+        .expect("send /exact");
+    let exact: serde_json::Value = read_capped_api_json(exact_resp, exact_body.len())
+        .await
+        .expect("exact boundary body should parse");
+    assert_eq!(exact["ok"], true);
+
+    // Oversized 2xx response with Content-Length is rejected cleanly.
+    let oversized = serde_json::json!({"pad": "x".repeat(128)}).to_string();
+    assert!(oversized.len() > 64);
+    Mock::given(method("GET"))
+        .and(path("/too-big"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let big_resp = client
+        .get(format!("{}/too-big", mock.uri()))
+        .send()
+        .await
+        .expect("send /too-big");
+    let err = read_capped_api_json::<serde_json::Value>(big_resp, 64)
+        .await
+        .expect_err("oversized 2xx body must be rejected");
+    assert!(err.contains("exceeded 64 bytes"), "{err}");
+
+    // Chunked 2xx stream without Content-Length is aborted as soon as
+    // cumulative streamed bytes pass the cap.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chunked listener");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req_buf = [0u8; 1024];
+        let _ = socket.read(&mut req_buf).await;
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk = format!("{:x}\r\n{}\r\n", 48, "x".repeat(48));
+        while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+    });
+    let chunked_resp = client
+        .get(format!("http://{addr}/stream"))
+        .send()
+        .await
+        .expect("send chunked stream");
+    let chunked_err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_capped_api_json::<serde_json::Value>(chunked_resp, 64),
+    )
+    .await
+    .expect("capped reader must not hang on endless chunked stream")
+    .expect_err("oversized chunked 2xx stream must be rejected");
+    assert!(chunked_err.contains("exceeded 64 bytes"), "{chunked_err}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overrides_async_load_and_update_round_trip_off_worker() {
+    use fs4::FileExt;
+
+    let dir = tempfile::tempdir().expect("create override tempdir");
+    let server = test_server("http://127.0.0.1:9")
+        .with_overrides(overrides::OverrideStore::Enabled(dir.path().to_path_buf()));
+
+    // Round-trip an async off-worker metadata edit.
+    let saved = server
+        .record_local_override(
+            UpdateEntryMetadataArgs {
+                collection: "paper".into(),
+                entry_id: "e1".into(),
+                title: Some("{PACKMOL}: A package".into()),
+                citation_key: Some("martinezPackmol2009".into()),
+                ..Default::default()
+            },
+            "e1",
+            &serde_json::json!({"doi": "10.1002/jcc.21224"}),
+        )
+        .await;
+    match saved {
+        LocalOverride::Saved(msg) => {
+            assert!(msg.contains("10.1002/jcc.21224"), "{msg}");
+            assert!(msg.contains("collection 'paper'"), "{msg}");
+        }
+        LocalOverride::Off => panic!("expected LocalOverride::Saved, got Off"),
+        LocalOverride::Failed(err) => panic!("expected LocalOverride::Saved, got Failed({err})"),
+    }
+
+    // Round-trip async off-worker source persistence.
+    let recorded = server
+        .record_override_sources(
+            "paper",
+            vec![crate::bib_source::PairedSource {
+                entry_id: Some("e2".into()),
+                doi: None,
+                source: crate::bib_source::BibSource {
+                    key: "nimbus110".into(),
+                    entry_type: "manual".into(),
+                    fields: vec![("title".into(), "Nimbus specification".into())],
+                    separators: Vec::new(),
+                },
+            }],
+        )
+        .await
+        .expect("record_override_sources should succeed off-worker");
+    assert_eq!(recorded.kept, 1, "{recorded:?}");
+
+    let overrides::Loaded::Store(loaded) = server.load_overrides_for_export("paper").await else {
+        panic!("expected overrides::Loaded::Store for 'paper'");
+    };
+    let doi_entry = loaded
+        .entries
+        .get("doi:10.1002/jcc.21224")
+        .expect("metadata override must persist");
+    assert_eq!(
+        doi_entry.fields.get("title").and_then(|v| v.as_deref()),
+        Some("{PACKMOL}: A package")
+    );
+    assert_eq!(
+        doi_entry
+            .fields
+            .get("citation_key")
+            .and_then(|v| v.as_deref()),
+        Some("martinezPackmol2009")
+    );
+    let source_entry = loaded
+        .entries
+        .get("id:e2")
+        .expect("source override must persist");
+    assert_eq!(
+        source_entry.source.as_ref().map(|src| src.key.as_str()),
+        Some("nimbus110")
+    );
+
+    // Verify flock contention runs on Tokio's blocking pool rather than
+    // stalling the current-thread runtime worker.
+    let lock_path = dir
+        .path()
+        .join(format!("{}.lock", overrides::file_name("contended")));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    FileExt::lock(&lock_file).expect("acquire test advisory lock");
+
+    let writer = server.clone();
+    let write_task = tokio::spawn(async move {
+        let current = serde_json::json!({});
+        writer
+            .record_local_override(
+                UpdateEntryMetadataArgs {
+                    collection: "contended".into(),
+                    entry_id: "e9".into(),
+                    title: Some("Unblocked write".into()),
+                    ..Default::default()
+                },
+                "e9",
+                &current,
+            )
+            .await
+    });
+
+    // If `record_local_override` blocked the current-thread worker directly,
+    // this timer would never fire and the lock would never be released.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let _ = FileExt::unlock(&lock_file);
+    drop(lock_file);
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), write_task)
+        .await
+        .expect("off-worker override update must not stall the runtime")
+        .expect("write task join");
+    assert!(
+        matches!(outcome, LocalOverride::Saved(_)),
+        "contended override write should save once lock is released"
+    );
+
+    let overrides::Loaded::Store(contended) = server.load_overrides_for_export("contended").await
+    else {
+        panic!("expected overrides::Loaded::Store for 'contended'");
+    };
+    let entry = contended
+        .entries
+        .get("id:e9")
+        .expect("contended override must persist");
+    assert_eq!(
+        entry.fields.get("title").and_then(|v| v.as_deref()),
+        Some("Unblocked write")
+    );
 }

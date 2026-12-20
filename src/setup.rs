@@ -21,8 +21,8 @@ struct MeResponse {
     #[serde(default)]
     username: Option<String>,
     plan: String,
-    lookups_remaining: u32,
-    lookups_limit: u32,
+    lookups_remaining: u64,
+    lookups_limit: u64,
 }
 
 fn find_binary() -> Option<String> {
@@ -39,8 +39,11 @@ fn find_binary() -> Option<String> {
     None
 }
 
+/// Wall-clock limit for one `npx add-mcp` invocation before it is killed.
+const ADD_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn validate_key(api_key: &str) -> Option<MeResponse> {
-    let client = reqwest::Client::new();
+    let client = crate::constants::build_api_client(5, reqwest::header::HeaderMap::new()).ok()?;
     let resp = client
         .get(endpoints::ME.url(API, &[]))
         .header("origin", "https://ookcite.turtletech.us")
@@ -51,7 +54,9 @@ async fn validate_key(api_key: &str) -> Option<MeResponse> {
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<MeResponse>().await.ok()
+    crate::cli::read_capped_json(resp, crate::cli::ME_BODY_LIMIT)
+        .await
+        .ok()
 }
 
 /// Print a portable configuration snippet when automatic setup is unavailable.
@@ -88,8 +93,26 @@ fn print_manual_config(api_key: Option<&str>) {
     println!("  ookcite-mcp doctor       CLI readiness report (policy + API health + /me)");
 }
 
+async fn run_status_with_timeout(
+    cmd: &mut tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.status()).await {
+        Ok(Ok(status)) => Ok(status.success()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            if timeout.subsec_nanos() == 0 {
+                Err(format!("timed out after {}s", timeout.as_secs()))
+            } else {
+                Err(format!("timed out after {:.3}s", timeout.as_secs_f64()))
+            }
+        }
+    }
+}
+
 /// Run `npx add-mcp` to install the OokCite MCP server in detected clients.
-fn run_add_mcp(api_key: Option<&str>) -> bool {
+async fn run_add_mcp(api_key: Option<&str>) -> bool {
     // Determine the command target: full binary path if installed, else npx package.
     let target = if let Some(bin_path) = find_binary() {
         bin_path
@@ -97,7 +120,7 @@ fn run_add_mcp(api_key: Option<&str>) -> bool {
         "npx -y @turtletech/ookcite-mcp".to_string()
     };
 
-    let mut cmd = std::process::Command::new("npx");
+    let mut cmd = tokio::process::Command::new("npx");
     cmd.args(["-y", "add-mcp", &target, "--name", "ookcite", "-y", "--all"]);
 
     if let Some(key) = api_key {
@@ -105,8 +128,8 @@ fn run_add_mcp(api_key: Option<&str>) -> bool {
     }
 
     println!("Running: npx add-mcp {} --name ookcite --all", target);
-    match cmd.status() {
-        Ok(status) => status.success(),
+    match run_status_with_timeout(&mut cmd, ADD_MCP_TIMEOUT).await {
+        Ok(success) => success,
         Err(e) => {
             eprintln!("Failed to run add-mcp: {e}");
             false
@@ -423,10 +446,14 @@ pub async fn run(args: &[String]) {
                 println!("OK");
                 println!("  Account: {}", me.username.as_deref().unwrap_or("unknown"));
                 println!("  Plan: {}", me.plan);
-                println!(
-                    "  Lookups: {}/{} remaining today\n",
-                    me.lookups_remaining, me.lookups_limit
-                );
+                if crate::constants::is_unlimited_limit(me.lookups_limit) {
+                    println!("  Lookups: unlimited\n");
+                } else {
+                    println!(
+                        "  Lookups: {}/{} remaining today\n",
+                        me.lookups_remaining, me.lookups_limit
+                    );
+                }
             }
             _ => {
                 println!("FAILED");
@@ -442,7 +469,7 @@ pub async fn run(args: &[String]) {
     }
 
     // Use add-mcp to configure all detected clients.
-    if run_add_mcp(api_key.as_deref()) {
+    if run_add_mcp(api_key.as_deref()).await {
         println!("\nSetup complete for clients detected by add-mcp.");
     } else {
         println!("\nadd-mcp failed. You can configure manually:");
@@ -489,6 +516,20 @@ mod tests {
         assert!(usage.contains("--help"));
         // `run` returns on this path before add-mcp and before any dashboard call.
         run(&["ookcite-mcp".into(), "setup".into(), "--help".into()]).await;
+    }
+
+    #[test]
+    fn a_limit_above_u32_still_decodes() {
+        let me: MeResponse = serde_json::from_value(serde_json::json!({
+            "authenticated": true,
+            "username": "op",
+            "plan": "operator",
+            "lookups_remaining": 5_000_000_000u64,
+            "lookups_limit": 5_000_000_000u64
+        }))
+        .unwrap();
+        assert!(me.authenticated);
+        assert!(crate::constants::is_unlimited_limit(me.lookups_limit));
     }
 
     #[test]
@@ -613,5 +654,22 @@ mod tests {
         ));
         assert!(listing_contains_ookcite("ookcite: configured\n"));
         assert!(!listing_contains_ookcite("context7\nother-citation-tool\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_status_with_timeout_kills_slow_command() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 5"]);
+        let started = std::time::Instant::now();
+        let err = run_status_with_timeout(&mut cmd, std::time::Duration::from_millis(100))
+            .await
+            .expect_err("slow command must time out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "slow command was not killed promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("timed out after 0.100s"), "{err}");
     }
 }

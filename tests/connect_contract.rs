@@ -865,3 +865,23 @@ async fn exchange_readiness_and_receipt_complete_without_diagnostic_leakage() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn readiness_accepts_a_limit_above_u32() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "authenticated": true,
+            "plan": "operator",
+            "lookups_remaining": 5_000_000_000u64,
+            "lookups_limit": 5_000_000_000u64
+        })))
+        .mount(&api)
+        .await;
+    let readiness = verify_readiness(&api.uri(), &SecretString::from(KEY.to_string()))
+        .await
+        .unwrap();
+    assert!(readiness.authenticated);
+    assert_eq!(readiness.lookups_limit, 5_000_000_000);
+}

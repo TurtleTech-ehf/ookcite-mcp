@@ -4,7 +4,8 @@
 //! integration and can therefore open sealed objects. It is the default and
 //! primary read path. Remote mode is an explicit metadata-only fallback.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router};
@@ -13,10 +14,20 @@ use serde::Deserialize;
 use crate::inbound_auth::{self, apply_bearer};
 use crate::policy::block_mutate;
 use crate::server::Server;
+use ookcite_mcp::endpoints;
 
 const DEFAULT_DASHBOARD_API: &str = "https://dashboard-api.turtletech.us/api/v1";
+/// The head of every `list_libraries` failure, so the tool error keeps the
+/// HTTP status.
+const LIST_LIBRARIES_FAILED: &str = "List libraries failed";
 pub(crate) const SAVE_INBOX_UNAVAILABLE: &str =
     "Ridley save inbox isn't available on this server yet.";
+/// Wall-clock limit for one local `tt` invocation before it is killed.
+const TT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest 2xx JSON response body read from the dashboard or OokCite (16 MiB).
+const RIDLEY_RESPONSE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Largest error response body parsed for a dashboard error code (64 KiB).
+const RIDLEY_ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -220,7 +231,7 @@ struct ExportFile {
 impl Server {
     #[tool(
         name = "list_libraries",
-        description = "List Ridley libraries visible to the signed-in user. This catalogue-only operation uses the setup --connect bearer so the dashboard scopes the response to that user.",
+        description = "List Ridley libraries visible to the signed-in user. This catalogue-only operation asks OokCite with the API key or the setup --connect bearer, and OokCite reads the list from the dashboard for that user.",
         annotations(
             title = "List Ridley libraries",
             read_only_hint = true,
@@ -364,14 +375,22 @@ impl Server {
             .unwrap_or_else(|| DEFAULT_DASHBOARD_API.into())
     }
 
-    fn dashboard_request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+    fn dashboard_request(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
         let url = format!("{}{}", Self::dashboard_base(), path);
         let request = match method {
             "GET" => self.http.get(url),
             "POST" => self.http.post(url),
-            other => panic!("unsupported dashboard method {other}"),
+            other => {
+                return Err(format!(
+                    "Failed to build Ridley dashboard request: unsupported HTTP method '{other}'."
+                ));
+            }
         };
-        apply_bearer(request)
+        Ok(apply_bearer(request))
     }
 
     async fn remote_list(&self) -> Result<LibraryHome, String> {
@@ -379,7 +398,7 @@ impl Server {
             return Err(inbound_auth::auth_required_text().into());
         }
         let response = self
-            .dashboard_request("GET", "/libraries")
+            .dashboard_request("GET", "/libraries")?
             .send()
             .await
             .map_err(|error| {
@@ -391,10 +410,14 @@ impl Server {
         if !response.status().is_success() {
             return Err(dashboard_failure(response, "Failed to list Ridley libraries").await);
         }
-        response
-            .json()
+        read_capped_json(response, RIDLEY_RESPONSE_BODY_LIMIT)
             .await
-            .map_err(|_| "Dashboard returned an invalid library list.".into())
+            .map_err(|error| {
+                error.into_message(
+                    "Failed to list Ridley libraries",
+                    "Dashboard returned an invalid library list.",
+                )
+            })
     }
 
     async fn remote_ridley_list(&self) -> Result<RidleyLibraries, String> {
@@ -402,7 +425,7 @@ impl Server {
             return Err(inbound_auth::auth_required_text().into());
         }
         let response = self
-            .dashboard_request("GET", "/ridley/libraries")
+            .dashboard_request("GET", "/ridley/libraries")?
             .send()
             .await
             .map_err(|error| {
@@ -414,10 +437,60 @@ impl Server {
         if !response.status().is_success() {
             return Err(dashboard_failure(response, "Failed to list Ridley libraries").await);
         }
-        response
-            .json()
+        read_capped_json(response, RIDLEY_RESPONSE_BODY_LIMIT)
             .await
-            .map_err(|_| "Dashboard returned an invalid Ridley library list.".into())
+            .map_err(|error| {
+                error.into_message(
+                    "Failed to list Ridley libraries",
+                    "Dashboard returned an invalid Ridley library list.",
+                )
+            })
+    }
+
+    /// Library discovery goes to OokCite. It accepts an API key or a session
+    /// bearer and asks the dashboard with its own service token. The
+    /// dashboard takes only a session bearer, so it answers an `ookc_` key
+    /// with 401.
+    async fn remote_ookcite_libraries(&self) -> Result<RidleyLibraries, String> {
+        if !inbound_auth::has_api_key() {
+            return Err(inbound_auth::auth_required_text().into());
+        }
+        let response = self
+            .request(endpoints::RIDLEY_LIBRARIES, &[])
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "{LIST_LIBRARIES_FAILED}: {}",
+                    crate::policy::scrub_error(&error)
+                )
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return read_capped_json(response, RIDLEY_RESPONSE_BODY_LIMIT)
+                .await
+                .map_err(|error| {
+                    error.into_message(
+                        LIST_LIBRARIES_FAILED,
+                        "OokCite returned an invalid Ridley library list.",
+                    )
+                });
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(
+                "List libraries failed: 401 Unauthorized: the API key was rejected. \
+                 Run the doctor tool to check the credential."
+                    .into(),
+            );
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(
+                "List libraries failed: 404 Not Found: GET /api/v1/ridley/libraries \
+                 is not on this server."
+                    .into(),
+            );
+        }
+        Err(crate::http_error::prefixed_failure(response, LIST_LIBRARIES_FAILED).await)
     }
 
     async fn resolve_library(&self, needle: &str) -> Result<LibrarySummary, String> {
@@ -426,21 +499,22 @@ impl Server {
         let mut matches = home
             .libraries
             .into_iter()
-            .filter(|library| library.id == needle || library.name.eq_ignore_ascii_case(needle))
-            .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Err(format!(
+            .filter(|library| library.id == needle || library.name.eq_ignore_ascii_case(needle));
+        let Some(library) = matches.next() else {
+            return Err(format!(
                 "No accessible Ridley library named or id '{needle}'."
-            )),
-            1 => Ok(matches.remove(0)),
-            _ => Err(format!(
+            ));
+        };
+        if matches.next().is_some() {
+            return Err(format!(
                 "More than one accessible Ridley library is named '{needle}'; pass its id."
-            )),
+            ));
         }
+        Ok(library)
     }
 
     async fn remote_list_libraries(&self) -> String {
-        match self.remote_ridley_list().await {
+        match self.remote_ookcite_libraries().await {
             Ok(home) if home.libraries.is_empty() => "No Ridley libraries found.".into(),
             Ok(home) => home
                 .libraries
@@ -460,7 +534,7 @@ impl Server {
 
     async fn remote_table(&self, library_id: &str, query: &str) -> Result<TablePage, String> {
         let response = self
-            .dashboard_request("GET", &format!("/libraries/{}/table", encode(library_id)))
+            .dashboard_request("GET", &format!("/libraries/{}/table", encode(library_id)))?
             .query(&[
                 ("q", query),
                 ("sort", "title"),
@@ -478,10 +552,14 @@ impl Server {
         if !response.status().is_success() {
             return Err(dashboard_failure(response, "Failed to search Ridley library").await);
         }
-        response
-            .json()
+        read_capped_json(response, RIDLEY_RESPONSE_BODY_LIMIT)
             .await
-            .map_err(|_| "Dashboard returned an invalid library table.".into())
+            .map_err(|error| {
+                error.into_message(
+                    "Failed to search Ridley library",
+                    "Dashboard returned an invalid library table.",
+                )
+            })
     }
 
     async fn remote_search_library(&self, args: &SearchLibraryArgs) -> String {
@@ -516,7 +594,7 @@ impl Server {
         let mut collections = Vec::new();
         loop {
             let response = self
-                .dashboard_request("GET", &format!("/libraries/{}/items", encode(library_id)))
+                .dashboard_request("GET", &format!("/libraries/{}/items", encode(library_id)))?
                 .query(&[("page", page_number)])
                 .send()
                 .await
@@ -529,10 +607,14 @@ impl Server {
             if !response.status().is_success() {
                 return Err(dashboard_failure(response, "Failed to load Ridley items").await);
             }
-            let page: ItemPage = response
-                .json()
+            let page: ItemPage = read_capped_json(response, RIDLEY_RESPONSE_BODY_LIMIT)
                 .await
-                .map_err(|_| "Dashboard returned an invalid item page.".to_string())?;
+                .map_err(|error| {
+                    error.into_message(
+                        "Failed to load Ridley items",
+                        "Dashboard returned an invalid item page.",
+                    )
+                })?;
             if collections.is_empty() {
                 collections = page.collections;
             }
@@ -608,40 +690,50 @@ impl Server {
             Err(error) => return error,
         };
         let needle = args.library.trim();
-        let mut matches = libraries
-            .libraries
-            .into_iter()
-            .filter(|library| {
-                library.library_id == needle
-                    || (library.scope == "personal"
-                        && matches!(needle.to_ascii_lowercase().as_str(), "personal" | "my"))
-            })
-            .collect::<Vec<_>>();
-        let library = match matches.len() {
-            0 => {
-                return format!(
-                    "No accessible synced Ridley library id '{}'. Call list_libraries first.",
-                    args.library
-                );
-            }
-            1 => matches.remove(0),
-            _ => return "More than one Ridley library matched; pass its library id.".into(),
+        let mut matches = libraries.libraries.into_iter().filter(|library| {
+            library.library_id == needle
+                || (library.scope == "personal"
+                    && matches!(needle.to_ascii_lowercase().as_str(), "personal" | "my"))
+        });
+        let Some(library) = matches.next() else {
+            return format!(
+                "No accessible synced Ridley library id '{}'. Call list_libraries first.",
+                args.library
+            );
         };
-        let response = self
-            .dashboard_request(
-                "POST",
-                &format!("/ridley/libraries/{}/inbox", encode(&library.library_id)),
-            )
+        if matches.next().is_some() {
+            return "More than one Ridley library matched; pass its library id.".into();
+        }
+        let request = match self.dashboard_request(
+            "POST",
+            &format!("/ridley/libraries/{}/inbox", encode(&library.library_id)),
+        ) {
+            Ok(request) => request,
+            Err(error) => return error,
+        };
+        let response = request
             .json(&inbox_enqueue_body(&library.library_id, &doi))
             .send()
             .await;
         match response {
             Ok(response) if response.status().is_success() => {
-                let body: serde_json::Value = response.json().await.unwrap_or_default();
-                format!("Queued DOI {} for '{}': {}", doi, library.library_id, body)
+                match read_capped_json::<serde_json::Value>(response, RIDLEY_RESPONSE_BODY_LIMIT)
+                    .await
+                {
+                    Ok(body) => format!("Queued DOI {doi} for '{}': {body}", library.library_id),
+                    Err(CappedJsonError::InvalidJson) => format!(
+                        "Queued DOI {doi} for '{}': {}",
+                        library.library_id,
+                        serde_json::Value::Null
+                    ),
+                    Err(error) => error.into_message(
+                        "Failed to add DOI",
+                        "Dashboard returned an invalid inbox response.",
+                    ),
+                }
             }
             Ok(response) => inbox_failure(response).await,
-            Err(error) => format!("Failed to add DOI: {error}"),
+            Err(error) => format!("Failed to add DOI: {}", crate::policy::scrub_error(&error)),
         }
     }
 
@@ -671,11 +763,14 @@ impl Server {
         if item_ids.is_empty() {
             return format!("Collection '{}' is empty.", collection.name);
         }
-        let response = self
-            .dashboard_request(
-                "POST",
-                &format!("/libraries/{}/table/export", encode(&library.id)),
-            )
+        let request = match self.dashboard_request(
+            "POST",
+            &format!("/libraries/{}/table/export", encode(&library.id)),
+        ) {
+            Ok(request) => request,
+            Err(error) => return error,
+        };
+        let response = request
             .json(&serde_json::json!({
                 "format": "bibtex",
                 "query": "",
@@ -688,13 +783,20 @@ impl Server {
             .send()
             .await;
         match response {
-            Ok(response) if response.status().is_success() => response
-                .json::<ExportFile>()
-                .await
-                .map(|file| file.body)
-                .unwrap_or_else(|_| "Dashboard returned an invalid BibTeX export.".into()),
+            Ok(response) if response.status().is_success() => {
+                match read_capped_json::<ExportFile>(response, RIDLEY_RESPONSE_BODY_LIMIT).await {
+                    Ok(file) => file.body,
+                    Err(error) => error.into_message(
+                        "Failed to export collection",
+                        "Dashboard returned an invalid BibTeX export.",
+                    ),
+                }
+            }
             Ok(response) => dashboard_failure(response, "Failed to export collection").await,
-            Err(error) => format!("Failed to export collection: {error}"),
+            Err(error) => format!(
+                "Failed to export collection: {}",
+                crate::policy::scrub_error(&error)
+            ),
         }
     }
 }
@@ -774,10 +876,78 @@ fn inbox_enqueue_body(library_id: &str, doi: &str) -> serde_json::Value {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CappedJsonError {
+    TooLarge { max_bytes: usize },
+    Transport(String),
+    InvalidJson,
+}
+
+impl CappedJsonError {
+    fn into_message(self, prefix: &str, invalid_message: &str) -> String {
+        match self {
+            Self::TooLarge { max_bytes } => {
+                format!("{prefix}: response body exceeded {max_bytes} bytes.")
+            }
+            Self::Transport(cause) => format!("{prefix}: {cause}"),
+            Self::InvalidJson => invalid_message.to_string(),
+        }
+    }
+}
+
+fn declared_content_length(response: &reqwest::Response) -> Option<u64> {
+    response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    })
+}
+
+/// Read an HTTP JSON body while enforcing a hard byte cap.
+///
+/// Rejects responses whose declared `Content-Length` exceeds `max_bytes`
+/// before reading any body bytes, and aborts streaming as soon as received
+/// chunks would cross `max_bytes`.
+async fn read_capped_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, CappedJsonError> {
+    let declared_length = declared_content_length(&response);
+    if declared_length.is_some_and(|len| u64::try_from(max_bytes).is_ok_and(|limit| len > limit)) {
+        return Err(CappedJsonError::TooLarge { max_bytes });
+    }
+    let initial_capacity = declared_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| CappedJsonError::Transport(crate::policy::scrub_error(&error)))?
+    {
+        if buf
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|next_len| next_len > max_bytes)
+        {
+            return Err(CappedJsonError::TooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|_| CappedJsonError::InvalidJson)
+}
+
 async fn dashboard_failure(response: reqwest::Response, prefix: &str) -> String {
     let status = response.status();
-    let body: serde_json::Value = response.json().await.unwrap_or_default();
-    let code = body["error"].as_str().unwrap_or("dashboard_error");
+    let body: serde_json::Value = read_capped_json(response, RIDLEY_ERROR_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    let code = body
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("dashboard_error");
     match status.as_u16() {
         401 => inbound_auth::auth_required_text().into(),
         403 if inbound_auth::api_key().is_some_and(|key| key.starts_with("ookc_")) => format!(
@@ -796,23 +966,51 @@ async fn inbox_failure(response: reqwest::Response) -> String {
     if status != reqwest::StatusCode::NOT_FOUND {
         return dashboard_failure(response, "Failed to add DOI").await;
     }
-    let body: serde_json::Value = response.json().await.unwrap_or_default();
-    if crate::http_error::save_inbox_unavailable(status, body["error"].as_str()) {
+    let body: serde_json::Value = read_capped_json(response, RIDLEY_ERROR_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    if crate::http_error::save_inbox_unavailable(
+        status,
+        body.get("error").and_then(serde_json::Value::as_str),
+    ) {
         SAVE_INBOX_UNAVAILABLE.into()
     } else {
         "Failed to add DOI: Ridley library not found.".into()
     }
 }
 
-async fn run_tt(tt: &PathBuf, replica: &PathBuf, args: &[&str]) -> String {
-    let output = tokio::process::Command::new(tt)
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{:.3}s", timeout.as_secs_f64())
+    }
+}
+
+async fn run_tt(tt: &Path, replica: &Path, args: &[&str]) -> String {
+    run_tt_with_timeout(tt, replica, args, TT_COMMAND_TIMEOUT).await
+}
+
+async fn run_tt_with_timeout(
+    tt: &Path,
+    replica: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> String {
+    let mut command = tokio::process::Command::new(tt);
+    command
         .args(args)
         .arg("--replica")
         .arg(replica)
         .env("TT_RIDLEY_REPLICA", replica)
         .stdin(std::process::Stdio::null())
-        .output()
-        .await;
+        .kill_on_drop(true);
+    let Ok(output) = tokio::time::timeout(timeout, command.output()).await else {
+        return format!(
+            "Failed: local Ridley command timed out after {}.",
+            format_timeout(timeout)
+        );
+    };
     match output {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -952,14 +1150,215 @@ mod tests {
         }
     }
 
+    async fn mount_ookcite_libraries(mock: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .and(header("authorization", format!("Bearer {KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "libraries": [{
+                    "library_id": "lib-lab",
+                    "scope": "group",
+                    "name": "Lab"
+                }]
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    /// The real dashboard answers an `ookc_` bearer with 401, so a request
+    /// that reaches it fails the test when the mock is dropped.
+    async fn mount_dashboard_that_rejects_the_key(mock: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "unauthorized"
+            })))
+            .expect(0)
+            .mount(mock)
+            .await;
+    }
+
     #[tokio::test]
-    async fn list_libraries_uses_the_scoped_dashboard_bearer() {
-        let mock = MockServer::start().await;
-        mount_ridley_home(&mock).await;
-        let server = Server::new();
-        let result = authenticated(mock.uri(), server.remote_list_libraries()).await;
-        assert!(result.contains("lib-lab"));
-        assert!(result.contains("scope: group"));
+    async fn list_libraries_asks_ookcite_with_the_api_key() {
+        let ookcite = MockServer::start().await;
+        let dashboard = MockServer::start().await;
+        mount_ookcite_libraries(&ookcite).await;
+        mount_dashboard_that_rejects_the_key(&dashboard).await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            dashboard.uri(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert_eq!(result, "- lib-lab (scope: group)");
+        assert_eq!(ookcite.received_requests().await.unwrap().len(), 1);
+        assert!(dashboard.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_libraries_says_when_the_account_has_none() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"libraries": []})),
+            )
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert_eq!(result, "No Ridley libraries found.");
+    }
+
+    #[tokio::test]
+    async fn list_libraries_without_a_key_sends_nothing() {
+        let ookcite = MockServer::start().await;
+        let dashboard = MockServer::start().await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = TEST_DASHBOARD_API
+            .scope(
+                dashboard.uri(),
+                inbound_auth::with_http_bearer(
+                    None,
+                    server.list_libraries(Parameters(ListLibrariesArgs {})),
+                ),
+            )
+            .await;
+        assert!(result.starts_with("Authentication required."), "{result}");
+        assert!(ookcite.received_requests().await.unwrap().is_empty());
+        assert!(dashboard.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_not_reported_as_a_missing_key() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_api_key"
+            })))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 401 Unauthorized:"),
+            "{result}"
+        );
+        assert!(result.contains("the API key was rejected"), "{result}");
+        assert!(result.contains("doctor"), "{result}");
+        assert!(!result.contains("Set OOKCITE_API_KEY"), "{result}");
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 401);
+    }
+
+    #[tokio::test]
+    async fn an_older_server_names_the_library_route() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("missing"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 404 Not Found:"),
+            "{result}"
+        );
+        assert!(
+            result.ends_with("GET /api/v1/ridley/libraries is not on this server."),
+            "{result}"
+        );
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 404);
+    }
+
+    #[tokio::test]
+    async fn a_restarting_ookcite_is_named_and_flagged_as_an_error() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("restarting"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(result.starts_with("List libraries failed:"), "{result}");
+        assert!(result.contains("TEMPORARY ERROR"), "{result}");
+        let flagged = crate::http_error::upstream_failure_report(&result).unwrap();
+        assert_eq!(flagged.http_status, Some(503));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_list_request_keeps_its_status() {
+        let ookcite = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ridley/libraries"))
+            .respond_with(ResponseTemplate::new(422).set_body_string("bad scope"))
+            .mount(&ookcite)
+            .await;
+        let server = Server::new_with_base(ookcite.uri());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(
+            result.starts_with("List libraries failed: 422 Unprocessable Entity"),
+            "{result}"
+        );
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert_eq!(structured["http_status"], 422);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_ookcite_is_a_list_failure() {
+        let server = Server::new_with_base("http://127.0.0.1:9".into());
+        let result = authenticated(
+            "http://127.0.0.1:9".into(),
+            server.list_libraries(Parameters(ListLibrariesArgs {})),
+        )
+        .await;
+        assert!(result.starts_with("List libraries failed: "), "{result}");
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(result)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "operation_failed");
+        assert!(structured["http_status"].is_null());
     }
 
     #[tokio::test]
@@ -1509,5 +1908,151 @@ mod tests {
         )
         .await;
         assert!(output.contains("scaled dot-product attention"));
+    }
+
+    #[test]
+    fn dashboard_request_rejects_unsupported_method_without_panicking() {
+        let server = Server::new();
+        let Err(error) = server.dashboard_request("DELETE", "/libraries") else {
+            panic!("unsupported dashboard method should return an error");
+        };
+        assert!(error.contains("unsupported HTTP method"), "{error}");
+        assert!(error.contains("DELETE"), "{error}");
+    }
+
+    #[test]
+    fn format_timeout_renders_whole_and_fractional_seconds() {
+        assert_eq!(format_timeout(Duration::from_secs(30)), "30s");
+        assert_eq!(format_timeout(Duration::from_millis(100)), "0.100s");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tt_with_timeout_kills_slow_command_and_returns_timeout_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let replica = directory.path().join("library.redb");
+        let started = std::time::Instant::now();
+
+        let output = run_tt_with_timeout(
+            Path::new("/bin/sh"),
+            &replica,
+            &["-c", "exec sleep 5"],
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow command was not killed promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            output.contains("local Ridley command timed out after"),
+            "{output}"
+        );
+        assert!(output.contains("0.100s"), "{output}");
+
+        let mut tool =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(output)]);
+        crate::server::finish_tool_result(&mut tool);
+        assert_eq!(tool.is_error, Some(true));
+        let structured = tool.structured_content.as_ref().expect("structured report");
+        assert_eq!(structured["kind"], "failed");
+        assert!(structured["http_status"].is_null());
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_accepts_valid_json_within_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = r#"{"libraries":[{"id":"lib-lab","name":"Lab"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response_bytes = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&response_bytes).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let home: LibraryHome = read_capped_json(resp, body.len())
+            .await
+            .expect("valid JSON at the exact byte cap should succeed");
+        assert_eq!(home.libraries.len(), 1);
+        assert_eq!(home.libraries[0].id, "lib-lab");
+        assert_eq!(home.libraries[0].name, "Lab");
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_content_length_without_reading_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 999999999\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = done_rx.await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 1024),
+        )
+        .await
+        .expect("read_capped_json should reject oversized Content-Length immediately");
+        let _ = done_tx.send(());
+
+        assert_eq!(result, Err(CappedJsonError::TooLarge { max_bytes: 1024 }));
+    }
+
+    #[tokio::test]
+    async fn read_capped_json_rejects_oversized_chunked_stream_without_oom() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = format!("400\r\n{}\r\n", "a".repeat(1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_capped_json::<serde_json::Value>(resp, 4096),
+        )
+        .await
+        .expect("read_capped_json should abort an oversized chunked stream");
+
+        assert_eq!(result, Err(CappedJsonError::TooLarge { max_bytes: 4096 }));
+        assert_eq!(
+            CappedJsonError::TooLarge { max_bytes: 4096 }
+                .into_message("Failed to search Ridley library", "invalid"),
+            "Failed to search Ridley library: response body exceeded 4096 bytes."
+        );
     }
 }

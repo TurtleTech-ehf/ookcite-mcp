@@ -20,6 +20,7 @@ mod bibliographic;
 mod cli;
 mod collection_entries;
 mod constants;
+mod entry_type;
 mod http_error;
 mod http_serve;
 mod inbound_auth;
@@ -148,8 +149,7 @@ async fn run_cli_audit(args: &[String]) -> anyhow::Result<i32> {
         }
     }
     let path = bib_path.ok_or_else(|| anyhow::anyhow!("missing bibliography file path"))?;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("failed to read `{path}`: {e}"))?;
+    let content = read_capped_bib_file(path, constants::AUDIT_BIB_MAX_BYTES).await?;
     let entries = bib_audit::parse_bibtex(&content).map_err(|e| anyhow::anyhow!(e))?;
     let local_issues = bib_audit::local_syntax_issues(&entries);
     if offline {
@@ -176,6 +176,45 @@ async fn run_cli_audit(args: &[String]) -> anyhow::Result<i32> {
         &local_issues,
         fail_on_warning,
     ))
+}
+
+async fn read_capped_bib_file(path: &str, max_bytes: usize) -> anyhow::Result<String> {
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read `{path}`: {e}"))?;
+    if metadata.is_file() && metadata.len() > max_u64 {
+        anyhow::bail!(
+            "bibliography `{path}` is {} bytes; the limit is {max_bytes}",
+            metadata.len()
+        );
+    }
+    let owned_path = path.to_string();
+    let initial_capacity = if metadata.is_file() {
+        usize::try_from(metadata.len())
+            .unwrap_or(max_bytes)
+            .min(max_bytes)
+            .min(64 * 1024)
+    } else {
+        0
+    };
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        use std::io::Read as _;
+
+        let file = std::fs::File::open(&owned_path)
+            .map_err(|e| anyhow::anyhow!("failed to read `{owned_path}`: {e}"))?;
+        let mut bytes = Vec::with_capacity(initial_capacity);
+        file.take(max_u64.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("failed to read `{owned_path}`: {e}"))?;
+        if bytes.len() > max_bytes {
+            anyhow::bail!("bibliography `{owned_path}` exceeds the {max_bytes}-byte limit");
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("failed to read `{owned_path}` as UTF-8: {e}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("bibliography read task failed: {e}"))?
 }
 
 fn audit_report_exit_code(report: &str, local_issues: &[String], fail_on_warning: bool) -> i32 {
@@ -269,6 +308,30 @@ mod tests {
                 true
             ),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn read_capped_bib_file_accepts_file_at_limit_and_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("ok.bib");
+        let payload = "@article{k, title={x}}";
+        std::fs::write(&ok_path, payload).unwrap();
+
+        let read = super::read_capped_bib_file(ok_path.to_str().unwrap(), payload.len())
+            .await
+            .expect("file at exact byte cap should succeed");
+        assert_eq!(read, payload);
+
+        let too_big_path = dir.path().join("too_big.bib");
+        std::fs::write(&too_big_path, format!("{payload}!")).unwrap();
+        let err = super::read_capped_bib_file(too_big_path.to_str().unwrap(), payload.len())
+            .await
+            .expect_err("oversized file should be rejected");
+        assert!(
+            err.to_string()
+                .contains(&format!("the limit is {}", payload.len())),
+            "{err}"
         );
     }
 }

@@ -119,6 +119,11 @@ pub const INGEST_ORCID: Endpoint = Endpoint::new("POST", "/api/v1/ingest/orcid")
 /// `OOKCITE_CONTRACT_KEY` is set, and skips when the key is unset.
 pub const RIDLEY_INBOX: Endpoint = Endpoint::new("POST", "/api/v1/ridley/libraries/{id}/inbox");
 
+/// The Ridley libraries the caller can see. Cite accepts an API key or a
+/// session bearer and asks the dashboard on the caller's behalf. Kept out of
+/// [`ALL`] until `./contract/regen.sh` encrypts a spec that declares it.
+pub const RIDLEY_LIBRARIES: Endpoint = Endpoint::new("GET", "/api/v1/ridley/libraries");
+
 /// Local-corpus retraction, withdrawal, correction, and expression-of-concern
 /// flags for up to 32 identifiers per request. Kept out of [`ALL`] until
 /// `./contract/regen.sh` encrypts a spec that declares this path.
@@ -159,6 +164,7 @@ pub const WORKSPACE_COLLECTION_EXPORT_BIB: Endpoint = Endpoint::new(
 /// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
 pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
     RIDLEY_INBOX,
+    RIDLEY_LIBRARIES,
     LIBRARY_FLAGS,
     API_KEY_BALANCE,
     WORKSPACES_LIST,
@@ -270,6 +276,18 @@ mod tests {
         assert!(ALL.iter().all(|endpoint| {
             endpoint.method != RIDLEY_INBOX.method || endpoint.path != RIDLEY_INBOX.path
         }));
+    }
+
+    #[test]
+    fn the_library_list_endpoint_waits_for_the_encrypted_contract() {
+        assert_eq!(RIDLEY_LIBRARIES.method, "GET");
+        assert_eq!(RIDLEY_LIBRARIES.render(&[]), "/api/v1/ridley/libraries");
+        assert!(CONTRACT_AFTER_REGEN.iter().any(|endpoint| {
+            endpoint.method == RIDLEY_LIBRARIES.method && endpoint.path == RIDLEY_LIBRARIES.path
+        }));
+        assert!(ALL
+            .iter()
+            .all(|endpoint| endpoint.path != RIDLEY_LIBRARIES.path));
     }
 
     #[test]

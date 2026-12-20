@@ -181,7 +181,9 @@ pub(super) fn render_open_access(doi: &str, body: &Value) -> String {
                 "Best copy (landing page, no direct PDF link): {landing}"
             ));
         }
-        (None, None) => unreachable!("a copy always has a link"),
+        (None, None) => {
+            out.push("Best copy: no usable link recorded".into());
+        }
     }
     out.push(format!("  {}", best.detail()));
     let others = &copies[1..];

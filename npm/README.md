@@ -407,9 +407,9 @@ See [Discovery tools](#discovery-tools) for inputs, errors, and example calls.
 
 Ridley reads are local by default because the dashboard cannot open sealed
 library objects. Configure `OOKCITE_RIDLEY_REPLICA`; the server delegates to
-`tt library`, which opens the replica through ridley-core. The signed-in
-credential from `setup --connect` is reused for library discovery and the
-save inbox.
+`tt library`, which opens the replica through ridley-core. `list_libraries`
+asks OokCite, so an API key works. The signed-in credential from
+`setup --connect` is reused for the save inbox.
 
 | Tool               | Purpose |
 | ------------------ | ------- |

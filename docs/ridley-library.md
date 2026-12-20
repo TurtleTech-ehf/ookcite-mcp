@@ -64,3 +64,6 @@ Shared HTTP servers always use this remote mode and ignore local replica
 configuration, so one caller can never read the host operator's replica.
 Ridley dashboard routes require the OAuth/session bearer installed by
 `ookcite-mcp setup --connect`; an OokCite API key is not accepted there.
+`list_libraries` is the exception: it asks OokCite at
+`GET /api/v1/ridley/libraries`, which accepts an API key or the session
+bearer and reads the dashboard on the caller's behalf.

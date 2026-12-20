@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::collection_entries::{entry_doi, looks_like_doi_token, normalize_doi_token};
 use crate::constants::{
-    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, DOI_CACHE_TTL_SECS, FREE_DAILY_LOOKUPS,
-    READ_ONLY_BATCH_CONCURRENCY,
+    is_unlimited_limit, ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, DOI_CACHE_TTL_SECS,
+    FREE_DAILY_LOOKUPS, READ_ONLY_BATCH_CONCURRENCY,
 };
 
 /// Snapshot from `GET /api/v1/me` (subset used for preflight).
@@ -25,16 +25,28 @@ impl MeQuota {
     pub fn from_json(v: &serde_json::Value) -> Self {
         Self {
             plan: v["plan"].as_str().unwrap_or("?").to_string(),
-            lookups_remaining: v["lookups_remaining"]
-                .as_u64()
-                .or_else(|| v["lookups_remaining"].as_i64().map(|n| n.max(0) as u64))
-                .map(|n| n as u32),
-            lookups_limit: v["lookups_limit"]
-                .as_u64()
-                .or_else(|| v["lookups_limit"].as_i64().map(|n| n.max(0) as u64))
-                .map(|n| n as u32),
+            lookups_remaining: quota_count(&v["lookups_remaining"]),
+            lookups_limit: quota_count(&v["lookups_limit"]),
         }
     }
+
+    /// The Operator plan: no daily cap, so no batch is refused on quota.
+    pub fn is_unlimited(&self) -> bool {
+        self.lookups_limit.is_some_and(is_unlimited_limit)
+    }
+}
+
+/// A count from `/me`, clamped into `u32`: above the range is `u32::MAX`
+/// and a negative number is 0. A value that is not an integer is `None`.
+fn quota_count(value: &serde_json::Value) -> Option<u32> {
+    value
+        .as_u64()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .or_else(|| value.as_i64().map(clamp_to_u32))
+}
+
+fn clamp_to_u32(n: i64) -> u32 {
+    u32::try_from(n.max(0)).unwrap_or(u32::MAX)
 }
 
 /// Agent-facing lines for `GET /api/v1/me/usage`.
@@ -59,9 +71,14 @@ pub fn format_usage_report(v: &serde_json::Value) -> String {
         v["daily"]["remaining"].as_i64(),
         v["daily"]["limit"].as_i64(),
     ) {
+        (_, Some(limit)) if is_unlimited_limit(limit) => {
+            lines.push("Daily lookups: unlimited".into());
+        }
         (Some(remaining), Some(limit)) => {
             lines.push(format!("Daily lookups: {remaining} remaining of {limit}"));
-            if let Some(hint) = crate::constants::quota_soft_hint(remaining as u32, limit as u32) {
+            if let Some(hint) =
+                crate::constants::quota_soft_hint(clamp_to_u32(remaining), clamp_to_u32(limit))
+            {
                 lines.push(hint);
             }
         }
@@ -184,7 +201,7 @@ pub fn plan_metered_batch(
         };
     }
 
-    if let Some(q) = quota {
+    if let Some(q) = quota.filter(|q| !q.is_unlimited()) {
         if let Some(remaining) = q.lookups_remaining {
             if metered > remaining {
                 let limit_hint = q
@@ -837,5 +854,159 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Pinned workspace: ws_femtolab"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod unlimited_plan_tests {
+    use super::*;
+
+    fn usage(plan: &str, authenticated: bool, limit: u64, remaining: u64) -> String {
+        format_usage_report(&serde_json::json!({
+            "plan": plan,
+            "authenticated": authenticated,
+            "daily": {"limit": limit, "remaining": remaining}
+        }))
+    }
+
+    #[test]
+    fn an_unlimited_plan_reports_no_number_pair_and_no_cap_warning() {
+        let report = usage("operator", true, u64::from(u32::MAX), u64::from(u32::MAX));
+        assert!(report.contains("Plan: operator"), "{report}");
+        assert!(report.contains("Daily lookups: unlimited"), "{report}");
+        assert!(!report.contains("4294967295"), "{report}");
+        assert!(!report.contains("remaining of"), "{report}");
+        assert!(!report.contains("Near"), "{report}");
+    }
+
+    #[test]
+    fn a_limit_above_the_sentinel_is_unlimited_too() {
+        let report = usage("operator", true, 5_000_000_000, 5_000_000_000);
+        assert!(report.contains("Daily lookups: unlimited"), "{report}");
+        assert!(!report.contains("Near"), "{report}");
+    }
+
+    #[test]
+    fn a_normal_plan_keeps_its_numbers() {
+        let report = usage("business", true, 20_000, 42);
+        assert!(
+            report.contains("Daily lookups: 42 remaining of 20000"),
+            "{report}"
+        );
+        assert!(report.contains("(42/20000)"), "{report}");
+        let roomy = usage("business", true, 20_000, 15_000);
+        assert!(
+            roomy.contains("Daily lookups: 15000 remaining of 20000"),
+            "{roomy}"
+        );
+        assert!(!roomy.contains("Near"), "{roomy}");
+    }
+
+    #[test]
+    fn the_warning_starts_at_eighty_percent_used() {
+        assert!(usage("free", true, 20, 4).contains("(4/20)"));
+        assert!(!usage("free", true, 20, 5).contains("Near"));
+        assert!(usage("free", true, 20, 0).contains("(0/20)"));
+    }
+
+    #[test]
+    fn a_large_limit_below_the_sentinel_still_warns_at_the_edge() {
+        let at_edge = usage("big", true, 4_000_000_000, 800_000_000);
+        assert!(at_edge.contains("(800000000/4000000000)"), "{at_edge}");
+        let past_edge = usage("big", true, 4_000_000_000, 800_000_001);
+        assert!(!past_edge.contains("Near"), "{past_edge}");
+    }
+
+    #[test]
+    fn a_zero_limit_prints_its_numbers_and_no_warning() {
+        let report = usage("free", true, 0, 0);
+        assert!(
+            report.contains("Daily lookups: 0 remaining of 0"),
+            "{report}"
+        );
+        assert!(!report.contains("Near"), "{report}");
+    }
+
+    #[test]
+    fn an_anonymous_plan_keeps_its_wording() {
+        let report = usage("anonymous", false, 60, 59);
+        assert!(
+            report.contains("Authenticated: no (anonymous IP limits apply)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Daily lookups: 59 remaining of 60"),
+            "{report}"
+        );
+        assert!(!report.contains("Near"), "{report}");
+    }
+
+    #[test]
+    fn a_missing_daily_block_is_not_reported() {
+        let report = format_usage_report(&serde_json::json!({"plan": "free"}));
+        assert!(report.contains("Daily lookups: not reported"), "{report}");
+    }
+
+    #[test]
+    fn quota_counts_clamp_instead_of_wrapping() {
+        let quota = MeQuota::from_json(&serde_json::json!({
+            "plan": "x",
+            "lookups_remaining": 5_000_000_000u64,
+            "lookups_limit": -3
+        }));
+        assert_eq!(quota.lookups_remaining, Some(u32::MAX));
+        assert_eq!(quota.lookups_limit, Some(0));
+        let exact = MeQuota::from_json(&serde_json::json!({
+            "plan": "operator",
+            "lookups_remaining": 4_294_967_295u64,
+            "lookups_limit": 4_294_967_295u64
+        }));
+        assert_eq!(exact.lookups_remaining, Some(u32::MAX));
+        assert!(exact.is_unlimited());
+        let plain = MeQuota::from_json(&serde_json::json!({
+            "plan": "free",
+            "lookups_remaining": 7,
+            "lookups_limit": 60
+        }));
+        assert_eq!(plain.lookups_remaining, Some(7));
+        assert!(!plain.is_unlimited());
+        let blank =
+            MeQuota::from_json(&serde_json::json!({"plan": "free", "lookups_remaining": "7"}));
+        assert_eq!(blank.lookups_remaining, None);
+        assert!(!blank.is_unlimited());
+    }
+
+    #[test]
+    fn an_unlimited_plan_is_never_refused_on_quota() {
+        let items: Vec<String> = (0..5).map(|i| format!("10.1/unlimited{i}")).collect();
+        for remaining in [u32::MAX, 0] {
+            let quota = MeQuota {
+                plan: "operator".into(),
+                lookups_remaining: Some(remaining),
+                lookups_limit: Some(u32::MAX),
+            };
+            let plan =
+                plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&quota), true);
+            assert!(plan.refuse_message.is_none(), "remaining {remaining}");
+            assert_eq!(plan.need_lookup.len(), 5);
+        }
+    }
+
+    #[test]
+    fn a_metered_plan_is_still_refused_when_the_batch_does_not_fit() {
+        let items: Vec<String> = (0..5).map(|i| format!("10.1/metered{i}")).collect();
+        let quota = MeQuota {
+            plan: "free".into(),
+            lookups_remaining: Some(4),
+            lookups_limit: Some(60),
+        };
+        let plan = plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&quota), true);
+        assert!(plan.refuse_message.unwrap().contains("only 4 remaining"));
+        let fits = MeQuota {
+            lookups_remaining: Some(5),
+            ..quota
+        };
+        let plan = plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&fits), true);
+        assert!(plan.refuse_message.is_none());
     }
 }

@@ -539,7 +539,13 @@ pub(super) fn render_candidates(
                     reason.lines().next().unwrap_or("no reason given")
                 ),
                 Screen::Skipped => "not checked (check_retractions was false)".to_string(),
-                Screen::Held(_) => unreachable!("held candidates are not offered"),
+                Screen::Held(lines) => {
+                    if lines.is_empty() {
+                        "HELD BACK (publisher notice)".to_string()
+                    } else {
+                        format!("HELD BACK ({})", lines.join("; "))
+                    }
+                }
             }
         ));
     }
