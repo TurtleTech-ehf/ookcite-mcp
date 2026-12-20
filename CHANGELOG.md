@@ -2,6 +2,27 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.8.6 - 2026-12-20
+#### Bugfixes
+- (**errors**) mark a failed API call as a tool error - (0a62ec3) - Rohit Goswami
+- (**format**) send an entry type the server accepts - (0e0e9a8) - Rohit Goswami
+- (**ridley**) drop the server version from the missing-route sentence - (cd7ece6) - Rohit Goswami
+- (**ridley**) keep the status on every library list failure - (bc5e3e9) - Rohit Goswami
+- (**ridley**) list libraries through OokCite - (f5f4cb2) - Rohit Goswami
+- (**security,mcp**) bound all remaining HTTP JSON reads, offload async audit file I/O, add setup timeout, and remove production unreachable panics - (0728b59) - Rohit Goswami
+- (**usage**) decode /me counts above u32 at startup, setup and connect - (b1d3d42) - Rohit Goswami
+- (**usage**) report an unlimited plan as unlimited - (5d6569e) - Rohit Goswami
+#### Performance Improvements
+- (**mcp**) bound 2xx JSON reads, parallelize collection BibTeX export, offload overrides, and add tt timeout - (e643d27) - Rohit Goswami
+#### Tests
+- (**format**) check the posted type for citation keys and batch add - (f1e3d12) - Rohit Goswami
+#### Continuous Integration
+- (**release,commit-lint**) wait for npm propagation before MCP publish and inline cog check - (bb55f7b) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop for v0.8.6 - (48b61b7) - Rohit Goswami
+
+- - -
+
 ## v0.8.5 - 2026-12-19
 #### Bugfixes
 - (**audit**) preserve raw provider error markers (`status` and `Retry-After`) on failed DOI-shaped title lookups in `check_bibliography`
