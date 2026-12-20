@@ -8070,6 +8070,16 @@ fn assert_round_trip(source: &str, exported: &str) {
     assert_eq!(diff.export_entries, diff.source_entries, "{diff:?}");
 }
 
+fn bundled_bst_path() -> std::ffi::OsString {
+    let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bst");
+    let mut path = bundled.into_os_string();
+    if let Some(existing) = std::env::var_os("BSTINPUTS") {
+        path.push(":");
+        path.push(existing);
+    }
+    path
+}
+
 fn bibtex_counts(bib: &str, style: &str) -> Option<(usize, usize)> {
     if std::process::Command::new("bibtex")
         .arg("-version")
@@ -8085,6 +8095,7 @@ fn bibtex_counts(bib: &str, style: &str) -> Option<(usize, usize)> {
     let output = std::process::Command::new("bibtex")
         .arg("paper")
         .current_dir(dir.path())
+        .env("BSTINPUTS", bundled_bst_path())
         .output()
         .ok()?;
     let blg = std::fs::read_to_string(dir.path().join("paper.blg")).unwrap_or_default();
