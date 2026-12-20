@@ -9833,3 +9833,387 @@ async fn usage_near_the_cap_still_warns() {
     assert!(out.contains("Daily lookups: 6 remaining of 60"), "{out}");
     assert!(out.contains("(6/60)"), "{out}");
 }
+
+#[tokio::test]
+async fn render_collection_bib_preserves_entry_order_under_concurrent_execution() {
+    let mock = MockServer::start().await;
+    let delayed_items = [
+        (
+            "10.5555/order.1",
+            "Alpha ordering study",
+            "Alpha",
+            2021,
+            120u64,
+        ),
+        (
+            "10.5555/order.2",
+            "Beta ordering study",
+            "Beta",
+            2022,
+            80u64,
+        ),
+        (
+            "10.5555/order.3",
+            "Gamma ordering study",
+            "Gamma",
+            2023,
+            40u64,
+        ),
+        (
+            "10.5555/order.4",
+            "Delta ordering study",
+            "Delta",
+            2024,
+            0u64,
+        ),
+    ];
+
+    for (doi, title, family, year, delay_ms) in delayed_items {
+        mount_registered(&mock, doi).await;
+        Mock::given(method("GET"))
+            .and(path(doi_http_path("/works", doi)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(delay_ms))
+                    .set_body_json(serde_json::json!({
+                        "message": {
+                            "type": "journal-article",
+                            "title": [title],
+                            "container-title": ["Journal of Ordering"],
+                            "DOI": doi,
+                            "author": [{"given": "A.", "family": family}],
+                            "issued": {"date-parts": [[year]]}
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+
+    let entries = vec![
+        serde_json::json!({
+            "id": "e1",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Alpha ordering study",
+                "doi": "10.5555/order.1",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Alpha", "given": "A."}],
+                "date": {"year": 2021}
+            }
+        }),
+        serde_json::json!({
+            "id": "e2",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Beta ordering study",
+                "doi": "10.5555/order.2",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Beta", "given": "A."}],
+                "date": {"year": 2022}
+            }
+        }),
+        serde_json::json!({
+            "id": "e-local",
+            "metadata": {
+                "entry_type": "misc",
+                "title": "Local interleaved note",
+                "authors": [{"family": "Middle", "given": "M."}],
+                "date": {"year": 2022}
+            }
+        }),
+        serde_json::json!({
+            "id": "e3",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Gamma ordering study",
+                "doi": "10.5555/order.3",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Gamma", "given": "A."}],
+                "date": {"year": 2023}
+            }
+        }),
+        serde_json::json!({
+            "id": "e4",
+            "metadata": {
+                "entry_type": "article",
+                "title": "Delta ordering study",
+                "doi": "10.5555/order.4",
+                "journal": "Journal of Ordering",
+                "authors": [{"family": "Delta", "given": "A."}],
+                "date": {"year": 2024}
+            }
+        }),
+    ];
+
+    let bib = test_server(&mock.uri())
+        .with_providers(mock.uri())
+        .render_collection_bib(&entries, BibOptions::default())
+        .await;
+
+    let expected_titles = [
+        "Alpha ordering study",
+        "Beta ordering study",
+        "Local interleaved note",
+        "Gamma ordering study",
+        "Delta ordering study",
+    ];
+    let positions: Vec<usize> = expected_titles
+        .iter()
+        .map(|title| {
+            bib.find(title)
+                .unwrap_or_else(|| panic!("missing {title:?} in rendered BibTeX:\n{bib}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "rendered BibTeX must preserve entry order: positions={positions:?}\n{bib}"
+    );
+    for (doi, _, _, _, _) in delayed_items {
+        assert!(
+            bib.contains(doi),
+            "missing {doi} in rendered BibTeX:\n{bib}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_capped_api_json_parses_within_cap_and_rejects_oversized_2xx() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mock = MockServer::start().await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build local test client");
+
+    // Valid JSON within cap parses cleanly.
+    Mock::given(method("GET"))
+        .and(path("/ok"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"title": "Small Record", "count": 3})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let ok_resp = client
+        .get(format!("{}/ok", mock.uri()))
+        .send()
+        .await
+        .expect("send /ok");
+    let parsed: serde_json::Value = read_capped_api_json(ok_resp, 256)
+        .await
+        .expect("valid JSON within cap should parse");
+    assert_eq!(parsed["title"], "Small Record");
+    assert_eq!(parsed["count"], 3);
+
+    // Exact boundary (`body.len() == max_bytes`) is accepted.
+    let exact_body = br#"{"ok":true}"#;
+    Mock::given(method("GET"))
+        .and(path("/exact"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(exact_body.to_vec()))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let exact_resp = client
+        .get(format!("{}/exact", mock.uri()))
+        .send()
+        .await
+        .expect("send /exact");
+    let exact: serde_json::Value = read_capped_api_json(exact_resp, exact_body.len())
+        .await
+        .expect("exact boundary body should parse");
+    assert_eq!(exact["ok"], true);
+
+    // Oversized 2xx response with Content-Length is rejected cleanly.
+    let oversized = serde_json::json!({"pad": "x".repeat(128)}).to_string();
+    assert!(oversized.len() > 64);
+    Mock::given(method("GET"))
+        .and(path("/too-big"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let big_resp = client
+        .get(format!("{}/too-big", mock.uri()))
+        .send()
+        .await
+        .expect("send /too-big");
+    let err = read_capped_api_json::<serde_json::Value>(big_resp, 64)
+        .await
+        .expect_err("oversized 2xx body must be rejected");
+    assert!(err.contains("exceeded 64 bytes"), "{err}");
+
+    // Chunked 2xx stream without Content-Length is aborted as soon as
+    // cumulative streamed bytes pass the cap.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chunked listener");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req_buf = [0u8; 1024];
+        let _ = socket.read(&mut req_buf).await;
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk = format!("{:x}\r\n{}\r\n", 48, "x".repeat(48));
+        while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+    });
+    let chunked_resp = client
+        .get(format!("http://{addr}/stream"))
+        .send()
+        .await
+        .expect("send chunked stream");
+    let chunked_err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_capped_api_json::<serde_json::Value>(chunked_resp, 64),
+    )
+    .await
+    .expect("capped reader must not hang on endless chunked stream")
+    .expect_err("oversized chunked 2xx stream must be rejected");
+    assert!(chunked_err.contains("exceeded 64 bytes"), "{chunked_err}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overrides_async_load_and_update_round_trip_off_worker() {
+    use fs4::FileExt;
+
+    let dir = tempfile::tempdir().expect("create override tempdir");
+    let server = test_server("http://127.0.0.1:9")
+        .with_overrides(overrides::OverrideStore::Enabled(dir.path().to_path_buf()));
+
+    // Round-trip an async off-worker metadata edit.
+    let saved = server
+        .record_local_override(
+            UpdateEntryMetadataArgs {
+                collection: "paper".into(),
+                entry_id: "e1".into(),
+                title: Some("{PACKMOL}: A package".into()),
+                citation_key: Some("martinezPackmol2009".into()),
+                ..Default::default()
+            },
+            "e1",
+            &serde_json::json!({"doi": "10.1002/jcc.21224"}),
+        )
+        .await;
+    match saved {
+        LocalOverride::Saved(msg) => {
+            assert!(msg.contains("10.1002/jcc.21224"), "{msg}");
+            assert!(msg.contains("collection 'paper'"), "{msg}");
+        }
+        LocalOverride::Off => panic!("expected LocalOverride::Saved, got Off"),
+        LocalOverride::Failed(err) => panic!("expected LocalOverride::Saved, got Failed({err})"),
+    }
+
+    // Round-trip async off-worker source persistence.
+    let recorded = server
+        .record_override_sources(
+            "paper",
+            vec![crate::bib_source::PairedSource {
+                entry_id: Some("e2".into()),
+                doi: None,
+                source: crate::bib_source::BibSource {
+                    key: "nimbus110".into(),
+                    entry_type: "manual".into(),
+                    fields: vec![("title".into(), "Nimbus specification".into())],
+                    separators: Vec::new(),
+                },
+            }],
+        )
+        .await
+        .expect("record_override_sources should succeed off-worker");
+    assert_eq!(recorded.kept, 1, "{recorded:?}");
+
+    let overrides::Loaded::Store(loaded) = server.load_overrides_for_export("paper").await else {
+        panic!("expected overrides::Loaded::Store for 'paper'");
+    };
+    let doi_entry = loaded
+        .entries
+        .get("doi:10.1002/jcc.21224")
+        .expect("metadata override must persist");
+    assert_eq!(
+        doi_entry.fields.get("title").and_then(|v| v.as_deref()),
+        Some("{PACKMOL}: A package")
+    );
+    assert_eq!(
+        doi_entry
+            .fields
+            .get("citation_key")
+            .and_then(|v| v.as_deref()),
+        Some("martinezPackmol2009")
+    );
+    let source_entry = loaded
+        .entries
+        .get("id:e2")
+        .expect("source override must persist");
+    assert_eq!(
+        source_entry.source.as_ref().map(|src| src.key.as_str()),
+        Some("nimbus110")
+    );
+
+    // Verify flock contention runs on Tokio's blocking pool rather than
+    // stalling the current-thread runtime worker.
+    let lock_path = dir
+        .path()
+        .join(format!("{}.lock", overrides::file_name("contended")));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    FileExt::lock(&lock_file).expect("acquire test advisory lock");
+
+    let writer = server.clone();
+    let write_task = tokio::spawn(async move {
+        let current = serde_json::json!({});
+        writer
+            .record_local_override(
+                UpdateEntryMetadataArgs {
+                    collection: "contended".into(),
+                    entry_id: "e9".into(),
+                    title: Some("Unblocked write".into()),
+                    ..Default::default()
+                },
+                "e9",
+                &current,
+            )
+            .await
+    });
+
+    // If `record_local_override` blocked the current-thread worker directly,
+    // this timer would never fire and the lock would never be released.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let _ = FileExt::unlock(&lock_file);
+    drop(lock_file);
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), write_task)
+        .await
+        .expect("off-worker override update must not stall the runtime")
+        .expect("write task join");
+    assert!(
+        matches!(outcome, LocalOverride::Saved(_)),
+        "contended override write should save once lock is released"
+    );
+
+    let overrides::Loaded::Store(contended) = server.load_overrides_for_export("contended").await
+    else {
+        panic!("expected overrides::Loaded::Store for 'contended'");
+    };
+    let entry = contended
+        .entries
+        .get("id:e9")
+        .expect("contended override must persist");
+    assert_eq!(
+        entry.fields.get("title").and_then(|v| v.as_deref()),
+        Some("Unblocked write")
+    );
+}
