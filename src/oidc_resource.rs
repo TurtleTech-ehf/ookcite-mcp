@@ -671,15 +671,23 @@ mod tests {
         })
     }
 
-    fn sign_claims(signer: &Signer, body: &serde_json::Value) -> String {
+    fn header() -> Header {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("test".into());
+        header
+    }
+
+    fn sign_with_header(signer: &Signer, header: &Header, body: &serde_json::Value) -> String {
         encode(
-            &header,
+            header,
             body,
             &EncodingKey::from_rsa_pem(signer.pem.as_bytes()).unwrap(),
         )
         .unwrap()
+    }
+
+    fn sign_claims(signer: &Signer, body: &serde_json::Value) -> String {
+        sign_with_header(signer, &header(), body)
     }
 
     fn sign(signer: &Signer, iss: &str, aud: &str, scope: &str) -> String {
@@ -750,6 +758,20 @@ mod tests {
         }
         body.as_object_mut().unwrap().remove("aud");
         let token = sign_claims(&signer, &body);
+        assert!(verify_access_token(&token, &policy(), &signer.jwks).is_err());
+    }
+
+    #[test]
+    fn a_critical_header_this_server_does_not_know_is_refused() {
+        let signer = signer();
+        let body = claims("https://id.example", "https://api.example", "openid");
+        let mut header = header();
+        header.extras.insert("token-use", "once");
+        let token = sign_with_header(&signer, &header, &body);
+        assert!(verify_access_token(&token, &policy(), &signer.jwks).is_ok());
+
+        header.crit = Some(vec!["token-use".into()]);
+        let token = sign_with_header(&signer, &header, &body);
         assert!(verify_access_token(&token, &policy(), &signer.jwks).is_err());
     }
 
