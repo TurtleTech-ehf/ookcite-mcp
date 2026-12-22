@@ -412,6 +412,54 @@ mod tests {
         cancel.cancel();
     }
 
+    /// An older client names its version in the header only. The current
+    /// revision has no handshake and repeats the version in every request.
+    #[tokio::test]
+    async fn older_and_current_clients_list_the_tools_without_a_session() {
+        let (url, cancel) = spawn(HttpAuthMode::Bearer).await;
+        for (version, params, hinted) in [
+            ("2025-06-18", serde_json::json!({}), false),
+            (
+                "2026-07-28",
+                serde_json::json!({"_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }}),
+                true,
+            ),
+        ] {
+            let response = client()
+                .post(&url)
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", version)
+                .header("mcp-method", "tools/list")
+                .header("authorization", "Bearer ookc_test")
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": params,
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{version}: {body}");
+            let result = &body["result"];
+            assert!(
+                result["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "validate_doi")),
+                "{version}: {body}"
+            );
+            // Cache hints belong to the current revision only.
+            assert_eq!(result.get("ttlMs").is_some(), hinted, "{version}");
+            assert_eq!(result.get("cacheScope").is_some(), hinted, "{version}");
+        }
+        cancel.cancel();
+    }
+
     #[tokio::test]
     async fn a_listed_public_host_reaches_initialize() {
         let mut hosts = Gate::loopback_hosts();
