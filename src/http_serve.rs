@@ -10,7 +10,6 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::middleware::{from_fn, Next};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
@@ -80,29 +79,25 @@ impl App {
         Router::new()
             .route("/healthz", get(healthz))
             .fallback(dispatch)
-            .layer(from_fn(limit_http_body))
             .with_state(self)
     }
 }
 
-async fn limit_http_body(req: Request, next: Next) -> axum::response::Response {
+/// The request with its body in memory, or `None` when the body is larger
+/// than [`crate::constants::HTTP_BODY_LIMIT`].
+async fn read_body(req: Request) -> Option<Request> {
+    let limit = crate::constants::HTTP_BODY_LIMIT;
     let advertised = req
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if advertised.is_some_and(|len| len > crate::constants::HTTP_BODY_LIMIT) {
-        return payload_too_large();
+    if advertised.is_some_and(|len| len > limit) {
+        return None;
     }
     let (parts, body) = req.into_parts();
-    let limited = Limited::new(body, crate::constants::HTTP_BODY_LIMIT);
-    match limited.collect().await {
-        Ok(collected) => {
-            let req = Request::from_parts(parts, axum::body::Body::from(collected.to_bytes()));
-            next.run(req).await
-        }
-        Err(_) => payload_too_large(),
-    }
+    let body = Limited::new(body, limit).collect().await.ok()?.to_bytes();
+    Some(Request::from_parts(parts, axum::body::Body::from(body)))
 }
 
 fn payload_too_large() -> axum::response::Response {
@@ -172,6 +167,10 @@ async fn dispatch(State(app): State<App>, mut req: Request) -> axum::response::R
     } else if let Err(deny) = app.gate.decide(req.headers()) {
         return deny_response(&app, deny);
     }
+    // Memory for a body is spent only on a caller that passed the checks.
+    let Some(req) = read_body(req).await else {
+        return payload_too_large();
+    };
     let (parts, body) = app.service.handle(req).await.into_parts();
     axum::response::Response::from_parts(parts, axum::body::Body::new(body))
 }
@@ -362,6 +361,31 @@ mod tests {
             text.contains(&crate::constants::HTTP_BODY_LIMIT.to_string()),
             "{text}"
         );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_is_refused_before_the_body_is_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, cancel) = spawn_gate(test_gate(HttpAuthMode::Bearer)).await;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // The announced body never follows, so only a server that does not
+        // wait for it can answer.
+        stream
+            .write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut status = [0_u8; 12];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_exact(&mut status),
+        )
+        .await
+        .expect("the server waited for the body")
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 401");
         cancel.cancel();
     }
 
