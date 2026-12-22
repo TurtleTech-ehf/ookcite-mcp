@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (unix)
         if: runner.os != 'Windows'
@@ -100,7 +100,7 @@ jobs:
             echo "Version $VERSION already published, skipping"
             exit 0
           fi
-          cargo publish --allow-dirty
+          cargo publish --locked --allow-dirty
 
   npm-publish:
     name: Publish to npm

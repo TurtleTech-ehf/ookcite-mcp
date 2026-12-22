@@ -562,7 +562,7 @@ mod tests {
                 "iat": jsonwebtoken::get_current_timestamp(),
                 "exp": jsonwebtoken::get_current_timestamp() + 60,
             }),
-            &EncodingKey::from_secret(b"not-the-jwks"),
+            &EncodingKey::from_secret(b"not-the-jwks").unwrap(),
         )
         .unwrap();
         headers.insert(AUTHORIZATION, format!("Bearer {hmac}").parse().unwrap());

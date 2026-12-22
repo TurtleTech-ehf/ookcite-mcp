@@ -1,0 +1,2 @@
+# Published bibliography styles, kept byte for byte.
+tests/fixtures/bst/*.bst -whitespace linguist-vendored

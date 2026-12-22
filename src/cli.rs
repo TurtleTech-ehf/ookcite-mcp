@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use ookcite_mcp::endpoints;
 
-use crate::constants::{ANON_DAILY_LOOKUPS, API};
+use crate::constants::ANON_DAILY_LOOKUPS;
 
 /// Largest `/api/v1/me` JSON response body read by startup and setup probes (64 KiB).
 pub(crate) const ME_BODY_LIMIT: usize = 64 * 1024;
@@ -77,27 +77,25 @@ pub async fn load_configured_auth() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-pub async fn validate_auth() {
-    let api_key = match std::env::var("OOKCITE_API_KEY") {
-        Ok(k) if !k.is_empty() => k,
-        _ => {
-            eprintln!(
-                "ookcite-mcp: anonymous mode ({ANON_DAILY_LOOKUPS} lookups/day). \
-                 Set OOKCITE_API_KEY for more."
-            );
-            return;
-        }
+/// Print what the API at `api_base` knows about the configured key.
+pub async fn validate_auth(api_base: &str) {
+    let status = match std::env::var("OOKCITE_API_KEY") {
+        Ok(key) if !key.is_empty() => key_status(api_base, &key).await,
+        _ => format!(
+            "anonymous mode ({ANON_DAILY_LOOKUPS} lookups/day). \
+             Set OOKCITE_API_KEY for more."
+        ),
     };
+    eprintln!("ookcite-mcp: {status}");
+}
 
+async fn key_status(api_base: &str, api_key: &str) -> String {
     let client = match crate::constants::build_api_client(5, reqwest::header::HeaderMap::new()) {
         Ok(client) => client,
-        Err(err) => {
-            eprintln!("ookcite-mcp: WARNING: could not build HTTP client: {err}");
-            return;
-        }
+        Err(err) => return format!("WARNING: could not build HTTP client: {err}"),
     };
     let resp = client
-        .get(endpoints::ME.url(API, &[]))
+        .get(endpoints::ME.url(api_base, &[]))
         .header("origin", "https://ookcite.turtletech.us")
         .header("authorization", format!("Bearer {api_key}"))
         .send()
@@ -108,22 +106,18 @@ pub async fn validate_auth() {
             match read_capped_json::<MeResponse>(r, ME_BODY_LIMIT).await {
                 Ok(me) if me.authenticated => {
                     if crate::constants::is_unlimited_limit(me.lookups_limit) {
-                        eprintln!("ookcite-mcp: {} plan, unlimited lookups", me.plan);
+                        format!("{} plan, unlimited lookups", me.plan)
                     } else {
-                        eprintln!(
-                            "ookcite-mcp: {} plan, {}/{} lookups remaining",
+                        format!(
+                            "{} plan, {}/{} lookups remaining",
                             me.plan, me.lookups_remaining, me.lookups_limit
-                        );
+                        )
                     }
                 }
-                _ => {
-                    eprintln!("ookcite-mcp: WARNING: API key not recognized");
-                }
+                _ => "WARNING: API key not recognized".into(),
             }
         }
-        _ => {
-            eprintln!("ookcite-mcp: WARNING: could not reach API for key validation");
-        }
+        _ => "WARNING: could not reach API for key validation".into(),
     }
 }
 
@@ -171,8 +165,31 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_startup_check_asks_the_configured_api() {
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/me"))
+            .and(header("authorization", "Bearer ookc_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authenticated": true,
+                "plan": "academic",
+                "lookups_remaining": 12,
+                "lookups_limit": 20_000
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        assert_eq!(
+            key_status(&api.uri(), "ookc_test").await,
+            "academic plan, 12/20000 lookups remaining"
+        );
+    }
 
     #[test]
     fn a_limit_above_u32_decodes_and_reads_as_unlimited() {

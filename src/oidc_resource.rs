@@ -189,6 +189,9 @@ fn verify_access_token_with(
     let mut validation = Validation::new(header.alg);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[audience]);
+    // The two checks above skip a claim that is absent. A token that names no
+    // audience was not issued for this server.
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation.validate_exp = true;
     validation.validate_nbf = true;
     let data =
@@ -656,10 +659,8 @@ mod tests {
         Signer { jwks, pem }
     }
 
-    fn sign(signer: &Signer, iss: &str, aud: &str, scope: &str) -> String {
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("test".into());
-        let body = serde_json::json!({
+    fn claims(iss: &str, aud: &str, scope: &str) -> serde_json::Value {
+        serde_json::json!({
             "iss": iss,
             "aud": aud,
             "sub": "user-1",
@@ -667,13 +668,30 @@ mod tests {
             "scope": scope,
             "iat": jsonwebtoken::get_current_timestamp(),
             "exp": jsonwebtoken::get_current_timestamp() + 60,
-        });
+        })
+    }
+
+    fn header() -> Header {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test".into());
+        header
+    }
+
+    fn sign_with_header(signer: &Signer, header: &Header, body: &serde_json::Value) -> String {
         encode(
-            &header,
-            &body,
+            header,
+            body,
             &EncodingKey::from_rsa_pem(signer.pem.as_bytes()).unwrap(),
         )
         .unwrap()
+    }
+
+    fn sign_claims(signer: &Signer, body: &serde_json::Value) -> String {
+        sign_with_header(signer, &header(), body)
+    }
+
+    fn sign(signer: &Signer, iss: &str, aud: &str, scope: &str) -> String {
+        sign_claims(signer, &claims(iss, aud, scope))
     }
 
     #[test]
@@ -708,6 +726,53 @@ mod tests {
         );
         assert!(verify_access_token(&no_scope, &policy(), &signer.jwks).is_err());
         assert!(verify_access_token("ookc_live_key", &policy(), &signer.jwks).is_err());
+    }
+
+    #[test]
+    fn a_token_without_a_usable_audience_is_rejected() {
+        let signer = signer();
+        let mut body = claims("https://id.example", "https://api.example", "openid");
+        for aud in [
+            serde_json::json!("https://api.example"),
+            serde_json::json!(["https://other.example", "https://api.example"]),
+        ] {
+            body["aud"] = aud;
+            let token = sign_claims(&signer, &body);
+            assert!(
+                verify_access_token(&token, &policy(), &signer.jwks).is_ok(),
+                "{body}"
+            );
+        }
+        for aud in [
+            serde_json::Value::Null,
+            serde_json::json!(1234),
+            serde_json::json!({"client": "https://api.example"}),
+            serde_json::json!([]),
+        ] {
+            body["aud"] = aud;
+            let token = sign_claims(&signer, &body);
+            assert!(
+                verify_access_token(&token, &policy(), &signer.jwks).is_err(),
+                "{body}"
+            );
+        }
+        body.as_object_mut().unwrap().remove("aud");
+        let token = sign_claims(&signer, &body);
+        assert!(verify_access_token(&token, &policy(), &signer.jwks).is_err());
+    }
+
+    #[test]
+    fn a_critical_header_this_server_does_not_know_is_refused() {
+        let signer = signer();
+        let body = claims("https://id.example", "https://api.example", "openid");
+        let mut header = header();
+        header.extras.insert("token-use", "once");
+        let token = sign_with_header(&signer, &header, &body);
+        assert!(verify_access_token(&token, &policy(), &signer.jwks).is_ok());
+
+        header.crit = Some(vec!["token-use".into()]);
+        let token = sign_with_header(&signer, &header, &body);
+        assert!(verify_access_token(&token, &policy(), &signer.jwks).is_err());
     }
 
     #[test]

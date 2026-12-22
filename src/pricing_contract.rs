@@ -19,7 +19,10 @@ pub const FREE_DAILY_LOOKUPS: u32 = 60;
 pub struct PublicPlanRow {
     pub tier: &'static str,
     pub price: &'static str,
+    /// `Lookups/day`: the daily cap.
     pub daily_lookups: &'static str,
+    /// `API calls/month`: the calls the plan includes. Purchased calls come on
+    /// top of them, so the daily cap can be the larger number.
     pub monthly_lookups: &'static str,
     pub collections: &'static str,
     pub entries_per_collection: &'static str,
