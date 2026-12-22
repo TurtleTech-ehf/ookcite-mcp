@@ -9,7 +9,7 @@ use ookcite_mcp::credentials::{
 };
 use ookcite_mcp::endpoints;
 
-use crate::constants::{ANON_DAILY_LOOKUPS, API, VERSION};
+use crate::constants::{api_base_url, ANON_DAILY_LOOKUPS, VERSION};
 
 fn setup_banner() -> String {
     format!("OokCite MCP v{VERSION} -- Setup\n")
@@ -42,10 +42,10 @@ fn find_binary() -> Option<String> {
 /// Wall-clock limit for one `npx add-mcp` invocation before it is killed.
 const ADD_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-async fn validate_key(api_key: &str) -> Option<MeResponse> {
+async fn validate_key(api_base: &str, api_key: &str) -> Option<MeResponse> {
     let client = crate::constants::build_api_client(5, reqwest::header::HeaderMap::new()).ok()?;
     let resp = client
-        .get(endpoints::ME.url(API, &[]))
+        .get(endpoints::ME.url(api_base, &[]))
         .header("origin", "https://ookcite.turtletech.us")
         .header("authorization", format!("Bearer {api_key}"))
         .send()
@@ -339,13 +339,9 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
     options: &ConnectOptions,
     sink: &S,
 ) -> anyhow::Result<CredentialReference> {
-    finalize_installation(
-        dashboard,
-        &crate::constants::api_base_url(),
-        exchange,
-        sink,
-        |reference| run_connected_add_mcp(reference, journey_id, options.replace_config),
-    )
+    finalize_installation(dashboard, &api_base_url(), exchange, sink, |reference| {
+        run_connected_add_mcp(reference, journey_id, options.replace_config)
+    })
     .await
 }
 
@@ -441,7 +437,7 @@ pub async fn run(args: &[String]) {
     // Validate key if provided
     if let Some(ref key) = api_key {
         print!("Validating API key... ");
-        match validate_key(key).await {
+        match validate_key(&api_base_url(), key).await {
             Some(me) if me.authenticated => {
                 println!("OK");
                 println!("  Account: {}", me.username.as_deref().unwrap_or("unknown"));
@@ -490,6 +486,28 @@ pub async fn run(args: &[String]) {
 mod tests {
     use super::*;
     use ookcite_mcp::credentials::CredentialReference;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn the_setup_check_asks_the_configured_api() {
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/me"))
+            .and(header("authorization", "Bearer ookc_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authenticated": true,
+                "username": "ada",
+                "plan": "academic",
+                "lookups_remaining": 12,
+                "lookups_limit": 20_000
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        let me = validate_key(&api.uri(), "ookc_test").await.unwrap();
+        assert_eq!(me.username.as_deref(), Some("ada"));
+    }
 
     #[tokio::test]
     async fn setup_help_returns_without_writing_client_config() {
