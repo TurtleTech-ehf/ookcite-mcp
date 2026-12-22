@@ -335,7 +335,7 @@ eduGenAI Chat, after `ookcite-api.turtletech.us` is whitelisted:
 | `OOKCITE_API` | OokCite API base URL (default `https://ookcite-api.turtletech.us`) |
 | `OOKCITE_MCP_HTTP_AUTH` | `oauth` for sign-in, `bearer` for your own copy, or `none` |
 | `OOKCITE_MCP_OIDC_ISSUER` | Sign-in issuer. Required when auth is `oauth` |
-| `OOKCITE_MCP_OIDC_AUDIENCE` | Token audience. Required when auth is `oauth` |
+| `OOKCITE_MCP_OIDC_AUDIENCE` | Token audience. Required when auth is `oauth`. A token without it is refused |
 | `OOKCITE_MCP_OIDC_SCOPE` | Required scope (default `openid`) |
 | `OOKCITE_MCP_PATH` | MCP path (default `/mcp`) |
 | `OOKCITE_MCP_ALLOWED_HOSTS` | Extra `Host` names, comma-separated. Loopback is always allowed |
