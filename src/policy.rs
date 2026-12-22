@@ -1,4 +1,4 @@
-//! Agent-session policy: read-only / mutate gates (nimvault-mcp pattern).
+//! Agent-session policy: read-only / mutate gates.
 //!
 //! Collection writes and other remote mutations are blocked unless explicitly
 //! allowed. Default allows mutate when an API key is present so existing

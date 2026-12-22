@@ -28,9 +28,7 @@
 //! | `endpoints` | (this crate) contract-backed endpoint table |
 //!
 //! Agent-facing behavior (tools, entry_id / DOI remove) is documented in the
-//! root `README.md`. Internal maintainability notes live in the TurtleTech
-//! obsidian vault (`Software/OokCite/…`) and IssuePR drafts under
-//! `Software/IssuePRs/ookcite-mcp/`.
+//! root `README.md`.
 //!
 //! ## Why most code is not `pub` here
 //!
