@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
     branches: [main]
 
@@ -46,17 +46,17 @@ jobs:
         run: |
           if [ -n "$OOKCITE_CONTRACT_KEY" ]; then
             echo "Running all tests including contract validation"
-            cargo test --all-targets
+            cargo test --locked --all-targets
           else
             echo "OOKCITE_CONTRACT_KEY not available (fork?), skipping contract test"
-            cargo test --all-targets -- --skip api_contract
+            cargo test --locked --all-targets -- --skip api_contract
           fi
 
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   # Verify the crate builds on all release targets (quick smoke test)
   build-check:
@@ -87,4 +87,4 @@ jobs:
           sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Build
-        run: cargo build --target ${{ matrix.target }}
+        run: cargo build --locked --target ${{ matrix.target }}
