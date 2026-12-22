@@ -2,6 +2,35 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.7](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.6..v0.8.7) - 2026-12-22
+Over HTTP the caller is checked before the request body is read, and requests have to follow the protocol more closely:
+`Accept` lists `application/json` and `text/event-stream`, `Content-Type` is `application/json`, and a tool call without
+arguments leaves `arguments` out instead of sending `null`.
+
+In `oauth` mode a token that names no audience is refused.
+
+With `OOKCITE_API` set, `setup --key` and the startup check ask that address.
+
+#### Bugfixes
+- (**auth**) check the key at the configured API - (a7c9d66) - Rohit Goswami
+- (**deps**) verify tokens with jsonwebtoken 12 - (f91577d) - Rohit Goswami
+- (**deps**) raise rmcp past the unbounded tool schema cache - (e418d25) - Rohit Goswami
+- (**http**) check the caller before reading the request body - (a134632) - Rohit Goswami
+- (**oauth**) refuse a token that names no audience - (95d9c52) - Rohit Goswami
+- (**stance**) read a negated cue as the opposite - (40438bf) - Rohit Goswami
+- (**test**) point bibtex at bundled elsarticle and AIP styles - (cf6fda6) - Rohit Goswami
+#### Documentation
+- (**crate**) refer to published material only - (b3d96ae) - Rohit Goswami
+- (**pricing**) say what the two quota columns count - (301a693) - Rohit Goswami
+#### Buildsystem
+- (**deps**) refresh the lockfile - (39d95a3) - Rohit Goswami
+#### Continuous Integration
+- run the tests on develop and build the locked versions - (88c3220) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (70c6d73) - Rohit Goswami
+- (**repo**) leave whitespace in the bundled styles alone - (8bdf7ec) - Rohit Goswami
+
+- - -
 ## v0.8.6 - 2026-12-20
 #### Bugfixes
 - (**errors**) mark a failed API call as a tool error - (0a62ec3) - Rohit Goswami
