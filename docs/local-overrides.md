@@ -25,8 +25,15 @@ One JSON file per collection:
 2. Otherwise `$XDG_DATA_HOME/ookcite/overrides/<collection>.json`.
 3. Otherwise `~/.local/share/ookcite/overrides/<collection>.json`.
 
-Characters outside `A-Z a-z 0-9 . _ -` in the collection name become `_` in the file name.
-Each edit reads, changes and writes the file while it holds an exclusive advisory lock on `<collection>.json.lock`, so concurrent edits from several threads or processes are applied one after another.
+A name made of `A-Z a-z 0-9 . _ -` is the file name as it stands.
+In any other name the other characters become `_`, and the first 12 digits of the SHA-256 of the name follow, so `My Papers` is kept in `My_Papers-7b0e6ae98a6c.json`.
+A name that starts with a dot or is longer than 100 characters gets the same ending.
+Two collections therefore never share a file, except `Lab` and `lab` on a disk that ignores case.
+
+Versions up to 0.8.11 wrote `My_Papers.json` for `My Papers` and for `My_Papers`.
+Such a file is still read for each of these collections until the collection has a file of its own, which its next edit or import writes.
+
+Each edit reads, changes and writes the file while it holds an exclusive advisory lock on `<file name>.lock`, so concurrent edits from several threads or processes are applied one after another.
 The file is written to a uniquely named temporary file in the same directory and renamed over the old one, so an interrupted write never leaves half a file and two writers never share a temporary name.
 
 ## How edits reach it
@@ -43,7 +50,7 @@ A later edit of the same entry updates its record; fields it does not mention ar
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "collection": "lab-v3",
   "entries": {
     "doi:10.1002/jcc.21224": {

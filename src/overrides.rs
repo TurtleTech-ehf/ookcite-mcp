@@ -10,7 +10,8 @@
 //!
 //! Location: `$OOKCITE_OVERRIDES_DIR/<collection>.json` when that variable is
 //! set, else `$XDG_DATA_HOME/ookcite/overrides/<collection>.json`, else
-//! `~/.local/share/ookcite/overrides/<collection>.json`.
+//! `~/.local/share/ookcite/overrides/<collection>.json`. [`file_name`] says how
+//! a collection name becomes a file name of its own.
 //!
 //! The file is keyed by collection name only, so it belongs to one person.
 //! [`OverrideStore::for_transport`] is the one place that decides whether a
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::bib_names;
 use crate::bib_source::{BibSource, PairedSource};
@@ -99,7 +101,7 @@ impl OverrideStore {
             Err(error) => {
                 eprintln!(
                     "ookcite-mcp: warning: ignoring local overrides at {}: {error}",
-                    path_in(dir, collection).display()
+                    path_to_read(dir, collection).display()
                 );
                 Loaded::Skipped(Some(format!(
                     "Warning: the local override file for collection '{collection}' could not be read ({error}), so it was not applied."
@@ -357,14 +359,21 @@ pub struct CollectionOverrides {
     pub entries: BTreeMap<String, EntryOverride>,
 }
 
+/// Version of a file without a `version` field.
 fn format_version() -> u32 {
     1
 }
 
+/// Version of a file that belongs to one collection.
+///
+/// A file of version 1 was named after [`safe_name`] alone, so several
+/// collections may have written to it. It keeps its version when it is changed.
+const ONE_COLLECTION: u32 = 2;
+
 impl CollectionOverrides {
     pub fn new(collection: &str) -> Self {
         Self {
-            version: 1,
+            version: ONE_COLLECTION,
             collection: collection.to_string(),
             entries: BTreeMap::new(),
         }
@@ -830,8 +839,33 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// File name for a collection: the name with anything outside `[A-Za-z0-9._-]` replaced by `_`.
+/// Longest collection name that is a file name as it stands, in bytes.
+const PLAIN_NAME_MAX: usize = 100;
+
+/// File name for a collection.
+///
+/// A name of letters, digits, `.`, `_` and `-` is its own file name. In any
+/// other name, and in one that starts with a dot or is longer than
+/// [`PLAIN_NAME_MAX`], the result of [`safe_name`] is not unique, so the start
+/// of the name's SHA-256 follows it. Two collections never share a file.
 pub fn file_name(collection: &str) -> String {
+    let name = collection.trim();
+    let safe = safe_name(name);
+    if safe == name && name.len() <= PLAIN_NAME_MAX {
+        return format!("{name}.json");
+    }
+    let start: String = safe.chars().take(PLAIN_NAME_MAX).collect();
+    let mark: String = Sha256::digest(name.as_bytes())
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{start}-{mark}.json")
+}
+
+/// The name with anything outside `[A-Za-z0-9._-]` replaced by `_` and without
+/// leading dots.
+fn safe_name(collection: &str) -> String {
     let safe: String = collection
         .trim()
         .chars()
@@ -845,9 +879,9 @@ pub fn file_name(collection: &str) -> String {
         .collect();
     let safe = safe.trim_start_matches('.');
     if safe.is_empty() {
-        "collection.json".into()
+        "collection".into()
     } else {
-        format!("{safe}.json")
+        safe.into()
     }
 }
 
@@ -855,18 +889,43 @@ pub fn path_in(dir: &Path, collection: &str) -> PathBuf {
     dir.join(file_name(collection))
 }
 
+/// The file a collection is read from: its own, or, as long as it has none,
+/// the one that versions up to 0.8.11 named after [`safe_name`] alone.
+fn path_to_read(dir: &Path, collection: &str) -> PathBuf {
+    let own = path_in(dir, collection);
+    let old = dir.join(format!("{}.json", safe_name(collection)));
+    if !own.exists() && old.exists() {
+        old
+    } else {
+        own
+    }
+}
+
 /// Read a collection's overrides. Messages name the collection, not the path,
 /// because they reach tool replies.
+///
+/// An old file that several collections may have written to is read for each of
+/// them, so no edit is lost. The next edit writes the collection's own file and
+/// leaves the old one as it is. A file of another collection is not read.
 pub fn load_from(dir: &Path, collection: &str) -> Result<CollectionOverrides, String> {
-    let path = path_in(dir, collection);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("the override file is not valid: {error}")),
+    let path = path_to_read(dir, collection);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(CollectionOverrides::new(collection))
+            return Ok(CollectionOverrides::new(collection));
         }
-        Err(error) => Err(format!("the override file cannot be read: {error}")),
+        Err(error) => return Err(format!("the override file cannot be read: {error}")),
+    };
+    let mut store: CollectionOverrides = serde_json::from_str(&text)
+        .map_err(|error| format!("the override file is not valid: {error}"))?;
+    if path != path_in(dir, collection) {
+        if store.version >= ONE_COLLECTION {
+            return Ok(CollectionOverrides::new(collection));
+        }
+        store.version = ONE_COLLECTION;
     }
+    store.collection = collection.to_string();
+    Ok(store)
 }
 
 /// Write the file through a uniquely named temporary sibling and rename it,
@@ -895,7 +954,7 @@ pub fn save_to(
 }
 
 /// Read, change and write a collection's file while holding an exclusive
-/// advisory lock on `<collection>.json.lock`, so concurrent edits from other
+/// advisory lock on `<file name>.lock`, so concurrent edits from other
 /// threads or processes are applied one after another and none is lost.
 pub fn update_in(
     dir: &Path,
@@ -1039,11 +1098,108 @@ mod tests {
         edit.entry_type = Some("techreport".into());
         store.record("doi:10.1/x".into(), &edit);
         save_to(dir.path(), "readcon cpc/v3", &store).unwrap();
-        assert!(dir.path().join("readcon_cpc_v3.json").is_file());
+        assert!(dir.path().join(file_name("readcon cpc/v3")).is_file());
         let back = load_from(dir.path(), "readcon cpc/v3").unwrap();
         assert_eq!(back, store);
         let missing = load_from(dir.path(), "other").unwrap();
         assert!(missing.entries.is_empty());
+    }
+
+    #[test]
+    fn two_collections_never_share_a_file() {
+        let names = [
+            "My Papers",
+            "My_Papers",
+            "My/Papers",
+            "backup",
+            "..backup",
+            "collection",
+            "",
+            "..",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "\u{d55c}\u{ad6d}\u{c5b4}",
+        ];
+        let files: std::collections::BTreeSet<_> =
+            names.iter().map(|name| file_name(name)).collect();
+        assert_eq!(files.len(), names.len(), "{files:?}");
+        for file in &files {
+            assert!(
+                file.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+                "{file}"
+            );
+            assert!(!file.starts_with('.'), "{file}");
+        }
+        assert_eq!(file_name("My_Papers"), "My_Papers.json");
+        assert_eq!(file_name(" My Papers "), file_name("My Papers"));
+
+        let dir = tempfile::tempdir().unwrap();
+        for (index, name) in names.iter().enumerate() {
+            assert!(load_from(dir.path(), name).unwrap().entries.is_empty());
+            update_in(dir.path(), name, |store| {
+                let mut edit = args(name, "e1");
+                edit.title = Some("Edited".into());
+                store.record(format!("doi:10.1/{index}"), &edit);
+            })
+            .unwrap();
+        }
+        for (index, name) in names.iter().enumerate() {
+            let store = load_from(dir.path(), name).unwrap();
+            let keys: Vec<_> = store.entries.keys().cloned().collect();
+            assert_eq!(keys, [format!("doi:10.1/{index}")], "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_collection_name_has_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "n".repeat(300);
+        let other = format!("{long}-2");
+        for name in [&long, &other] {
+            update_in(dir.path(), name, |store| {
+                let mut edit = args(name, "e1");
+                edit.note = Some(name.clone());
+                store.record("id:e1".into(), &edit);
+            })
+            .unwrap();
+        }
+        for name in [&long, &other] {
+            let store = load_from(dir.path(), name).unwrap();
+            assert_eq!(store.entries["id:e1"].fields["note"].as_ref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn a_file_of_an_older_version_is_read_until_the_next_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("My_Papers.json");
+        let text = r#"{"version":1,"collection":"My Papers","entries":{"doi:10.1/x":{"fields":{"title":"Kept"}}}}"#;
+        std::fs::write(&old, text).unwrap();
+        let note = |name: &str, note: &str| {
+            update_in(dir.path(), name, |store| {
+                let mut edit = args(name, "e1");
+                edit.note = Some(note.into());
+                store.record("doi:10.1/x".into(), &edit);
+            })
+            .unwrap();
+        };
+        let fields = |name: &str| {
+            let store = load_from(dir.path(), name).unwrap();
+            store.entries["doi:10.1/x"].fields.clone()
+        };
+        assert_eq!(fields("My Papers")["title"].as_deref(), Some("Kept"));
+
+        note("My Papers", "spaced");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
+        assert_eq!(fields("My Papers")["title"].as_deref(), Some("Kept"));
+        assert_eq!(fields("My Papers")["note"].as_deref(), Some("spaced"));
+        assert!(!fields("My_Papers").contains_key("note"));
+
+        // This name is the old file's own, and the edits another collection
+        // made in it stay within that collection's reach.
+        note("My_Papers", "plain");
+        assert_eq!(fields("My Papers")["note"].as_deref(), Some("spaced"));
+        assert_eq!(fields("My/Papers")["title"].as_deref(), Some("Kept"));
     }
 
     #[test]
