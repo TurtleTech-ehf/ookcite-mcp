@@ -171,20 +171,27 @@ pub(super) fn parse_ris(content: &str) -> Result<Vec<BibEntry>, String> {
     let mut entries = Vec::new();
     let mut current: Option<RisRecord> = None;
     let finish = |record: Option<RisRecord>, entries: &mut Vec<BibEntry>| {
-        if let Some(record) = record {
-            let ordinal = entries.len() + 1;
-            entries.push(record_to_entry(&record, ordinal));
+        let Some(record) = record else {
+            return Ok(());
+        };
+        if entries.len() == AUDIT_BIB_MAX_ENTRIES {
+            return Err(format!(
+                "bibliography has more than {AUDIT_BIB_MAX_ENTRIES} entries"
+            ));
         }
+        let ordinal = entries.len() + 1;
+        entries.push(record_to_entry(&record, ordinal));
+        Ok(())
     };
     for line in content.lines() {
         match ris_tag(line) {
             Some(("TY", value)) => {
-                finish(current.take(), &mut entries);
+                finish(current.take(), &mut entries)?;
                 current = Some(RisRecord {
                     fields: vec![("TY".to_string(), value.to_string())],
                 });
             }
-            Some(("ER", _)) => finish(current.take(), &mut entries),
+            Some(("ER", _)) => finish(current.take(), &mut entries)?,
             Some((tag, value)) => {
                 if let Some(record) = current.as_mut() {
                     record.fields.push((tag.to_string(), value.to_string()));
@@ -200,13 +207,8 @@ pub(super) fn parse_ris(content: &str) -> Result<Vec<BibEntry>, String> {
                 }
             }
         }
-        if entries.len() > AUDIT_BIB_MAX_ENTRIES {
-            return Err(format!(
-                "bibliography has more than {AUDIT_BIB_MAX_ENTRIES} entries"
-            ));
-        }
     }
-    finish(current.take(), &mut entries);
+    finish(current.take(), &mut entries)?;
     Ok(entries)
 }
 
@@ -1564,6 +1566,17 @@ mod tests {
             "10.1101/2020.01.01.123456v",
         ] {
             assert!(!is_preprint_doi(doi), "{doi}");
+        }
+    }
+
+    #[test]
+    fn the_entry_limit_counts_an_ris_record_without_its_end() {
+        let record = "TY  - JOUR\nTI  - A title\nER  - \n";
+        let full = record.repeat(AUDIT_BIB_MAX_ENTRIES);
+        assert_eq!(parse_ris(&full).unwrap().len(), AUDIT_BIB_MAX_ENTRIES);
+        for last in [record, "TY  - JOUR\nTI  - A title\n"] {
+            let error = parse_ris(&format!("{full}{last}")).unwrap_err();
+            assert!(error.contains("more than 2000 entries"), "{error}");
         }
     }
 
