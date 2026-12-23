@@ -6369,6 +6369,250 @@ async fn an_unresolved_citation_with_accents_is_reported_by_every_batch_tool() {
     );
 }
 
+/// A record as the service returns it.
+fn work(title: &str, family: &str, year: i64, doi: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "authors": [{"family": family}],
+        "date": {"year": year},
+        "doi": doi,
+    })
+}
+
+/// The collection "Lab", and one answer of `/resolve` and `/reverse` for
+/// every citation.
+async fn mount_search(mock: &MockServer, resolved: serde_json::Value, ranking: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "col-1", "name": "Lab", "entry_count": 0}
+        ])))
+        .mount(mock)
+        .await;
+    for (route, answer) in [("/api/v1/resolve", resolved), ("/api/v1/reverse", ranking)] {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(mock)
+            .await;
+    }
+}
+
+/// A search has a first row for any text. The tools took it, so a reference
+/// nobody wrote came back as a real book with a real DOI.
+#[tokio::test]
+async fn an_invented_reference_is_not_given_the_record_of_another_work() {
+    let mock = MockServer::start().await;
+    let book = work(
+        "William Petty and the Ambitions of Political Arithmetick",
+        "McCormick",
+        2009,
+        "10.5555/petty",
+    );
+    let row = serde_json::json!({"score": 179.0, "metadata": book});
+    mount_search(
+        &mock,
+        serde_json::json!({
+            "match_type": "candidate_list",
+            "verification": {"status": "ambiguous"},
+            "paper": book,
+            "candidates": [row],
+        }),
+        serde_json::json!([row]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/resolve/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"index": 0, "status": "ok", "paper": book}]
+        })))
+        .mount(&mock)
+        .await;
+    // Nothing is formatted, stored, or compared for it.
+    for route in [
+        "/api/v1/format",
+        "/api/v1/collections/col-1/entries",
+        "/api/v1/collections/col-1/entries/batch",
+        "/api/v1/collections/col-1/check-duplicates",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+    }
+
+    let citation = "Smith A, Jones B. The secret life of neural networks in modern poetry. 2021";
+    let closest = "William Petty and the Ambitions of Political Arithmetick (McCormick, 2009) doi:10.5555/petty";
+    let refused = format!(
+        "No confident match for: Smith A, Jones B. The secret life of neural networks in mode. \
+         Closest record: {closest}. If that is the work, pass its DOI."
+    );
+    let unresolved = format!("No citations resolved.\n[1] {refused}");
+
+    let server = test_server(&mock.uri());
+    let formatted = server
+        .batch_format(Parameters(BatchArgs {
+            citations: vec![citation.into()],
+            style: "apa".into(),
+            locale: "en-US".into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(formatted, unresolved);
+    let added = server
+        .batch_add_to_collection(Parameters(BatchAddArgs {
+            collection: "Lab".into(),
+            queries: vec![citation.into()],
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(added, unresolved);
+    let imported = server
+        .import_bibliography(Parameters(ImportBibliographyArgs {
+            content: citation.into(),
+            collection: Some("Lab".into()),
+            format: "plaintext".into(),
+            style: None,
+            locale: "en-US".into(),
+        }))
+        .await;
+    assert_eq!(imported, unresolved);
+    let duplicates = server
+        .check_duplicates(Parameters(CheckDuplicatesArgs {
+            collection: "Lab".into(),
+            query: citation.into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(duplicates, refused);
+    let one = server
+        .add_to_collection(Parameters(AddToCollectionArgs {
+            collection: "Lab".into(),
+            query: citation.into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(one.starts_with("Ambiguous match for "), "{one}");
+    assert!(one.contains("doi:10.5555/petty"), "{one}");
+    let resolved = server
+        .batch_resolve(Parameters(BatchResolveArgs {
+            citations: vec![citation.into()],
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(
+        resolved,
+        format!("1. NO CONFIDENT MATCH | {citation} | closest record: {closest}")
+    );
+}
+
+/// Two records can carry one title and one DOI. The resolver calls the one by
+/// another author verified, and it was taken without a word.
+#[tokio::test]
+async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
+    let citation = "Vaswani et al. Attention is all you need. NeurIPS 2017";
+    let title = "Attention Is All You Need";
+    let doi = "10.48550/arxiv.1706.03762";
+    let chapter = work(title, "Bishop", 2017, doi);
+    let cited = work(title, "Vaswani", 2017, doi);
+    let resolved = serde_json::json!({
+        "match_type": "exact",
+        "verification": {"status": "verified", "confidence": 1.0},
+        "paper": chapter,
+        "candidates": [{"score": 10000.0, "metadata": chapter}],
+    });
+    let doubt = "matched Attention Is All You Need (Bishop, 2017) doi:10.48550/arxiv.1706.03762: \
+                 its first author, Bishop, is not in the citation";
+    for (ranking, taken, doubt) in [
+        (
+            serde_json::json!([{"score": 10000.0, "metadata": cited}]),
+            "Vaswani",
+            None,
+        ),
+        (serde_json::json!([]), "Bishop", Some(doubt)),
+    ] {
+        let mock = MockServer::start().await;
+        mount_search(&mock, resolved.clone(), ranking).await;
+        for (route, answer) in [
+            (
+                "/api/v1/collections/col-1/entries",
+                serde_json::json!({"id": "entry-1"}),
+            ),
+            (
+                "/api/v1/collections/col-1/entries/batch",
+                serde_json::json!({"added": 1, "duplicates_skipped": 0}),
+            ),
+            (
+                "/api/v1/format",
+                serde_json::json!({"entries": [{"intext_plain": "[1]", "bib_plain": "An entry."}]}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .and(body_string_contains(taken))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&mock)
+                .await;
+        }
+        let after = |lead: &str| doubt.map_or(String::new(), |doubt| format!("{lead}{doubt}"));
+
+        let server = test_server(&mock.uri());
+        let one = server
+            .add_to_collection(Parameters(AddToCollectionArgs {
+                collection: "Lab".into(),
+                query: citation.into(),
+                use_live_queries: false,
+            }))
+            .await;
+        assert_eq!(one, format!("Added to Lab: {title}{}", after("\nCheck: ")));
+        let added = server
+            .batch_add_to_collection(Parameters(BatchAddArgs {
+                collection: "Lab".into(),
+                queries: vec![citation.into()],
+                use_live_queries: false,
+            }))
+            .await;
+        assert_eq!(
+            added,
+            format!(
+                "Added 1 to 'Lab', 0 duplicates skipped{}",
+                after("\n\nCheck:\n[1] ")
+            )
+        );
+        let formatted = server
+            .batch_format(Parameters(BatchArgs {
+                citations: vec![citation.into()],
+                style: "apa".into(),
+                locale: "en-US".into(),
+                use_live_queries: false,
+            }))
+            .await;
+        assert_eq!(
+            formatted,
+            format!("[1] An entry.{}", after("\n\n*** Check ***\n[1] "))
+        );
+        let imported = server
+            .import_bibliography(Parameters(ImportBibliographyArgs {
+                content: citation.into(),
+                collection: None,
+                format: "plaintext".into(),
+                style: None,
+                locale: "en-US".into(),
+            }))
+            .await;
+        assert!(
+            imported.starts_with("Resolved 1 of 1 citations."),
+            "{imported}"
+        );
+        assert!(imported.contains(taken), "{imported}");
+        assert!(imported.ends_with(&after("\n\nCheck:\n[1] ")), "{imported}");
+        assert_eq!(imported.contains("Check:"), doubt.is_some(), "{imported}");
+    }
+}
+
 /// The client of a panicked call waited for a result until its own timeout.
 #[tokio::test]
 async fn a_tool_that_panics_still_answers() {
@@ -7109,7 +7353,7 @@ fn batch_resolve_body_tags_every_input_as_text() {
 #[test]
 fn batch_resolve_results_follow_input_order() {
     let citations = vec![
-        "first".to_string(),
+        "Goswami 2021 PRL, nucleation of sheared systems".to_string(),
         "second".to_string(),
         "third".to_string(),
     ];

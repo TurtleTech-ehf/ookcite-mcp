@@ -1805,7 +1805,7 @@ fn escape_bib_text(value: &str) -> String {
 /// Software names set in `<tt>`, `<monospace>`, `<code>`, or `<sc>`/`<scp>`
 /// are braced so their case survives. A small-caps run that continues a
 /// capital (`P<scp>ACKMOL</scp>`) is joined to it.
-fn clean_text(value: &str) -> String {
+pub(crate) fn clean_text(value: &str) -> String {
     let decoded = decode_entities(value);
     let without_tags = strip_tags(&decoded);
     normalize_spacing(&normalize_dashes(&without_tags))

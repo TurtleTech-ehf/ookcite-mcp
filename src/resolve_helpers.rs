@@ -3,7 +3,8 @@
 use tokio::time::{sleep, Duration};
 
 use crate::constants::rate_limit_hint;
-use crate::http_error::error_detail;
+use crate::http_error::{error_detail, failure_rank};
+use crate::named_record::{choose, describe, TextMatch};
 use crate::tool_args::ReverseArgs;
 use ookcite_mcp::endpoints;
 
@@ -433,8 +434,8 @@ pub fn format_batch_resolve_results(
                 let msg = result["message"].as_str().unwrap_or("resolve failed");
                 return format!("{n}. ERROR | {citation} | {msg}");
             }
-            match resolve_payload_metadata(result) {
-                Some(meta) => {
+            match choose(citation, result, &[]) {
+                TextMatch::Named(meta) => {
                     let title = meta["title"].as_str().unwrap_or("?");
                     let doi = meta["doi"].as_str().unwrap_or("?");
                     let journal = meta["journal"].as_str().unwrap_or("N/A");
@@ -445,10 +446,57 @@ pub fn format_batch_resolve_results(
                     let authors = format_author_list(&meta);
                     format!("{n}. RESOLVED | {title}{year} | {authors} | {journal} | doi:{doi}")
                 }
-                None => format!("{n}. NO CONFIDENT MATCH | {citation}"),
+                TextMatch::Closest(record) => format!(
+                    "{n}. NO CONFIDENT MATCH | {citation} | closest record: {}",
+                    describe(&record)
+                ),
+                TextMatch::Missing => format!("{n}. NO CONFIDENT MATCH | {citation}"),
             }
         })
         .collect()
+}
+
+/// The record for one citation of a batch.
+#[derive(Debug)]
+pub struct BatchItem {
+    pub record: serde_json::Value,
+    /// What the record puts differently than the citation.
+    pub doubt: Option<String>,
+}
+
+impl From<serde_json::Value> for BatchItem {
+    fn from(record: serde_json::Value) -> Self {
+        Self {
+            record,
+            doubt: None,
+        }
+    }
+}
+
+/// What a batch of citations came to, in the order the caller gave them.
+#[derive(Debug, Default)]
+pub struct BatchOutcome {
+    pub entries: Vec<serde_json::Value>,
+    pub doubts: Vec<String>,
+    /// A throttle or an outage comes before a citation that has no record.
+    pub errors: Vec<String>,
+}
+
+impl BatchOutcome {
+    pub fn of(items: impl IntoIterator<Item = Result<BatchItem, String>>) -> Self {
+        let mut outcome = Self::default();
+        for item in items {
+            match item {
+                Ok(BatchItem { record, doubt }) => {
+                    outcome.entries.push(record);
+                    outcome.doubts.extend(doubt);
+                }
+                Err(error) => outcome.errors.push(error),
+            }
+        }
+        outcome.errors.sort_by_key(|error| failure_rank(error));
+        outcome
+    }
 }
 
 fn is_retryable_lookup_status(status: reqwest::StatusCode) -> bool {

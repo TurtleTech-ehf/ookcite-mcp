@@ -346,6 +346,10 @@ eduGenAI Chat, after `ookcite-api.turtletech.us` is whitelisted:
 - Prefer **batch** tools (`verify_references`, `audit_bibliography`, `batch_format`, `batch_add_to_collection`,
   `import_bibliography`) over many single-citation calls. A manuscript `.bib` goes to
   `audit_bibliography`; a pasted list that is not BibTeX goes to `import_bibliography`.
+- A citation written as text gets a record only when the title, first author, and
+  year of the record fit it. Otherwise the batch tools list it under `Unresolved`
+  with the closest record and its DOI. A record that was taken although a point
+  differs is repeated under `Check` with that point.
 - Collection mutations require the signed-in account, or `OOKCITE_API_KEY` on a
   copy you run yourself. Destructive tools
   (`delete_collection`, `remove_from_collection`, `unshare_collection`) are

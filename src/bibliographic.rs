@@ -634,7 +634,7 @@ fn fold_alnum_token(value: &str) -> String {
     out
 }
 
-fn is_combining_mark(ch: char) -> bool {
+pub(crate) fn is_combining_mark(ch: char) -> bool {
     matches!(
         ch as u32,
         0x0300..=0x036F
