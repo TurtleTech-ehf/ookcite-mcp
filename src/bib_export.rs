@@ -208,7 +208,7 @@ pub fn render_single_ris(doi: &str, meta: &Value) -> String {
         push_ris_tag(&mut out, "PB", &publisher);
     }
     let printed_doi = text(meta, "doi").unwrap_or_else(|| doi.to_string());
-    push_ris_tag(&mut out, "DO", &printed_doi);
+    push_ris_tag(&mut out, "DO", &bare_doi(&printed_doi));
     if let Some(url) = text(meta, "url") {
         push_ris_tag(&mut out, "UR", &url);
     }
@@ -440,8 +440,10 @@ fn assemble(stored: &Value, provider: Option<&Value>) -> Work {
         return stored_work;
     };
     // A provider for a different DOI is a different work. Filling one
-    // record from the other mixes two papers into a single entry.
-    if distinct_dois(&stored_work.doi, &work.doi) {
+    // record from the other mixes two papers into a single entry. A record
+    // without a DOI field can still name one in its address.
+    let named = text(stored, "doi").or_else(|| text(stored, "url"));
+    if named.is_some_and(|named| distinct_dois(&named, &work.doi)) {
         return stored_work;
     }
     let locked = user_fields(stored);
@@ -762,7 +764,7 @@ fn work_from_crossref(message: &Value) -> Work {
         work.eid = None;
     }
     work.doi = text(message, "DOI")
-        .map(|doi| doi.to_ascii_lowercase())
+        .map(|doi| bare_doi(&doi).to_ascii_lowercase())
         .unwrap_or_default();
     let landing = message
         .pointer("/resource/primary/URL")
@@ -844,7 +846,7 @@ fn work_from_datacite(attrs: &Value) -> Work {
         });
     work.publisher = text(attrs, "publisher");
     work.doi = text(attrs, "doi")
-        .map(|doi| doi.to_ascii_lowercase())
+        .map(|doi| bare_doi(&doi).to_ascii_lowercase())
         .unwrap_or_default();
     if work.source_type == "preprint" {
         work.howpublished = arxiv_label(&work.doi);
@@ -989,9 +991,27 @@ pub(crate) fn canonical_doi(raw: &str) -> Option<String> {
     crate::bib_audit::clean_doi(&prepared).or_else(|| scheme_free_doi(&prepared))
 }
 
+/// `raw` without the `doi:` or the resolver address in front of the DOI.
+///
+/// [`canonical_doi`] is for comparisons. This one is for the DOI in print and
+/// in a request, so its characters stay as they are. An address whose path
+/// does not decode is returned unchanged.
+pub(crate) fn bare_doi(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(text) = decode_resolver_path(raw) else {
+        return raw.to_string();
+    };
+    let bare = crate::bib_audit::strip_doi_prefixes(&text.to_ascii_lowercase()).len();
+    if bare == text.len() {
+        return text;
+    }
+    let doi = text[text.len() - bare..].trim();
+    doi.strip_suffix('/').unwrap_or(doi).to_string()
+}
+
 /// Copy of `raw` with a resolver URL's path percent-decoded exactly once.
 ///
-/// A value that is not a `doi.org` or `dx.doi.org` URL is returned unchanged.
+/// A value that is not an address at `doi.org` is returned unchanged.
 /// `%252F` stays `%2F`. An invalid or truncated `%` escape returns [`None`].
 fn decode_resolver_path(raw: &str) -> Option<String> {
     let Some(path_at) = resolver_path_start(raw) else {
@@ -1007,12 +1027,15 @@ fn decode_resolver_path(raw: &str) -> Option<String> {
 
 fn resolver_path_start(raw: &str) -> Option<usize> {
     let lower = raw.to_ascii_lowercase();
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 9] = [
         "https://dx.doi.org/",
         "http://dx.doi.org/",
+        "https://www.doi.org/",
+        "http://www.doi.org/",
         "https://doi.org/",
         "http://doi.org/",
         "dx.doi.org/",
+        "www.doi.org/",
         "doi.org/",
     ];
     PREFIXES
@@ -1082,7 +1105,7 @@ fn work_from_stored(meta: &Value) -> Work {
     work.publisher = text(meta, "publisher");
     work.institution = text(meta, "institution");
     work.doi = text(meta, "doi")
-        .map(|doi| doi.trim().trim_start_matches("doi:").to_ascii_lowercase())
+        .map(|doi| bare_doi(&doi).to_ascii_lowercase())
         .unwrap_or_default();
     work.url = text(meta, "url");
     work.version = text(meta, "version");
@@ -1983,19 +2006,27 @@ fn normalize_pages(pages: &str) -> String {
     out
 }
 
+/// Whether `url` is only another way to write `doi`.
 fn url_repeats_doi(url: &str, doi: &str) -> bool {
-    if doi.is_empty() {
+    // Zenodo shows the record of a DOI under these addresses.
+    const ZENODO: [&str; 3] = [
+        "https://zenodo.org/doi/",
+        "http://zenodo.org/doi/",
+        "zenodo.org/doi/",
+    ];
+    if doi.trim().is_empty() {
         return false;
     }
-    let url = url.trim().trim_end_matches('/').to_ascii_lowercase();
-    let doi = doi.trim().trim_start_matches("doi:").to_ascii_lowercase();
-    let markers = [
-        format!("doi.org/{doi}"),
-        format!("doi.org/doi/{doi}"),
-        format!("dx.doi.org/{doi}"),
-        format!("zenodo.org/doi/{doi}"),
-    ];
-    markers.iter().any(|marker| url.contains(marker.as_str()))
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    let address = match ZENODO.iter().find(|prefix| lower.starts_with(**prefix)) {
+        Some(prefix) => format!("doi.org/{}", &url[prefix.len()..]),
+        None => url.to_string(),
+    };
+    match (canonical_doi(&address), canonical_doi(doi)) {
+        (Some(named), Some(doi)) => named == doi,
+        _ => bare_doi(&address).eq_ignore_ascii_case(&bare_doi(doi)),
+    }
 }
 
 /// People under the first of two spellings that the record has. An empty list
@@ -4033,6 +4064,100 @@ mod tests {
                 "stored {stored_doi} was not merged: {merged}"
             );
             assert_eq!(merged["title"], "Synthetic quartz note");
+        }
+    }
+
+    #[test]
+    fn a_doi_is_printed_without_a_prefix_or_an_address() {
+        for spelling in [
+            "10.1000/AbC",
+            "DOI:10.1000/AbC",
+            "doi: 10.1000/AbC",
+            "https://doi.org/10.1000/AbC",
+            "https://doi.org/10.1000%2FAbC",
+            "https://www.doi.org/10.1000%2fAbC",
+            "http://dx.doi.org/10.1000/AbC/",
+            "doi.org/10.1000/AbC?noredirect=1",
+        ] {
+            assert_eq!(bare_doi(spelling), "10.1000/AbC", "{spelling}");
+            let stored = json!({
+                "title": "A paper",
+                "doi": spelling,
+                "url": "https://doi.org/10.1000/abc"
+            });
+            let ris = render_single_ris("10.1000/abc", &stored);
+            assert!(ris.contains("DO  - 10.1000/AbC\n"), "{spelling}: {ris}");
+            let provider = json!({"DOI": spelling, "doi": spelling, "title": ["A paper"]});
+            for bib in [
+                render_stored_entries(&[stored]).expect("citation keys"),
+                bib_of(json!({"crossref": provider})),
+                bib_of(json!({"datacite": provider})),
+            ] {
+                assert!(bib.contains("doi = {10.1000/abc}"), "{spelling}: {bib}");
+                assert!(!bib.contains("url ="), "{spelling}: {bib}");
+            }
+        }
+        let sici = "10.1002/(SICI)1097-461X(1996)57:1<1::AID-QUA1>3.0.CO;2-T";
+        let address =
+            "https://doi.org/10.1002/(SICI)1097-461X(1996)57:1%3C1::AID-QUA1%3E3.0.CO;2-T";
+        assert_eq!(bare_doi(address), sici);
+        assert_eq!(bare_doi(sici), sici);
+        assert!(url_repeats_doi(address, sici));
+        // A last slash without an address in front may belong to the DOI.
+        assert_eq!(bare_doi("10.1000/abc/"), "10.1000/abc/");
+        let broken = "https://doi.org/10.1000%2Gabc";
+        assert_eq!(bare_doi(broken), broken);
+    }
+
+    #[test]
+    fn only_an_address_of_the_same_doi_is_left_out() {
+        for same in [
+            "https://doi.org/10.1000/abc",
+            "http://dx.doi.org/10.1000/ABC",
+            "https://www.doi.org/10.1000/abc/",
+            "https://doi.org/doi/10.1000/abc",
+            "https://doi.org/10.1000%2Fabc?noredirect=1",
+        ] {
+            assert!(url_repeats_doi(same, "10.1000/abc"), "{same}");
+        }
+        for other in [
+            "https://doi.org/10.1000/abcd",
+            "https://notdoi.org/10.1000/abc",
+            "https://example.org/10.1000/abc",
+            "https://example.org/go?to=https://doi.org/10.1000/abc",
+        ] {
+            assert!(!url_repeats_doi(other, "10.1000/abc"), "{other}");
+        }
+        let record = "10.5281/zenodo.123";
+        assert!(url_repeats_doi(
+            "https://zenodo.org/doi/10.5281/zenodo.123",
+            record
+        ));
+        assert!(!url_repeats_doi(
+            "https://zenodo.org/doi/10.5281/zenodo.1234",
+            record
+        ));
+        assert!(!url_repeats_doi("https://doi.org/10.1000/abc", ""));
+    }
+
+    #[test]
+    fn an_address_of_another_doi_keeps_the_provider_away() {
+        let provider = json!({
+            "crossref": {
+                "type": "journal-article",
+                "DOI": "10.1000/beta",
+                "title": ["Beta"],
+                "author": [{"family": "Beta", "given": "B."}],
+                "volume": "4"
+            }
+        });
+        let stored = json!({"title": "Alpha", "url": "https://doi.org/10.1000/alpha"});
+        assert_eq!(merge_corpus_first(&stored, &provider), stored);
+        for url in ["https://doi.org/10.1000/beta", "https://example.org/alpha"] {
+            let stored = json!({"title": "Alpha", "url": url});
+            let merged = merge_corpus_first(&stored, &provider);
+            assert_eq!(merged["title"], "Alpha", "{url}: {merged}");
+            assert_eq!(merged["volume"], "4", "{url}: {merged}");
         }
     }
 

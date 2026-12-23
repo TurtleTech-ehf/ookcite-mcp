@@ -867,9 +867,8 @@ impl Server {
                     let doi = stored
                         .get("doi")
                         .and_then(|value| value.as_str())
-                        .map(str::trim)
-                        .filter(|doi| !doi.is_empty())
-                        .map(str::to_string);
+                        .map(bib_export::bare_doi)
+                        .filter(|doi| !doi.is_empty());
                     let has_source = crate::bib_source::source_from_meta(&stored).is_some();
                     if server.providers.is_none() || (has_source && !enrich) {
                         return Ok((stored, None));

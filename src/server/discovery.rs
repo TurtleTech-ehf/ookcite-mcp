@@ -533,6 +533,34 @@ mod provider_status_tests {
     }
 
     #[tokio::test]
+    async fn a_bib_export_looks_up_the_doi_of_a_stored_address() {
+        let mock = MockServer::start().await;
+        registered(&mock, "10.5555/x.7").await;
+        Mock::given(method("GET"))
+            .and(path(format!("/works/{}", enc("10.5555/x.7"))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {
+                "DOI": "10.5555/x.7",
+                "type": "journal-article",
+                "title": ["A stored title"],
+                "volume": "12"
+            }})))
+            .mount(&mock)
+            .await;
+        let entries = vec![json!({"metadata": {
+            "doi": "https://doi.org/10.5555%2Fx.7",
+            "title": "A stored title",
+            "entry_type": "article"
+        }})];
+
+        let bib = server(&mock)
+            .render_collection_bib(&entries, crate::bib_export::BibOptions::default())
+            .await;
+
+        assert!(bib.contains("volume = {12}"), "{bib}");
+        assert!(bib.contains("doi = {10.5555/x.7}"), "{bib}");
+    }
+
+    #[tokio::test]
     async fn a_single_lookup_still_uses_the_ookcite_record_when_the_publisher_read_is_throttled() {
         let _key = EnvGuard::unset("OOKCITE_API_KEY");
         let mock = MockServer::start().await;
