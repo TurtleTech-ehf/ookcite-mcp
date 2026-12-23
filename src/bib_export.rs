@@ -611,9 +611,10 @@ fn extra_locked(meta: &Value, locked: &HashSet<String>) -> Vec<(String, String)>
     names.sort();
     let mut extra = Vec::new();
     for name in names {
-        if RENDERED
-            .iter()
-            .any(|owned| name.eq_ignore_ascii_case(owned))
+        if !crate::bib_source::is_field_name(name)
+            || RENDERED
+                .iter()
+                .any(|owned| name.eq_ignore_ascii_case(owned))
         {
             continue;
         }
@@ -1136,9 +1137,8 @@ fn render_work_entry(
     let custom = work
         .citation_key
         .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(str::to_string);
+        .map(crate::bib_source::safe_key)
+        .filter(|key| !key.is_empty());
     let key = custom.unwrap_or_else(|| generated_key(work));
     let key = if key.is_empty() { "ref".into() } else { key };
     let key = crate::bib_source::dedup_key(key, used)?;
@@ -1320,7 +1320,7 @@ fn software_note(work: &Work, howpublished: Option<&str>) -> Option<String> {
 
 /// A field whose value is already BibTeX (a protected title).
 fn push_raw(fields: &mut Vec<String>, name: &str, value: &str) {
-    let value = value.trim();
+    let value = crate::bib_source::balance_braces(value.trim(), false);
     if value.is_empty() {
         return;
     }
@@ -1341,12 +1341,10 @@ fn push_caller_or_text(
     push_raw(fields, name, &value);
 }
 
+/// A field with plain text. An address is copied as it is.
 fn push_plain(fields: &mut Vec<String>, name: &str, value: &str) {
-    let value = value.trim();
-    if value.is_empty() {
-        return;
-    }
-    fields.push(format!("  {name} = {{{value}}}"));
+    let value = crate::bib_source::text_value(value);
+    fields.extend(crate::bib_source::format_field_line(name, value, " = "));
 }
 
 fn format_people(people: &[Person]) -> Option<String> {
@@ -1442,11 +1440,11 @@ fn tex_accent(ch: char) -> Option<&'static str> {
     })
 }
 
-/// A name with entities decoded, Unicode hyphens as `-`, and BibTeX specials escaped.
+/// A name with entities decoded, Unicode hyphens as `-`, BibTeX specials
+/// escaped and every brace matched.
 fn clean_name(value: &str) -> String {
-    escape_bib_text(&normalize_spacing(&normalize_dashes(&decode_entities(
-        value.trim(),
-    ))))
+    let name = normalize_spacing(&normalize_dashes(&decode_entities(value.trim())));
+    crate::bib_source::balance_braces(&escape_bib_text(&name), false)
 }
 
 fn generated_key(work: &Work) -> String {
@@ -1527,7 +1525,7 @@ fn map_type(raw: &str, software_as_misc: bool) -> &'static str {
 }
 
 fn display_title(raw: &str) -> String {
-    let cleaned = clean_text(raw);
+    let cleaned = crate::bib_source::balance_braces(&clean_text(raw), false);
     let cased = if is_shouting(&cleaned) {
         title_case(&cleaned)
     } else {
@@ -3586,6 +3584,42 @@ mod tests {
         assert!(!bib.contains("volume ="), "{bib}");
         assert!(!bib.contains("number ="), "{bib}");
         assert!(!bib.contains("example.org/resolver"), "{bib}");
+    }
+
+    #[test]
+    fn no_stored_value_leaves_its_field() {
+        let stored = json!({
+            "title": "Hello}\n  doi = {10.9/evil",
+            "authors": [{"family": "Pell}", "given": "Ada {"}, {"family": "Group}", "literal": true}],
+            "journal": "Journal }, doi = {10.9/evil",
+            "volume": "7}, doi = {10.9/evil",
+            "pages": "S1_1",
+            "citation_key": "a},\n@article{b",
+            "doi": "10.1000/x",
+            "url": "https://example.org/a_b}",
+            "date": {"year": 2020},
+            "series}, doi = {10.9/evil": "X",
+            "user_fields": ["citation_key", "journal", "series}, doi = {10.9/evil"],
+        });
+        let bib = render_pairs(&[(stored, None)], &BibOptions::default()).unwrap();
+        let entries = crate::bib_audit::parse_bibtex_raw(&bib).unwrap();
+        assert_eq!(entries.len(), 1, "{bib}");
+        assert_eq!(entries[0].key, "a@articleb", "{bib}");
+        let names: Vec<_> = entries[0]
+            .fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["title", "author", "year", "journal", "volume", "pages", "doi", "url"],
+            "{bib}"
+        );
+        assert!(bib.contains("  pages = {S1\\_1}"), "{bib}");
+        assert!(
+            bib.contains("  url = {https://example.org/a_b%7D}"),
+            "{bib}"
+        );
     }
 
     #[test]

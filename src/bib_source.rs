@@ -22,6 +22,10 @@
 //!   and outside `$...$` or `$$...$$` is escaped, and an escaped one is not
 //!   escaped again. `\$` is not a math delimiter; `\\$` is.
 //!
+//! A stored entry can hold what no parser would have read. Its values, key,
+//! type and field names are printed so that each ends where it should: see
+//! [`balance_braces`], [`safe_key`] and [`is_field_name`].
+//!
 //! Dash normalization belongs to a server-rendered entry that has no kept
 //! source. It is not applied on the way back out of a kept source.
 //!
@@ -438,7 +442,7 @@ pub fn render_entry(
     entry: &BibSource,
     used: &mut HashSet<String>,
 ) -> Result<String, CitationKeyExhausted> {
-    let mut key = entry.key.trim().to_string();
+    let mut key = safe_key(&entry.key);
     if key.is_empty() {
         key = generate_key(entry);
     }
@@ -447,15 +451,15 @@ pub fn render_entry(
     }
     key = dedup_key(key, used)?;
     let entry_type = entry.entry_type.trim().to_ascii_lowercase();
-    let entry_type = if entry_type.is_empty() {
-        "misc"
-    } else {
+    let entry_type = if is_field_name(&entry_type) {
         entry_type.as_str()
+    } else {
+        "misc"
     };
     let mut lines = Vec::new();
     for (index, (name, value)) in entry.fields.iter().enumerate() {
         let name = name.trim();
-        if name.is_empty()
+        if !is_field_name(name)
             || name.eq_ignore_ascii_case("citation_key")
             || name.eq_ignore_ascii_case("entry_type")
         {
@@ -465,7 +469,7 @@ pub fn render_entry(
             .separators
             .get(index)
             .map(String::as_str)
-            .filter(|text| text.contains('='))
+            .filter(|text| text.trim() == "=")
             .unwrap_or(" = ");
         if let Some(line) = format_field_line(name, value, separator) {
             lines.push(line);
@@ -513,7 +517,7 @@ pub fn escape_latex_specials(value: &str) -> String {
             continue;
         }
         let ch = chars[index];
-        if matches!(ch, '&' | '%' | '#' | '_') && (index == 0 || chars[index - 1] != '\\') {
+        if matches!(ch, '&' | '%' | '#' | '_') && !is_escaped(&chars, index) {
             out.push('\\');
         }
         out.push(ch);
@@ -563,14 +567,13 @@ fn command_name(chars: &[char], start: usize) -> Option<(String, usize)> {
 /// and neither opens nor closes math. An even number (`\\$`) leaves a real
 /// delimiter. An unclosed opener is not protected.
 fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
-    if chars.get(index) != Some(&'$') || dollar_is_escaped(chars, index) {
+    if chars.get(index) != Some(&'$') || is_escaped(chars, index) {
         return None;
     }
     if chars.get(index + 1) == Some(&'$') {
         let mut cursor = index + 2;
         while cursor + 1 < chars.len() {
-            if chars[cursor] == '$' && chars[cursor + 1] == '$' && !dollar_is_escaped(chars, cursor)
-            {
+            if chars[cursor] == '$' && chars[cursor + 1] == '$' && !is_escaped(chars, cursor) {
                 return Some(cursor + 2);
             }
             cursor += 1;
@@ -579,7 +582,7 @@ fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
     }
     let mut cursor = index + 1;
     while cursor < chars.len() {
-        if chars[cursor] == '$' && !dollar_is_escaped(chars, cursor) {
+        if chars[cursor] == '$' && !is_escaped(chars, cursor) {
             return Some(cursor + 1);
         }
         cursor += 1;
@@ -588,7 +591,7 @@ fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
 }
 
 /// True when an odd run of `\` characters immediately before `index` escapes it.
-fn dollar_is_escaped(chars: &[char], index: usize) -> bool {
+fn is_escaped(chars: &[char], index: usize) -> bool {
     let mut slashes = 0usize;
     let mut cursor = index;
     while cursor > 0 && chars[cursor - 1] == '\\' {
@@ -615,6 +618,83 @@ fn end_of_brace_group(chars: &[char], open: usize) -> Option<usize> {
         index += 1;
     }
     None
+}
+
+/// `value` with a partner for every brace, so that it ends with its field.
+///
+/// BibTeX counts each `{` and `}`, an escaped one too. A `}` that closes
+/// nothing is left out, and a `{` that nothing closes is closed at the end. An
+/// escaped brace without a partner is left out with its backslash. In an
+/// address such a brace is percent-encoded. A balanced value is not changed.
+pub(crate) fn balance_braces(value: &str, address: bool) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut open = Vec::new();
+    let mut lone = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '{' {
+            open.push(index);
+        } else if *ch == '}' && open.pop().is_none() {
+            lone.push(index);
+        }
+    }
+    // Whatever is still open comes after the last `}` without a partner.
+    lone.append(&mut open);
+    let mut out = String::with_capacity(value.len() + lone.len());
+    let mut copied = 0;
+    let mut unclosed = 0;
+    for index in lone {
+        let escaped = is_escaped(&chars, index);
+        if chars[index] == '{' && !escaped && !address {
+            unclosed += 1;
+            continue;
+        }
+        out.extend(&chars[copied..index - usize::from(escaped)]);
+        if address {
+            out.push_str(if chars[index] == '{' { "%7B" } else { "%7D" });
+        }
+        copied = index + 1;
+    }
+    out.extend(&chars[copied..]);
+    out.push_str(&"}".repeat(unclosed));
+    out
+}
+
+/// Whether a bare value ends with its field: every brace and quote is closed,
+/// and outside of them there are only names, white space and `#`.
+fn is_closed_expression(expr: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for ch in expr.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth == 0 => return false,
+            '}' => depth -= 1,
+            '"' if depth == 0 => quoted = !quoted,
+            '%' | '\'' | '(' | ')' | ',' | '=' if depth == 0 && !quoted => return false,
+            _ => {}
+        }
+    }
+    depth == 0 && !quoted
+}
+
+/// A citation key without the characters that would end it.
+pub(crate) fn safe_key(key: &str) -> String {
+    key.chars()
+        .filter(|ch| !(ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '{' | '}')))
+        .collect()
+}
+
+/// Whether BibTeX reads `name` as one name, of a field or of an entry type.
+pub(crate) fn is_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '#' | '%' | '\'' | '(' | ')' | ',' | '=' | '{' | '}' | '\\'
+                )
+        })
 }
 
 pub fn unicode_dashes_to_tex(value: &str) -> String {
@@ -976,20 +1056,22 @@ pub(crate) fn text_value(value: &str) -> &str {
     value.trim_start_matches(BARE_VALUE)
 }
 
-fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
-    if let Some(expr) = bare_expr(value) {
-        let expr = expr.trim();
+/// One `name = {value}` line, or nothing for an empty value.
+pub(crate) fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
+    if let Some(expr) = bare_expr(value).map(str::trim) {
         if expr.is_empty() {
             return None;
         }
-        return Some(format!("  {name}{separator}{expr}"));
+        if is_closed_expression(expr) {
+            return Some(format!("  {name}{separator}{expr}"));
+        }
     }
+    let value = text_value(value).trim();
     let folded = name.to_ascii_lowercase();
-    let verbatim = matches!(folded.as_str(), "doi" | "url" | "eprint");
-    let value = if verbatim {
-        value.trim().to_string()
+    let value = if matches!(folded.as_str(), "doi" | "url" | "eprint") {
+        balance_braces(value, true)
     } else {
-        escape_latex_specials(value.trim())
+        balance_braces(&escape_latex_specials(value), false)
     };
     if value.trim().is_empty() {
         return None;
@@ -1717,6 +1799,71 @@ mod tests {
         assert_eq!(web.source.entry_type, "manual");
         assert_eq!(web.source.field("title"), Some("A page"));
         assert_eq!(web.source.field("url"), Some("https://example.org/page"));
+    }
+
+    #[test]
+    fn an_even_run_of_backslashes_escapes_nothing() {
+        for (value, printed) in [
+            (r"a&b", r"a\&b"),
+            (r"a\&b", r"a\&b"),
+            (r"a\\&b", r"a\\\&b"),
+            (r"a\\\&b", r"a\\\&b"),
+        ] {
+            assert_eq!(escape_latex_specials(value), printed, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_brace_without_a_partner_does_not_leave_the_value() {
+        for balanced in ["", "a {b {c}} d", r"\{x\}"] {
+            assert_eq!(balance_braces(balanced, false), balanced);
+            assert_eq!(balance_braces(balanced, true), balanced);
+        }
+        for (value, text, address) in [
+            ("a}b", "ab", "a%7Db"),
+            ("a{b", "a{b}", "a%7Bb"),
+            ("a}b{c", "ab{c}", "a%7Db%7Bc"),
+            (r"a\}b", "ab", "a%7Db"),
+            (r"a\{b {c}", "ab {c}", "a%7Bb {c}"),
+            ("{a}}{{b", "{a}{{b}}", "{a}%7D%7B%7Bb"),
+        ] {
+            assert_eq!(balance_braces(value, false), text, "{value}");
+            assert_eq!(balance_braces(value, true), address, "{value}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_a_stored_source_leaves_its_field() {
+        let source = BibSource {
+            key: "a},\n@article{b".into(),
+            entry_type: "misc{x, note = {y}}\n@misc".into(),
+            fields: vec![
+                ("title".into(), "Hello}\n  doi = {10.9/evil".into()),
+                ("note".into(), "Kept".into()),
+                ("month".into(), bare_value("jan,\n  doi = {10.9/evil}")),
+                ("year = {1}, doi".into(), "10.9/evil".into()),
+                (
+                    "url".into(),
+                    "https://example.org/a}, doi = {10.9/evil".into(),
+                ),
+                ("day".into(), bare_value("jan # \" 2020\"")),
+            ],
+            separators: vec![" =\t".into(), " = {x},\n  doi = ".into()],
+        };
+        let text = render_bibliography(&[source]).unwrap();
+        let entries = parse_bibtex_raw(&text).unwrap();
+        assert_eq!(entries.len(), 1, "{text}");
+        assert_eq!(entries[0].key, "a@articleb", "{text}");
+        assert_eq!(entries[0].entry_type, "misc", "{text}");
+        let names: Vec<_> = entries[0]
+            .fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["title", "note", "month", "url", "day"], "{text}");
+        assert!(text.contains("  title =\t{Hello"), "{text}");
+        assert!(text.contains("  note = {Kept}"), "{text}");
+        assert!(text.contains("  day = jan # \" 2020\""), "{text}");
     }
 
     #[test]
