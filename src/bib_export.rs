@@ -973,7 +973,7 @@ fn distinct_dois(stored: &str, provider: &str) -> bool {
 /// `clean_doi` already accepts `doi:` and `http(s)://(dx.)doi.org/`. A value
 /// whose text starts at `doi.org/` or `dx.doi.org/` is the same DOI. The path
 /// of a resolver URL is percent-decoded once before that comparison.
-fn canonical_doi(raw: &str) -> Option<String> {
+pub(crate) fn canonical_doi(raw: &str) -> Option<String> {
     let prepared = decode_resolver_path(raw.trim())?;
     crate::bib_audit::clean_doi(&prepared).or_else(|| scheme_free_doi(&prepared))
 }

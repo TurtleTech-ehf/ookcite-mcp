@@ -44,6 +44,9 @@ If the server rejects the PUT (for example `entry_type=techreport`, which the AP
 `local_only=true` writes only the local file.
 
 An entry is keyed by `doi:<lowercase DOI>` when it has a DOI, and by `id:<entry id>` otherwise.
+Two entries that share a DOI and were imported from different sources are edited under their ids, so neither gets the edits of the other.
+An edit that sets or clears the DOI is kept under the entry id as well, because the entry no longer has the old DOI at the next export.
+When an entry has a record under both keys, export joins them, and the DOI record wins where both name a field.
 A later edit of the same entry updates its record; fields it does not mention are kept.
 
 ## Format

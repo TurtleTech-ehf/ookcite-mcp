@@ -5671,15 +5671,15 @@ impl Server {
             .map(str::trim)
             .filter(|doi| !doi.is_empty())
             .map(str::to_string);
-        let key = overrides::CollectionOverrides::key_for(entry_id, doi.as_deref());
-        let label = doi.unwrap_or_else(|| format!("entry {entry_id}"));
+        let label = doi.clone().unwrap_or_else(|| format!("entry {entry_id}"));
+        let entry_id = entry_id.to_string();
         let collection = args.collection.clone();
         let store = self.overrides.clone();
         let outcome = match store {
             overrides::OverrideStore::Enabled(_) => {
                 let collection_for_task = collection.clone();
                 match tokio::task::spawn_blocking(move || {
-                    store.record(&collection_for_task, key, &args)
+                    store.record(&collection_for_task, &entry_id, doi.as_deref(), &args)
                 })
                 .await
                 {

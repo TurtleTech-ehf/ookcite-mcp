@@ -19,6 +19,7 @@
 //! for the person on that machine and keeps it. An HTTP server with bearer or
 //! OAuth auth may serve many users, so it never reads or writes the store.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -28,9 +29,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::bib_export::canonical_doi;
 use crate::bib_names;
 use crate::bib_source::{BibSource, PairedSource};
-use crate::collection_entries::person_from_name;
+use crate::collection_entries::{normalize_doi_token, person_from_name};
 use crate::inbound_auth::HttpAuthMode;
 use crate::tool_args::UpdateEntryMetadataArgs;
 
@@ -110,15 +112,19 @@ impl OverrideStore {
         }
     }
 
-    /// Fold one edit into the collection's file under an exclusive lock.
+    /// Fold one edit of an entry into the collection's file under an
+    /// exclusive lock. `doi` is the DOI the entry has before the edit.
     pub fn record(
         &self,
         collection: &str,
-        key: String,
+        entry_id: &str,
+        doi: Option<&str>,
         args: &UpdateEntryMetadataArgs,
     ) -> Result<(), String> {
         match self {
-            Self::Enabled(dir) => update_in(dir, collection, |store| store.record(key, args)),
+            Self::Enabled(dir) => update_in(dir, collection, |store| {
+                store.record_edit(entry_id, doi, args);
+            }),
             Self::Unavailable => Err(UNAVAILABLE_MESSAGE.into()),
             Self::Disabled => Err(DISABLED_MESSAGE.into()),
         }
@@ -198,6 +204,27 @@ impl EntryOverride {
             && self.authors.is_none()
             && self.editor.is_none()
             && self.year.is_none()
+    }
+
+    /// Take over from `older` whatever this record does not say itself.
+    fn fill_from(&mut self, older: &Self) {
+        for (name, value) in &older.fields {
+            self.fields
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        if self.authors.is_none() {
+            self.authors.clone_from(&older.authors);
+        }
+        if self.editor.is_none() {
+            self.editor.clone_from(&older.editor);
+        }
+        if self.year.is_none() {
+            self.year = older.year;
+        }
+        if self.source.is_none() {
+            self.source.clone_from(&older.source);
+        }
     }
 
     /// Fold one `update_entry_metadata` call into this override.
@@ -379,22 +406,25 @@ impl CollectionOverrides {
         }
     }
 
-    /// The override for an entry, matched by DOI first and then by entry id.
+    /// The override for an entry: its DOI record, completed by its id record.
     ///
     /// When the same DOI was imported twice, the id record holds that entry's
-    /// own source and wins over the shared DOI record.
-    pub fn for_entry(&self, entry_id: Option<&str>, doi: Option<&str>) -> Option<&EntryOverride> {
-        let by_id = entry_id.and_then(|id| self.entries.get(&id_key(id)));
-        let by_doi = doi.and_then(|doi| self.entries.get(&doi_key(doi)));
+    /// own source, and the shared DOI record belongs to the other entry.
+    pub fn for_entry(
+        &self,
+        entry_id: Option<&str>,
+        doi: Option<&str>,
+    ) -> Option<Cow<'_, EntryOverride>> {
+        let by_id = nonempty(entry_id).and_then(|id| self.entries.get(&id_key(id)));
+        let by_doi = nonempty(doi).and_then(|doi| self.entries.get(&doi_key(doi)));
         match (by_id, by_doi) {
-            (Some(id_override), Some(doi_override))
-                if sources_differ(id_override, doi_override) =>
-            {
-                Some(id_override)
+            (Some(own), Some(shared)) if !sources_differ(own, shared) => {
+                let mut joined = shared.clone();
+                joined.fill_from(own);
+                Some(Cow::Owned(joined))
             }
-            (_, Some(doi_override)) => Some(doi_override),
-            (Some(id_override), None) => Some(id_override),
-            (None, None) => None,
+            (Some(own), _) => Some(Cow::Borrowed(own)),
+            (None, shared) => shared.map(Cow::Borrowed),
         }
     }
 
@@ -403,6 +433,58 @@ impl CollectionOverrides {
         match doi.map(str::trim).filter(|doi| !doi.is_empty()) {
             Some(doi) => doi_key(doi),
             None => id_key(entry_id),
+        }
+    }
+
+    /// Fold one edit of an entry into the record that its next export reads.
+    ///
+    /// That is the DOI record, or the id record when the entry has no DOI or
+    /// when the DOI record belongs to another entry (see [`Self::for_entry`]).
+    /// An edit that sets or clears the DOI is kept under the entry id too,
+    /// because the next export looks the entry up by the new DOI.
+    pub fn record_edit(
+        &mut self,
+        entry_id: &str,
+        doi: Option<&str>,
+        args: &UpdateEntryMetadataArgs,
+    ) {
+        let own = id_key(entry_id);
+        let mut key = Self::key_for(entry_id, doi);
+        if let (Some(id_record), Some(doi_record)) =
+            (self.entries.get(&own), self.entries.get(&key))
+        {
+            if sources_differ(id_record, doi_record) {
+                key.clone_from(&own);
+            }
+        }
+        self.record(key.clone(), args);
+        if key != own && changes_doi(args) {
+            if let Some(mut edited) = self.entries.get(&key).cloned() {
+                if let Some(older) = self.entries.get(&own) {
+                    edited.fill_from(older);
+                }
+                self.entries.insert(own, edited);
+            }
+        }
+    }
+
+    /// Move each DOI record to the key that [`doi_key`] gives it.
+    ///
+    /// Versions up to 0.8.11 kept some resolver addresses in the key. A record
+    /// that already has the bare DOI wins, field by field.
+    fn rekey_dois(&mut self) {
+        let moved: Vec<(String, String)> = self
+            .entries
+            .keys()
+            .filter_map(|old| {
+                let key = doi_key(old.strip_prefix("doi:")?);
+                (key != *old).then(|| (old.clone(), key))
+            })
+            .collect();
+        for (old, key) in moved {
+            if let Some(older) = self.entries.remove(&old) {
+                self.entries.entry(key).or_default().fill_from(&older);
+            }
         }
     }
 
@@ -504,7 +586,7 @@ impl CollectionOverrides {
             let Some(ov) = self.for_entry(entry_id.as_deref(), doi.as_deref()) else {
                 continue;
             };
-            apply_override(entry, ov);
+            apply_override(entry, &ov);
         }
         self.attach_loose_sources(entries);
     }
@@ -699,13 +781,21 @@ fn cite_key(key: &str) -> String {
     format!("key:{}", key.trim())
 }
 
+/// Store key of a DOI. Every spelling of a DOI, with `doi:`, with a resolver
+/// address or bare, has the same key.
 pub fn doi_key(doi: &str) -> String {
-    let doi = doi.trim();
-    let doi = doi
-        .strip_prefix("doi:")
-        .or_else(|| doi.strip_prefix("https://doi.org/"))
-        .unwrap_or(doi);
-    format!("doi:{}", doi.to_ascii_lowercase())
+    let bare = canonical_doi(doi).unwrap_or_else(|| normalize_doi_token(doi));
+    format!("doi:{bare}")
+}
+
+/// Whether an edit sets or clears the DOI.
+fn changes_doi(args: &UpdateEntryMetadataArgs) -> bool {
+    args.doi.is_some()
+        || args
+            .clear
+            .iter()
+            .flatten()
+            .any(|name| name.trim().eq_ignore_ascii_case("doi"))
 }
 
 fn id_key(id: &str) -> String {
@@ -925,6 +1015,7 @@ pub fn load_from(dir: &Path, collection: &str) -> Result<CollectionOverrides, St
         store.version = ONE_COLLECTION;
     }
     store.collection = collection.to_string();
+    store.rekey_dois();
     Ok(store)
 }
 
@@ -1223,7 +1314,7 @@ mod tests {
             assert_eq!(store, OverrideStore::Disabled, "{auth:?}");
             let mut edit = args("paper", "e1");
             edit.title = Some("Other user".into());
-            let error = store.record("paper", "id:e1".into(), &edit).unwrap_err();
+            let error = store.record("paper", "e1", None, &edit).unwrap_err();
             assert_eq!(error, DISABLED_MESSAGE);
             assert!(matches!(
                 store.load_for_export("paper"),
@@ -1249,7 +1340,7 @@ mod tests {
                         let mut edit = args("paper", "x");
                         edit.citation_key = Some(format!("key{index}-{round}"));
                         store
-                            .record("paper", format!("id:e{index}-{round}"), &edit)
+                            .record("paper", &format!("e{index}-{round}"), None, &edit)
                             .unwrap();
                     }
                 })
@@ -1344,6 +1435,116 @@ mod tests {
         store.apply_to_entries(&mut entries);
         assert_eq!(entries[0]["metadata"]["bib_source"]["key"], "first");
         assert_eq!(entries[1]["metadata"]["bib_source"]["key"], "second");
+    }
+
+    fn source_with_title(title: &str) -> BibSource {
+        BibSource {
+            key: title.to_lowercase(),
+            entry_type: "article".into(),
+            fields: vec![("title".into(), title.into())],
+            separators: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_edit_stays_with_its_entry_when_two_entries_share_a_doi() {
+        let doi = "10.1000/xyz";
+        let pair = |id: &str, title: &str| PairedSource {
+            entry_id: Some(id.into()),
+            doi: Some(doi.into()),
+            source: source_with_title(title),
+        };
+        let mut store = CollectionOverrides::new("paper");
+        store.record_sources(&[pair("A", "Alpha"), pair("B", "Beta")]);
+        for id in ["A", "B"] {
+            let mut edit = args("paper", id);
+            edit.note = Some(format!("note of {id}"));
+            store.record_edit(id, Some(doi), &edit);
+        }
+        let mut entries = vec![
+            json!({"id": "A", "metadata": {"doi": doi}}),
+            json!({"id": "B", "metadata": {"doi": doi}}),
+        ];
+        store.apply_to_entries(&mut entries);
+        for (entry, title, note) in [
+            (&entries[0], "Alpha", "note of A"),
+            (&entries[1], "Beta", "note of B"),
+        ] {
+            let meta = &entry["metadata"];
+            assert_eq!(meta["note"], note, "{meta}");
+            assert_eq!(meta["bib_source"]["fields"][0][1], title, "{meta}");
+        }
+    }
+
+    #[test]
+    fn an_edit_under_the_entry_id_survives_an_import_with_a_doi() {
+        let mut store = CollectionOverrides::new("paper");
+        let mut edit = args("paper", "A");
+        edit.title = Some("Fixed".into());
+        store.record_edit("A", None, &edit);
+        store.record_sources(&[PairedSource {
+            entry_id: Some("A".into()),
+            doi: Some("10.1000/xyz".into()),
+            source: source_with_title("Alpha"),
+        }]);
+        let found = store.for_entry(Some("A"), Some("10.1000/xyz")).unwrap();
+        assert_eq!(found.fields["title"].as_deref(), Some("Fixed"));
+        assert_eq!(found.source, Some(source_with_title("Alpha")));
+    }
+
+    #[test]
+    fn an_edit_is_found_after_it_changed_the_doi() {
+        let mut store = CollectionOverrides::new("paper");
+        let export = |store: &CollectionOverrides, meta: Value| {
+            let mut entries = vec![json!({"id": "A", "metadata": meta})];
+            store.apply_to_entries(&mut entries);
+            entries[0]["metadata"].clone()
+        };
+        let mut edit = args("paper", "A");
+        edit.doi = Some("10.1/new".into());
+        edit.title = Some("Fixed".into());
+        store.record_edit("A", Some("10.1/old"), &edit);
+        let meta = export(&store, json!({"doi": "10.1/new", "title": "Server"}));
+        assert_eq!(meta["title"], "Fixed", "{meta}");
+
+        let mut later = args("paper", "A");
+        later.note = Some("Later".into());
+        store.record_edit("A", Some("10.1/new"), &later);
+        let mut clear = args("paper", "A");
+        clear.clear = Some(vec!["DOI".into()]);
+        store.record_edit("A", Some("10.1/new"), &clear);
+        let meta = export(&store, json!({"title": "Server"}));
+        assert_eq!(meta["title"], "Fixed", "{meta}");
+        assert_eq!(meta["note"], "Later", "{meta}");
+        assert!(meta.get("doi").is_none(), "{meta}");
+    }
+
+    #[test]
+    fn every_spelling_of_a_doi_names_one_record() {
+        for spelling in [
+            "10.1000/XYZ",
+            "DOI:10.1000/XYZ",
+            "doi:https://doi.org/10.1000/xyz",
+            "http://doi.org/10.1000/xyz",
+            "https://dx.doi.org/10.1000/xyz",
+            "https://doi.org/10.1000%2Fxyz",
+            "https://doi.org/10.1000/xyz/",
+        ] {
+            assert_eq!(doi_key(spelling), "doi:10.1000/xyz", "{spelling}");
+        }
+        assert_eq!(doi_key(" Not A DOI "), "doi:notadoi");
+
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"{"version":1,"collection":"paper","entries":{
+            "doi:10.1000/xyz":{"fields":{"title":"Newer"}},
+            "doi:https://dx.doi.org/10.1000/xyz":{"fields":{"title":"Older","note":"Kept"}}
+        }}"#;
+        std::fs::write(dir.path().join("paper.json"), text).unwrap();
+        let store = load_from(dir.path(), "paper").unwrap();
+        assert_eq!(store.entries.len(), 1, "{:?}", store.entries);
+        let fields = &store.entries["doi:10.1000/xyz"].fields;
+        assert_eq!(fields["title"].as_deref(), Some("Newer"));
+        assert_eq!(fields["note"].as_deref(), Some("Kept"));
     }
 
     #[test]
