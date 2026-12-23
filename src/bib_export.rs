@@ -1545,12 +1545,12 @@ fn map_type(raw: &str, software_as_misc: bool) -> &'static str {
 
 fn display_title(raw: &str) -> String {
     let cleaned = crate::bib_source::balance_braces(&clean_text(raw), false);
-    let cased = if is_shouting(&cleaned) {
-        title_case(&cleaned)
-    } else {
-        cleaned
-    };
-    protect_case(&escape_bib_text(&cased))
+    if is_shouting(&cleaned) {
+        // Every word has a capital now, so a capital does not make a name.
+        return protect_case(&escape_bib_text(&title_case(&cleaned)), true);
+    }
+    let title = escape_bib_text(&cleaned);
+    protect_case(&title, is_title_cased(&title))
 }
 
 fn is_shouting(value: &str) -> bool {
@@ -1569,7 +1569,7 @@ fn is_shouting(value: &str) -> bool {
 fn title_case(title: &str) -> String {
     const SMALL: &[&str] = &[
         "a", "an", "the", "of", "and", "for", "in", "on", "to", "with", "via", "from", "by", "or",
-        "at", "as",
+        "at", "as", "vs",
     ];
     let words: Vec<&str> = title.split_whitespace().collect();
     let last = words.len().saturating_sub(1);
@@ -1589,22 +1589,76 @@ fn title_case(title: &str) -> String {
         .join(" ")
 }
 
+/// One word of a title in capitals. Its first part gets a capital, and a short
+/// form such as `NMR` or `COVID` in `COVID-19` keeps its own spelling.
 fn recase_word(word: &str, capitalize: bool) -> String {
     let mut out = String::new();
-    let mut started = false;
-    for ch in word.chars() {
-        if !started && ch.is_alphabetic() {
-            if capitalize {
-                out.extend(ch.to_uppercase());
-            } else {
-                out.extend(ch.to_lowercase());
-            }
-            started = true;
+    let mut part = String::new();
+    let mut capital = capitalize;
+    let mut finish = |part: &mut String, out: &mut String| {
+        if let Some(form) = short_form(part).filter(|_| capitalize) {
+            out.push_str(&form);
         } else {
-            out.extend(ch.to_lowercase());
+            // "21ST" has no capital.
+            let mut first = capital && !part.starts_with(|ch: char| ch.is_ascii_digit());
+            for ch in part.chars() {
+                if first && ch.is_alphabetic() {
+                    out.extend(ch.to_uppercase());
+                    first = false;
+                } else {
+                    out.extend(ch.to_lowercase());
+                }
+            }
+        }
+        capital = capital && !part.chars().any(char::is_alphabetic);
+        part.clear();
+    };
+    for ch in word.chars() {
+        let in_a_part =
+            ch.is_alphanumeric() || matches!(ch, '\'' | '\u{2019}' | '\u{300}'..='\u{36f}');
+        if in_a_part {
+            part.push(ch);
+        } else {
+            finish(&mut part, &mut out);
+            out.push(ch);
         }
     }
+    finish(&mut part, &mut out);
     out
+}
+
+/// Short forms and element symbols that the shape of a word does not show.
+const SHORT_FORMS: &[&str] = &[
+    "ACM", "AFM", "AI", "API", "ATP", "COVID", "CoV", "CPU", "DNA", "EEG", "EPR", "EU", "FTIR",
+    "GGA", "GPU", "HIV", "IEEE", "IR", "ISO", "LDA", "MRI", "mRNA", "NASA", "pH", "RNA", "SARS",
+    "SIAM", "UK", "USA", "UV", "Br", "Cl", "Cr", "Gd", "Hf", "Hg", "Kr", "Mg", "Mn", "Nb", "Nd",
+    "Pb", "Pd", "Pt", "Rb", "Rh", "Sb", "Sn", "Sr", "Zn", "Zr",
+];
+
+/// The spelling of `part` when it is a short form, and nothing for a word.
+///
+/// A short form is listed, has a digit, is a Roman numeral, or has no vowel.
+fn short_form(part: &str) -> Option<String> {
+    const WORDS: &[&str] = &["DR", "JR", "LTD", "MR", "MRS", "MT", "NTH", "ST", "VS"];
+    let letters: String = part.chars().filter(|ch| ch.is_alphabetic()).collect();
+    let digits = part.chars().filter(char::is_ascii_digit).count();
+    let counts = matches!(letters.as_str(), "ST" | "ND" | "RD" | "TH") && digits > 0;
+    let decade = letters == "S" && digits == 4;
+    if letters.is_empty() || counts || decade || WORDS.contains(&letters.as_str()) {
+        return None;
+    }
+    if let Some(form) = SHORT_FORMS
+        .iter()
+        .find(|form| form.eq_ignore_ascii_case(&letters))
+    {
+        return Some(part.replace(&letters, form));
+    }
+    let numeral = letters.chars().all(|ch| matches!(ch, 'I' | 'V' | 'X'));
+    let has_no_vowel = letters
+        .chars()
+        .all(|ch| ch.is_ascii_uppercase() && !matches!(ch, 'A' | 'E' | 'I' | 'O' | 'U' | 'Y'));
+    let single = letters.chars().count() == 1;
+    (digits > 0 || numeral || has_no_vowel || single).then(|| part.to_string())
 }
 
 /// Brace what a sentence-casing style must not lowercase.
@@ -1615,8 +1669,7 @@ fn recase_word(word: &str, capitalize: bool) -> String {
 /// so only known names are braced and the style can lowercase the rest; that
 /// keeps every reference in one case. Brace groups already in the title are
 /// copied unchanged.
-fn protect_case(title: &str) -> String {
-    let title_cased = is_title_cased(title);
+fn protect_case(title: &str, title_cased: bool) -> String {
     let mut out = String::new();
     let mut word = String::new();
     let mut first_word = true;
@@ -3232,6 +3285,33 @@ mod tests {
             display_title("The {JavaScript Object Notation (JSON)} Data Interchange Format"),
             "The {JavaScript Object Notation (JSON)} Data Interchange Format"
         );
+    }
+
+    #[test]
+    fn a_title_in_capitals_keeps_its_short_forms() {
+        for (shouted, title) in [
+            ("HIV NMR STUDY", "{HIV} {NMR} Study"),
+            (
+                "COVID-19 VACCINES AND THE SARS-COV-2 SPIKE",
+                "{COVID-19} Vaccines and the {SARS-CoV-2} Spike",
+            ),
+            (
+                "DFT/MD SIMULATION OF H2O ON PT(111) SURFACES",
+                "{DFT}/{MD} Simulation of {H2O} on Pt(111) Surfaces",
+            ),
+            (
+                "X-RAY DIFFRACTION IN THE 21ST CENTURY",
+                "X-ray Diffraction in the 21st Century",
+            ),
+            (
+                "SCHRÖDINGER'S EQUATION, PART II: VITAMIN C VS. A",
+                "Schrödinger's Equation, Part {II}: Vitamin C vs. A",
+            ),
+            ("STATE-OF-THE-ART METHODS", "State-of-the-art Methods"),
+            ("DON'T PANIC", "Don't Panic"),
+        ] {
+            assert_eq!(display_title(shouted), title);
+        }
     }
 
     #[test]
