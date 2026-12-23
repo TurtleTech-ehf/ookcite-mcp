@@ -867,9 +867,8 @@ impl Server {
                     let doi = stored
                         .get("doi")
                         .and_then(|value| value.as_str())
-                        .map(str::trim)
-                        .filter(|doi| !doi.is_empty())
-                        .map(str::to_string);
+                        .map(bib_export::bare_doi)
+                        .filter(|doi| !doi.is_empty());
                     let has_source = crate::bib_source::source_from_meta(&stored).is_some();
                     if server.providers.is_none() || (has_source && !enrich) {
                         return Ok((stored, None));
@@ -5671,15 +5670,15 @@ impl Server {
             .map(str::trim)
             .filter(|doi| !doi.is_empty())
             .map(str::to_string);
-        let key = overrides::CollectionOverrides::key_for(entry_id, doi.as_deref());
-        let label = doi.unwrap_or_else(|| format!("entry {entry_id}"));
+        let label = doi.clone().unwrap_or_else(|| format!("entry {entry_id}"));
+        let entry_id = entry_id.to_string();
         let collection = args.collection.clone();
         let store = self.overrides.clone();
         let outcome = match store {
             overrides::OverrideStore::Enabled(_) => {
                 let collection_for_task = collection.clone();
                 match tokio::task::spawn_blocking(move || {
-                    store.record(&collection_for_task, key, &args)
+                    store.record(&collection_for_task, &entry_id, doi.as_deref(), &args)
                 })
                 .await
                 {

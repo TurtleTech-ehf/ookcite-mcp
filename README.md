@@ -353,6 +353,8 @@ eduGenAI Chat, after `ookcite-api.turtletech.us` is whitelisted:
 | `OOKCITE_MCP_ALLOWED_HOSTS` | Extra `Host` names, comma-separated. Loopback is always allowed |
 | `OOKCITE_MCP_ALLOWED_ORIGINS` | Browser `Origin` values that may call the endpoint. A missing Origin is allowed |
 
+Stop it with `SIGTERM` or Ctrl-C. It then takes no new connection and gives the calls that are under way eight seconds to finish.
+
 ### MCP usage tips
 
 - Prefer **batch** tools (`verify_references`, `audit_bibliography`, `batch_format`, `batch_add_to_collection`,

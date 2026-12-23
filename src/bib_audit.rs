@@ -708,7 +708,8 @@ fn skip_balanced_group(chars: &[char], index: &mut usize) {
     }
 }
 
-fn strip_doi_prefixes(lower: &str) -> String {
+/// `lower` without the `doi:` and resolver addresses it starts with.
+pub(crate) fn strip_doi_prefixes(lower: &str) -> String {
     const PREFIXES: [&str; 22] = [
         "https://www.doi.org/doi/",
         "http://www.doi.org/doi/",

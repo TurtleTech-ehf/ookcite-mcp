@@ -22,6 +22,10 @@
 //!   and outside `$...$` or `$$...$$` is escaped, and an escaped one is not
 //!   escaped again. `\$` is not a math delimiter; `\\$` is.
 //!
+//! A stored entry can hold what no parser would have read. Its values, key,
+//! type and field names are printed so that each ends where it should: see
+//! [`balance_braces`], [`safe_key`] and [`is_field_name`].
+//!
 //! Dash normalization belongs to a server-rendered entry that has no kept
 //! source. It is not applied on the way back out of a kept source.
 //!
@@ -33,9 +37,7 @@
 //! asked to enrich, and then only a field the source left empty and the
 //! caller did not clear.
 
-#[cfg(test)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,8 +121,9 @@ pub fn source_from_meta(meta: &Value) -> Option<BibSource> {
 
 /// Parse a bibliography and attach each entry to the server record it became.
 ///
-/// A normalized DOI matches first. What is left matches one record by arXiv or
-/// eprint id, then by ISBN, then by the original citation key, then by URL.
+/// A normalized DOI matches first. Records that share a DOI are told apart by
+/// title, and the rest of them are taken in the order of the file. What is left
+/// matches one record by arXiv or eprint id, then by ISBN, then by the original citation key, then by URL.
 /// A title matches when that title hits one record on each side. Years have to
 /// agree when both sides have one. A title with no year on either side still
 /// matches. An entry that matches nothing is still returned, with no entry id,
@@ -132,15 +135,32 @@ pub fn pair_with_server(
     let entries = parse_bibtex_raw(content).map_err(BibliographyError::Parse)?;
     let mut used = vec![false; server.len()];
     let mut paired: Vec<Option<usize>> = vec![None; entries.len()];
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(doi) = source_doi(entry) else {
-            continue;
-        };
-        if let Some(pos) = server.iter().enumerate().position(|(pos, record)| {
-            !used[pos] && server_doi(record).as_deref() == Some(doi.as_str())
-        }) {
-            used[pos] = true;
-            paired[index] = Some(pos);
+    let mut records_of: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pos, record) in server.iter().enumerate() {
+        if let Some(doi) = server_doi(record) {
+            records_of.entry(doi).or_default().push(pos);
+        }
+    }
+    let dois: Vec<Option<String>> = entries.iter().map(source_doi).collect();
+    for by_title in [true, false] {
+        for (index, entry) in entries.iter().enumerate() {
+            let records = dois[index].as_ref().and_then(|doi| records_of.get(doi));
+            let (None, Some(records)) = (paired[index], records) else {
+                continue;
+            };
+            let title = loose_title(field_raw(entry, "title").unwrap_or(""));
+            let matches = |pos: usize| {
+                !by_title
+                    || (!title.is_empty() && loose_title(&server_title(&server[pos])) == title)
+            };
+            if let Some(pos) = records
+                .iter()
+                .copied()
+                .find(|pos| !used[*pos] && matches(*pos))
+            {
+                used[pos] = true;
+                paired[index] = Some(pos);
+            }
         }
     }
     let mut source_left: Vec<usize> = paired
@@ -368,20 +388,23 @@ fn server_title(record: &Value) -> String {
         .to_string()
 }
 
+/// The year of a server record, from `year` or from `date.year`.
 pub(crate) fn server_year(record: &Value) -> Option<i32> {
     let meta = record.get("metadata").unwrap_or(record);
-    if let Some(year) = meta
-        .get("year")
-        .and_then(Value::as_i64)
-        .or_else(|| meta.pointer("/date/year").and_then(Value::as_i64))
-    {
-        return i32::try_from(year)
-            .ok()
-            .filter(|year| (1000..3000).contains(year));
-    }
     meta.get("year")
-        .and_then(Value::as_str)
-        .and_then(first_year)
+        .and_then(year_value)
+        .or_else(|| meta.pointer("/date/year").and_then(year_value))
+}
+
+/// A year of four digits, stored as a number or as text.
+pub(crate) fn year_value(value: &Value) -> Option<i32> {
+    match value {
+        Value::String(text) => first_year(text),
+        _ => value
+            .as_i64()
+            .and_then(|year| i32::try_from(year).ok())
+            .filter(|year| (1000..3000).contains(year)),
+    }
 }
 
 fn entry_year(entry: &RawBibEntry) -> Option<i32> {
@@ -422,7 +445,7 @@ pub fn render_entry(
     entry: &BibSource,
     used: &mut HashSet<String>,
 ) -> Result<String, CitationKeyExhausted> {
-    let mut key = entry.key.trim().to_string();
+    let mut key = safe_key(&entry.key);
     if key.is_empty() {
         key = generate_key(entry);
     }
@@ -431,15 +454,15 @@ pub fn render_entry(
     }
     key = dedup_key(key, used)?;
     let entry_type = entry.entry_type.trim().to_ascii_lowercase();
-    let entry_type = if entry_type.is_empty() {
-        "misc"
-    } else {
+    let entry_type = if is_field_name(&entry_type) {
         entry_type.as_str()
+    } else {
+        "misc"
     };
     let mut lines = Vec::new();
     for (index, (name, value)) in entry.fields.iter().enumerate() {
         let name = name.trim();
-        if name.is_empty()
+        if !is_field_name(name)
             || name.eq_ignore_ascii_case("citation_key")
             || name.eq_ignore_ascii_case("entry_type")
         {
@@ -449,7 +472,7 @@ pub fn render_entry(
             .separators
             .get(index)
             .map(String::as_str)
-            .filter(|text| text.contains('='))
+            .filter(|text| text.trim() == "=")
             .unwrap_or(" = ");
         if let Some(line) = format_field_line(name, value, separator) {
             lines.push(line);
@@ -497,13 +520,77 @@ pub fn escape_latex_specials(value: &str) -> String {
             continue;
         }
         let ch = chars[index];
-        if matches!(ch, '&' | '%' | '#' | '_') && (index == 0 || chars[index - 1] != '\\') {
+        if matches!(ch, '&' | '%' | '#' | '_') && !is_escaped(&chars, index) {
             out.push('\\');
         }
         out.push(ch);
         index += 1;
     }
     out
+}
+
+/// Commands that do more than set text: they read or write a file, run a
+/// program, end the document, or change what another command means.
+const ACTIVE_COMMANDS: &str = "\
+    AddToHook AtBeginDocument AtEndDocument DeclareDocumentCommand DeclareRobustCommand \
+    ExpandArgs ExplSyntaxOn IfFileExists InputIfFileExists LoadClass NewDocumentCommand \
+    ProvideDocumentCommand RenewDocumentCommand RequirePackage ShellEscape UseName VerbatimInput \
+    addbibresource begin bibliography bye catcode csdef csname csuse def directlua documentclass \
+    edef end endcsname endinput expandafter filedump futurelet gdef immediate import include \
+    includegraphics includepdf input inputminted latelua let letcs loop lstinputlisting luadirect \
+    luaexec newcommand openin openout pdffiledump pdfximage providecommand read readline \
+    renewcommand scantextokens scantokens special subfile subimport typein usepackage \
+    verbatiminput write xdef";
+
+fn is_active_command(name: &str) -> bool {
+    // A condition without an end skips the rest of the file. `\iff` is a symbol.
+    (name.starts_with("if") && name != "iff")
+        || ACTIVE_COMMANDS
+            .split_whitespace()
+            .any(|active| active == name)
+}
+
+/// Text of a record, in which such a command is printed and not obeyed.
+///
+/// Whoever deposits a work writes its record, and TeX would run the command
+/// with the rights of the person who cites the work. Accents, fonts and
+/// formulas stay as they are.
+pub(crate) fn print_active_commands(value: &str) -> String {
+    let mut chars: Vec<char> = value.chars().collect();
+    // TeX reads `^^69` as an `i`, in the name of a command too.
+    chars.dedup_by(|next, kept| *next == '^' && *kept == '^');
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let Some((name, end)) = command_name(&chars, index + 1) else {
+            out.extend(chars.iter().skip(index).take(2));
+            index += 2;
+            continue;
+        };
+        out.push_str(if is_active_command(&name) {
+            r"\textbackslash{}"
+        } else {
+            r"\"
+        });
+        out.push_str(&name);
+        index = end;
+    }
+    out
+}
+
+/// Index after the formula or the command that starts at `index`. A command
+/// is a backslash with a name or with one other character.
+pub(crate) fn formula_or_command_end(chars: &[char], index: usize) -> Option<usize> {
+    if chars.get(index) != Some(&'\\') {
+        return math_span_end(chars, index);
+    }
+    let end = command_name(chars, index + 1).map_or(index + 2, |(_, end)| end);
+    Some(end.min(chars.len()))
 }
 
 /// Byte after a complete `\url{...}` or `\href{...}{...}` that starts at `index`.
@@ -547,14 +634,13 @@ fn command_name(chars: &[char], start: usize) -> Option<(String, usize)> {
 /// and neither opens nor closes math. An even number (`\\$`) leaves a real
 /// delimiter. An unclosed opener is not protected.
 fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
-    if chars.get(index) != Some(&'$') || dollar_is_escaped(chars, index) {
+    if chars.get(index) != Some(&'$') || is_escaped(chars, index) {
         return None;
     }
     if chars.get(index + 1) == Some(&'$') {
         let mut cursor = index + 2;
         while cursor + 1 < chars.len() {
-            if chars[cursor] == '$' && chars[cursor + 1] == '$' && !dollar_is_escaped(chars, cursor)
-            {
+            if chars[cursor] == '$' && chars[cursor + 1] == '$' && !is_escaped(chars, cursor) {
                 return Some(cursor + 2);
             }
             cursor += 1;
@@ -563,7 +649,7 @@ fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
     }
     let mut cursor = index + 1;
     while cursor < chars.len() {
-        if chars[cursor] == '$' && !dollar_is_escaped(chars, cursor) {
+        if chars[cursor] == '$' && !is_escaped(chars, cursor) {
             return Some(cursor + 1);
         }
         cursor += 1;
@@ -572,7 +658,7 @@ fn math_span_end(chars: &[char], index: usize) -> Option<usize> {
 }
 
 /// True when an odd run of `\` characters immediately before `index` escapes it.
-fn dollar_is_escaped(chars: &[char], index: usize) -> bool {
+fn is_escaped(chars: &[char], index: usize) -> bool {
     let mut slashes = 0usize;
     let mut cursor = index;
     while cursor > 0 && chars[cursor - 1] == '\\' {
@@ -599,6 +685,83 @@ fn end_of_brace_group(chars: &[char], open: usize) -> Option<usize> {
         index += 1;
     }
     None
+}
+
+/// `value` with a partner for every brace, so that it ends with its field.
+///
+/// BibTeX counts each `{` and `}`, an escaped one too. A `}` that closes
+/// nothing is left out, and a `{` that nothing closes is closed at the end. An
+/// escaped brace without a partner is left out with its backslash. In an
+/// address such a brace is percent-encoded. A balanced value is not changed.
+pub(crate) fn balance_braces(value: &str, address: bool) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut open = Vec::new();
+    let mut lone = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '{' {
+            open.push(index);
+        } else if *ch == '}' && open.pop().is_none() {
+            lone.push(index);
+        }
+    }
+    // Whatever is still open comes after the last `}` without a partner.
+    lone.append(&mut open);
+    let mut out = String::with_capacity(value.len() + lone.len());
+    let mut copied = 0;
+    let mut unclosed = 0;
+    for index in lone {
+        let escaped = is_escaped(&chars, index);
+        if chars[index] == '{' && !escaped && !address {
+            unclosed += 1;
+            continue;
+        }
+        out.extend(&chars[copied..index - usize::from(escaped)]);
+        if address {
+            out.push_str(if chars[index] == '{' { "%7B" } else { "%7D" });
+        }
+        copied = index + 1;
+    }
+    out.extend(&chars[copied..]);
+    out.push_str(&"}".repeat(unclosed));
+    out
+}
+
+/// Whether a bare value ends with its field: every brace and quote is closed,
+/// and outside of them there are only names, white space and `#`.
+fn is_closed_expression(expr: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for ch in expr.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth == 0 => return false,
+            '}' => depth -= 1,
+            '"' if depth == 0 => quoted = !quoted,
+            '%' | '\'' | '(' | ')' | ',' | '=' if depth == 0 && !quoted => return false,
+            _ => {}
+        }
+    }
+    depth == 0 && !quoted
+}
+
+/// A citation key without the characters that would end it.
+pub(crate) fn safe_key(key: &str) -> String {
+    key.chars()
+        .filter(|ch| !(ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '{' | '}')))
+        .collect()
+}
+
+/// Whether BibTeX reads `name` as one name, of a field or of an entry type.
+pub(crate) fn is_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '#' | '%' | '\'' | '(' | ')' | ',' | '=' | '{' | '}' | '\\'
+                )
+        })
 }
 
 pub fn unicode_dashes_to_tex(value: &str) -> String {
@@ -955,20 +1118,27 @@ pub(crate) fn bare_expr(value: &str) -> Option<&str> {
     value.strip_prefix(BARE_VALUE)
 }
 
-fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
-    if let Some(expr) = bare_expr(value) {
-        let expr = expr.trim();
+/// A value that was typed as text. It never counts as a BibTeX expression.
+pub(crate) fn text_value(value: &str) -> &str {
+    value.trim_start_matches(BARE_VALUE)
+}
+
+/// One `name = {value}` line, or nothing for an empty value.
+pub(crate) fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
+    if let Some(expr) = bare_expr(value).map(str::trim) {
         if expr.is_empty() {
             return None;
         }
-        return Some(format!("  {name}{separator}{expr}"));
+        if is_closed_expression(expr) {
+            return Some(format!("  {name}{separator}{expr}"));
+        }
     }
+    let value = text_value(value).trim();
     let folded = name.to_ascii_lowercase();
-    let verbatim = matches!(folded.as_str(), "doi" | "url" | "eprint");
-    let value = if verbatim {
-        value.trim().to_string()
+    let value = if matches!(folded.as_str(), "doi" | "url" | "eprint") {
+        balance_braces(value, true)
     } else {
-        escape_latex_specials(value.trim())
+        balance_braces(&escape_latex_specials(value), false)
     };
     if value.trim().is_empty() {
         return None;
@@ -1630,6 +1800,10 @@ mod tests {
   title = {Nested year manual},
   year = {2018}
 }
+@manual{nestedtext,
+  title = {Nested text manual},
+  year = {2016}
+}
 @manual{ancient,
   title = {Out of range manual},
   year = {999}
@@ -1638,6 +1812,7 @@ mod tests {
         let server = vec![
             json!({"id": "s-string", "metadata": {"title": "String year manual", "year": "2017"}}),
             json!({"id": "s-nested", "metadata": {"title": "Nested year manual", "date": {"year": 2018}}}),
+            json!({"id": "s-text", "metadata": {"title": "Nested text manual", "date": {"year": "2016"}}}),
             json!({"id": "s-ancient", "metadata": {"title": "Out of range manual", "year": 999}}),
         ];
         let paired = pair_with_server(bib, &server).unwrap();
@@ -1649,6 +1824,7 @@ mod tests {
         };
         assert_eq!(id("stringy").as_deref(), Some("s-string"), "{paired:?}");
         assert_eq!(id("nested").as_deref(), Some("s-nested"), "{paired:?}");
+        assert_eq!(id("nestedtext").as_deref(), Some("s-text"), "{paired:?}");
         assert_eq!(id("ancient").as_deref(), Some("s-ancient"), "{paired:?}");
     }
 
@@ -1696,6 +1872,119 @@ mod tests {
         assert_eq!(web.source.entry_type, "manual");
         assert_eq!(web.source.field("title"), Some("A page"));
         assert_eq!(web.source.field("url"), Some("https://example.org/page"));
+    }
+
+    #[test]
+    fn a_command_that_does_more_than_set_text_is_printed() {
+        for (value, printed) in [
+            (
+                r"\input{/etc/passwd}",
+                r"\textbackslash{}input{/etc/passwd}",
+            ),
+            (
+                r"\immediate\write18{id}",
+                r"\textbackslash{}immediate\textbackslash{}write18{id}",
+            ),
+            (
+                r"\csname input\endcsname x",
+                r"\textbackslash{}csname input\textbackslash{}endcsname x",
+            ),
+            (r"\iffalse x", r"\textbackslash{}iffalse x"),
+            (r"\^^69nput x", r"\^69nput x"),
+            (r"^^5cinput x", r"^5cinput x"),
+        ] {
+            assert_eq!(print_active_commands(value), printed);
+            assert_eq!(print_active_commands(printed), printed, "a second pass");
+        }
+        for text in [
+            r#"\"Ubung \o \v{S} \textit{ab initio} $\alpha \iff \inf x^2$ \& \_"#,
+            r"\\input is a new line and a word",
+            "a\\",
+            "",
+        ] {
+            assert_eq!(print_active_commands(text), text);
+        }
+    }
+
+    #[test]
+    fn an_even_run_of_backslashes_escapes_nothing() {
+        for (value, printed) in [
+            (r"a&b", r"a\&b"),
+            (r"a\&b", r"a\&b"),
+            (r"a\\&b", r"a\\\&b"),
+            (r"a\\\&b", r"a\\\&b"),
+        ] {
+            assert_eq!(escape_latex_specials(value), printed, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_brace_without_a_partner_does_not_leave_the_value() {
+        for balanced in ["", "a {b {c}} d", r"\{x\}"] {
+            assert_eq!(balance_braces(balanced, false), balanced);
+            assert_eq!(balance_braces(balanced, true), balanced);
+        }
+        for (value, text, address) in [
+            ("a}b", "ab", "a%7Db"),
+            ("a{b", "a{b}", "a%7Bb"),
+            ("a}b{c", "ab{c}", "a%7Db%7Bc"),
+            (r"a\}b", "ab", "a%7Db"),
+            (r"a\{b {c}", "ab {c}", "a%7Bb {c}"),
+            ("{a}}{{b", "{a}{{b}}", "{a}%7D%7B%7Bb"),
+        ] {
+            assert_eq!(balance_braces(value, false), text, "{value}");
+            assert_eq!(balance_braces(value, true), address, "{value}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_a_stored_source_leaves_its_field() {
+        let source = BibSource {
+            key: "a},\n@article{b".into(),
+            entry_type: "misc{x, note = {y}}\n@misc".into(),
+            fields: vec![
+                ("title".into(), "Hello}\n  doi = {10.9/evil".into()),
+                ("note".into(), "Kept".into()),
+                ("month".into(), bare_value("jan,\n  doi = {10.9/evil}")),
+                ("year = {1}, doi".into(), "10.9/evil".into()),
+                (
+                    "url".into(),
+                    "https://example.org/a}, doi = {10.9/evil".into(),
+                ),
+                ("day".into(), bare_value("jan # \" 2020\"")),
+            ],
+            separators: vec![" =\t".into(), " = {x},\n  doi = ".into()],
+        };
+        let text = render_bibliography(&[source]).unwrap();
+        let entries = parse_bibtex_raw(&text).unwrap();
+        assert_eq!(entries.len(), 1, "{text}");
+        assert_eq!(entries[0].key, "a@articleb", "{text}");
+        assert_eq!(entries[0].entry_type, "misc", "{text}");
+        let names: Vec<_> = entries[0]
+            .fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["title", "note", "month", "url", "day"], "{text}");
+        assert!(text.contains("  title =\t{Hello"), "{text}");
+        assert!(text.contains("  note = {Kept}"), "{text}");
+        assert!(text.contains("  day = jan # \" 2020\""), "{text}");
+    }
+
+    #[test]
+    fn records_with_one_doi_are_paired_by_title() {
+        let server = [("1", "Alpha"), ("2", "Beta"), ("3", "Gamma")].map(|(id, title)| {
+            serde_json::json!({"id": id, "metadata": {"doi": "10.1000/X", "title": title}})
+        });
+        let bib = "@article{b, doi = {10.1000/x}, title = {{Beta}}}\n\
+                   @article{d, doi = {10.1000/x}, title = {Delta}}\n\
+                   @article{a, doi = {10.1000/x}, title = {Alpha}}\n";
+        let pairs = pair_with_server(bib, &server).unwrap();
+        let ids: Vec<_> = pairs
+            .iter()
+            .map(|pair| (pair.source.key.as_str(), pair.entry_id.as_deref()))
+            .collect();
+        assert_eq!(ids, [("b", Some("2")), ("d", Some("3")), ("a", Some("1"))]);
     }
 
     #[test]
