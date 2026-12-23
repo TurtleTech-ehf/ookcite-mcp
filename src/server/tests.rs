@@ -2816,6 +2816,20 @@ fn enhanced_search_refuses_a_malformed_date_before_any_metered_call() {
 }
 
 #[test]
+fn enhanced_search_refuses_a_date_with_multibyte_characters() {
+    // 20 bytes each, as long as an instant, and byte 10 lies inside a character.
+    for text in ["2026-10-0\u{00e9}T12:00:00", "123456789\u{1F600}abcdefg"] {
+        assert_eq!(text.len(), 20);
+        assert!(!text.is_char_boundary(10));
+        let message = validate_enhanced_date("created_after", &Some(text.into())).unwrap();
+        assert!(
+            message.starts_with("CLIENT ERROR: created_after must be YYYY"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn enhanced_search_refuses_a_doi_prefix_that_is_not_a_prefix() {
     assert!(validate_doi_prefix(&None).is_none());
     assert!(validate_doi_prefix(&Some("".into())).is_none());

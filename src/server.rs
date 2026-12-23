@@ -5851,6 +5851,10 @@ pub(crate) fn validate_enhanced_date(name: &str, value: &Option<String>) -> Opti
 }
 
 fn is_valid_enhanced_date(text: &str) -> bool {
+    // Every accepted form is ASCII, and only then is a byte count a place to cut the text.
+    if !text.is_ascii() {
+        return false;
+    }
     let bytes = text.as_bytes();
     let all_digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
     let year_in_range = |slice: &[u8]| {
