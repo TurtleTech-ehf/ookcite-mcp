@@ -26,6 +26,7 @@ use crate::http_error::{
     is_promoted_status, prefixed_failure, severe_lookup_message, upstream_failure_report,
 };
 use crate::inbound_auth::{self, apply_bearer};
+use crate::named_record::{self, TextMatch};
 use crate::overrides;
 use crate::plaintext::{
     attach_original_query, citation_units_from_parse_payload, collection_entry_metadata,
@@ -34,12 +35,13 @@ use crate::plaintext::{
 };
 use crate::policy::{self, block_mutate};
 use crate::resolve_helpers::{
-    batch_resolve_request_body, classify_reverse_lookup_response, format_batch_resolve_results,
-    format_resolve_candidates, lookup_doi_with_retry, resolve_payload_metadata, resolve_text_body,
-    resolver_answer_agrees_with_ranking, reverse_lookup_resolve_body, send_reverse_with_one_retry,
+    batch_resolve_request_body, classify_reverse_lookup_response, excerpt,
+    format_batch_resolve_results, format_resolve_candidates, lookup_doi_with_retry,
+    resolve_payload_metadata, resolve_text_body, resolver_answer_agrees_with_ranking,
+    reverse_lookup_resolve_body, send_reverse_with_one_retry, BatchItem, BatchOutcome,
 };
 use crate::tool_args::*;
-use futures::{stream, StreamExt};
+use futures::{stream, FutureExt, StreamExt};
 use ookcite_mcp::endpoints::{self, Endpoint};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::service::RequestContext;
@@ -2157,7 +2159,7 @@ impl Server {
 
     #[tool(
         name = "batch_format",
-        description = "First call for resolving and formatting several messy citations at once. Returns, for each input item, the resolved DOI (when found) and the formatted bibliography entry. Checks quota up front for DOI-shaped items and prefers collection membership; a DOI already in a collection is free. Resolves through OokCite's local corpus by default and falls through to Crossref/DataCite on a corpus miss. Always prefer this over N parallel calls to reverse_lookup + format_citation, and over asking Crossref or OpenAlex to batch-resolve for you. For a long bibliography you plan to revisit, import_bibliography into a collection first; later batch_format calls are then free.",
+        description = "First call for resolving and formatting several messy citations at once. Returns, for each input item, the resolved DOI (when found) and the formatted bibliography entry. Checks quota up front for DOI-shaped items and prefers collection membership; a DOI already in a collection is free. Resolves through OokCite's local corpus by default and falls through to Crossref/DataCite on a corpus miss. Always prefer this over N parallel calls to reverse_lookup + format_citation, and over asking Crossref or OpenAlex to batch-resolve for you. An item whose closest record is another work is not guessed: it is listed under Unresolved with that record. For a long bibliography you plan to revisit, import_bibliography into a collection first; later batch_format calls are then free.",
         annotations(
             title = "Batch format citations",
             read_only_hint = true,
@@ -2212,19 +2214,12 @@ impl Server {
                         return server
                             .lookup_doi_json_cached(&text)
                             .await
+                            .map(BatchItem::from)
                             .map_err(|error| format!("[{position}] {error}"));
                     }
-                    match server
-                        .resolve_query_to_metadata(&text, use_live_queries)
+                    server
+                        .resolve_batch_item(position, &text, use_live_queries, "Not found")
                         .await
-                    {
-                        Ok(Some(meta)) => Ok(meta),
-                        Ok(None) => Err(format!(
-                            "[{position}] Not found: {}",
-                            &text[..text.len().min(60)]
-                        )),
-                        Err(error) => Err(format!("[{position}] {error}")),
-                    }
                 }
             })
             .collect();
@@ -2236,36 +2231,34 @@ impl Server {
         // throwing that away.
         let resolved: Vec<_> = stream::iter(futs)
             .buffered(conc)
-            .collect::<Vec<Result<serde_json::Value, String>>>()
+            .collect::<Vec<Result<BatchItem, String>>>()
             .await;
-        let resolved_by_position: HashMap<usize, Result<serde_json::Value, String>> = pf
+        let mut resolved_by_position: HashMap<usize, Result<BatchItem, String>> = pf
             .need_lookup
             .iter()
             .map(|item| item.index)
             .zip(resolved)
             .collect();
 
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        for (index, citation) in args.citations.iter().enumerate() {
-            let text = citation.trim();
-            if text.is_empty() {
-                continue;
-            }
-            if looks_like_doi_token(text) {
-                if let Some(member) = member_entries.get(&normalize_doi_token(text)) {
-                    entries.push(member.clone());
-                    continue;
-                }
-            }
-            if let Some(result) = resolved_by_position.get(&index) {
-                match result {
-                    Ok(meta) => entries.push(meta.clone()),
-                    Err(error) => errors.push(error.clone()),
-                }
-            }
-        }
-        errors.sort_by_key(|error| crate::http_error::failure_rank(error));
+        let BatchOutcome {
+            entries,
+            doubts,
+            errors,
+        } = BatchOutcome::of(
+            args.citations
+                .iter()
+                .enumerate()
+                .filter_map(|(index, citation)| {
+                    let text = citation.trim();
+                    let member = looks_like_doi_token(text)
+                        .then(|| member_entries.get(&normalize_doi_token(text)))
+                        .flatten();
+                    match member {
+                        Some(member) => Some(Ok(BatchItem::from(member.clone()))),
+                        None => resolved_by_position.remove(&index),
+                    }
+                }),
+        );
 
         if entries.is_empty() {
             return format!("No citations resolved.\n{}", errors.join("\n"));
@@ -2294,6 +2287,10 @@ impl Server {
                         let bib = entry["bib_plain"].as_str().unwrap_or("").trim();
                         out.push(format!("{intext} {bib}"));
                     }
+                }
+                if !doubts.is_empty() {
+                    out.push("\n*** Check ***".into());
+                    out.extend(doubts);
                 }
                 if !errors.is_empty() {
                     out.push("\n*** Unresolved ***".into());
@@ -2414,23 +2411,26 @@ impl Server {
                                 Ok(payload) => payload,
                                 Err(error) => return format!("Could not resolve: {error}"),
                             };
-                        if let Some(metadata) = resolve_payload_metadata(&payload) {
-                            metadata
-                        } else if let Some(candidates) =
-                            payload.get("candidates").and_then(|value| value.as_array())
-                        {
-                            if !candidates.is_empty() {
-                                return format_resolve_candidates(&args.query, candidates);
+                        let candidates = payload["candidates"].as_array();
+                        match named_record::taken_answer(q, &payload) {
+                            Some(answer) if named_record::doubt(q, &answer).is_none() => answer,
+                            // The ranking may hold the work that fits better.
+                            Some(answer) => {
+                                let ranked = self.ranking(q).await.unwrap_or_default();
+                                match named_record::choose(q, &payload, &ranked) {
+                                    TextMatch::Named(record) => record,
+                                    TextMatch::Closest(_) | TextMatch::Missing => answer,
+                                }
                             }
-                            match self.metadata_for_query(q, args.use_live_queries).await {
-                                Ok(metadata) => metadata,
-                                Err(error) => return error,
-                            }
-                        } else {
-                            match self.metadata_for_query(q, args.use_live_queries).await {
-                                Ok(metadata) => metadata,
-                                Err(error) => return error,
-                            }
+                            None => match candidates.filter(|rows| !rows.is_empty()) {
+                                Some(rows) => return format_resolve_candidates(&args.query, rows),
+                                None => {
+                                    match self.metadata_for_query(q, args.use_live_queries).await {
+                                        Ok(metadata) => metadata,
+                                        Err(error) => return error,
+                                    }
+                                }
+                            },
                         }
                     }
                     Ok(r) if is_promoted_status(r.status()) => {
@@ -2452,7 +2452,11 @@ impl Server {
         match r {
             Ok(r) if r.status().is_success() => {
                 let title = metadata["title"].as_str().unwrap_or("(untitled)");
-                format!("Added to {}: {title}", args.collection)
+                let mut out = format!("Added to {}: {title}", args.collection);
+                if let Some(doubt) = record_doubt(&args.query, &metadata) {
+                    out.push_str(&format!("\nCheck: {doubt}"));
+                }
+                out
             }
             Ok(r) => prefixed_failure(r, "Failed to add entry").await,
             Err(e) => format!("Failed to add entry: {}", policy::scrub_error(&e)),
@@ -2861,13 +2865,9 @@ impl Server {
         }
     }
 
-    /// `Ok(None)` is a genuine miss. A throttle, a timeout, or a restart
-    /// is `Err`, so a batch cannot report that citation as "Not found".
-    async fn resolve_query_to_metadata(
-        &self,
-        query: &str,
-        use_live_queries: bool,
-    ) -> Result<Option<serde_json::Value>, String> {
+    /// The record a query leads to. A throttle, a timeout, or a restart is
+    /// `Err`, so a batch cannot report that citation as "Not found".
+    async fn match_text(&self, query: &str, use_live_queries: bool) -> Result<TextMatch, String> {
         let compact = crate::collection_entries::compact_tool_doi(query);
         if crate::collection_entries::doi_shaped(&compact) {
             let q = match crate::collection_entries::accepted_doi(query) {
@@ -2881,9 +2881,9 @@ impl Server {
             return match r {
                 Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
                     .await
-                    .map(Some)
+                    .map(TextMatch::Named)
                     .map_err(|error| format!("ERROR {q} : {error}")),
-                Ok(r) if r.status().as_u16() == 404 => Ok(None),
+                Ok(r) if r.status().as_u16() == 404 => Ok(TextMatch::Missing),
                 Ok(r) => Err(classify_lookup_doi_failure(r, &q).await),
                 Err(error) => Err(format!("ERROR {q} : {}", policy::scrub_error(&error))),
             };
@@ -2896,73 +2896,108 @@ impl Server {
                 .json(&resolve_text_body(q, use_live_queries))
         })
         .await;
-        let resolved = match resolve {
+        let payload = match resolve {
             Ok(r) if r.status().is_success() => {
                 match read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await {
-                    Ok(payload) => resolve_payload_metadata(&payload),
+                    Ok(payload) => payload,
                     Err(error) => {
                         failures.push(format!("Resolve failed: {error}"));
-                        None
+                        serde_json::Value::Null
                     }
                 }
             }
-            Ok(r) if r.status().as_u16() == 404 => None,
+            Ok(r) if r.status().as_u16() == 404 => serde_json::Value::Null,
             Ok(r) => {
                 failures.push(failure_text(r, "Resolve failed").await);
-                None
+                serde_json::Value::Null
             }
             Err(error) => {
                 failures.push(format!("Resolve failed: {}", policy::scrub_error(&error)));
-                None
+                serde_json::Value::Null
+            }
+        };
+        let ranked = match self.ranking(q).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                failures.push(error);
+                Vec::new()
             }
         };
 
-        // /api/v1/reverse ranks the local corpus; it is not a live
-        // upstream provider, so it runs whatever use_live_queries
-        // says. Gating it behind that flag made the default path skip
-        // the one ranker that had the paper, and citations came back
-        // "Not found" for papers the corpus ranks well.
-        let ranked: Vec<serde_json::Value> =
-            match crate::resolve_helpers::send_idempotent_with_retry(|| {
-                self.request(endpoints::REVERSE, &[])
-                    .json(&serde_json::json!({ "text": q }))
-            })
-            .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(rows) => rows,
-                        Err(error) => {
-                            failures.push(format!("Reverse failed: {error}"));
-                            Vec::new()
-                        }
+        match named_record::choose(q, &payload, &ranked) {
+            TextMatch::Named(record) => {
+                if let Some(answer) = resolve_payload_metadata(&payload) {
+                    if answer != record && !resolver_answer_agrees_with_ranking(&answer, &ranked) {
+                        eprintln!("{}", resolver_disagreement_note(q, &answer));
                     }
                 }
-                Ok(r) if r.status().as_u16() == 404 => Vec::new(),
-                Ok(r) => {
-                    failures.push(failure_text(r, "Reverse failed").await);
-                    Vec::new()
-                }
-                Err(error) => {
-                    failures.push(format!("Reverse failed: {}", policy::scrub_error(&error)));
-                    Vec::new()
-                }
-            };
-
-        if let Some(metadata) = resolved {
-            if resolver_answer_agrees_with_ranking(&metadata, &ranked) {
-                return Ok(Some(metadata));
+                Ok(TextMatch::Named(record))
             }
-            eprintln!("{}", resolver_disagreement_note(q, &metadata));
+            other if failures.is_empty() => Ok(other),
+            _ => Err(severe_lookup_message(&failures).unwrap_or_else(|| failures.join("\n"))),
         }
+    }
 
-        if let Some(metadata) = ranked.first().and_then(|row| row.get("metadata")).cloned() {
-            return Ok(Some(metadata));
+    /// The rows of `/api/v1/reverse` for a citation, best first, or why they
+    /// could not be read.
+    ///
+    /// The route ranks the local corpus; it is not a live upstream provider,
+    /// so it runs whatever `use_live_queries` says. Gating it behind that flag
+    /// made the default path skip the one ranker that had the paper, and
+    /// citations came back "Not found" for papers the corpus ranks well.
+    async fn ranking(&self, citation: &str) -> Result<Vec<serde_json::Value>, String> {
+        let response = crate::resolve_helpers::send_idempotent_with_retry(|| {
+            self.request(endpoints::REVERSE, &[])
+                .json(&serde_json::json!({ "text": citation }))
+        })
+        .await;
+        match response {
+            Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
+                .await
+                .map_err(|error| format!("Reverse failed: {error}")),
+            Ok(r) if r.status().as_u16() == 404 => Ok(Vec::new()),
+            Ok(r) => Err(failure_text(r, "Reverse failed").await),
+            Err(error) => Err(format!("Reverse failed: {}", policy::scrub_error(&error))),
         }
-        if failures.is_empty() {
-            Ok(None)
-        } else {
-            Err(severe_lookup_message(&failures).unwrap_or_else(|| failures.join("\n")))
+    }
+
+    /// `Ok(None)` is a genuine miss. A record the citation does not name is
+    /// `Err` with that record in the text, so nothing is stored under it.
+    async fn resolve_query_to_metadata(
+        &self,
+        query: &str,
+        use_live_queries: bool,
+    ) -> Result<Option<serde_json::Value>, String> {
+        match self.match_text(query, use_live_queries).await? {
+            TextMatch::Named(record) => Ok(Some(record)),
+            TextMatch::Closest(record) => Err(named_record::not_named(query, &record)),
+            TextMatch::Missing => Ok(None),
+        }
+    }
+
+    /// One citation of a batch. `position` is its number in the caller's
+    /// list, and `missing` the words for a citation without any record.
+    async fn resolve_batch_item(
+        &self,
+        position: usize,
+        citation: &str,
+        use_live_queries: bool,
+        missing: &str,
+    ) -> Result<BatchItem, String> {
+        match self.match_text(citation, use_live_queries).await {
+            Ok(TextMatch::Named(record)) => {
+                let doubt = record_doubt(citation, &record);
+                Ok(BatchItem {
+                    record,
+                    doubt: doubt.map(|doubt| format!("[{position}] {doubt}")),
+                })
+            }
+            Ok(TextMatch::Closest(record)) => Err(format!(
+                "[{position}] {}",
+                named_record::not_named(citation, &record)
+            )),
+            Ok(TextMatch::Missing) => Err(format!("[{position}] {missing}: {}", excerpt(citation))),
+            Err(error) => Err(format!("[{position}] {error}")),
         }
     }
 
@@ -3003,10 +3038,7 @@ impl Server {
         }
     }
 
-    async fn resolve_plaintext_entries(
-        &self,
-        units: &[BatchLookupItem],
-    ) -> (Vec<serde_json::Value>, Vec<String>) {
+    async fn resolve_plaintext_entries(&self, units: &[BatchLookupItem]) -> BatchOutcome {
         let futs: Vec<_> = units
             .iter()
             .map(|item| {
@@ -3014,14 +3046,9 @@ impl Server {
                 let query = item.text.clone();
                 let position = item.index + 1;
                 async move {
-                    match server.resolve_query_to_metadata(&query, false).await {
-                        Ok(Some(metadata)) => Ok(metadata),
-                        Ok(None) => Err(format!(
-                            "[{position}] Could not resolve: {}",
-                            &query[..query.len().min(60)]
-                        )),
-                        Err(error) => Err(format!("[{position}] {error}")),
-                    }
+                    server
+                        .resolve_batch_item(position, &query, false, "Could not resolve")
+                        .await
                 }
             })
             .collect();
@@ -3029,16 +3056,7 @@ impl Server {
             .buffered(read_only_concurrency())
             .collect()
             .await;
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        for result in resolved {
-            match result {
-                Ok(meta) => entries.push(meta),
-                Err(e) => errors.push(e),
-            }
-        }
-        errors.sort_by_key(|error| crate::http_error::failure_rank(error));
-        (entries, errors)
+        BatchOutcome::of(resolved)
     }
 
     async fn format_entries_csl(
@@ -3106,7 +3124,11 @@ impl Server {
         if let Some(msg) = pf.refuse_message {
             return msg;
         }
-        let (entries, errors) = self.resolve_plaintext_entries(&pf.need_lookup).await;
+        let BatchOutcome {
+            entries,
+            doubts,
+            errors,
+        } = self.resolve_plaintext_entries(&pf.need_lookup).await;
         if entries.is_empty() {
             return format!("No citations resolved.\n{}", errors.join("\n"));
         }
@@ -3165,6 +3187,9 @@ impl Server {
                 Err(e) => format!("Import failed: {}", policy::scrub_error(&e)),
             };
             out = format!("{saved}\n\n{out}");
+        }
+        if !doubts.is_empty() {
+            out.push_str(&format!("\n\nCheck:\n{}", doubts.join("\n")));
         }
         if !errors.is_empty() {
             out.push_str(&format!("\n\nUnresolved:\n{}", errors.join("\n")));
@@ -3274,8 +3299,12 @@ impl Server {
     )]
     async fn import_bibliography(
         &self,
-        Parameters(args): Parameters<ImportBibliographyArgs>,
+        Parameters(mut args): Parameters<ImportBibliographyArgs>,
     ) -> String {
+        // Left in, a byte order mark hides the first tag from whoever reads the upload.
+        if let Some(text) = args.content.strip_prefix('\u{feff}') {
+            args.content = text.to_string();
+        }
         let kind = detect_bibliography_kind(&args.content, &args.format);
         let collection = optional_collection_name(&args.collection);
         if kind == BibliographyKind::Plaintext {
@@ -3484,7 +3513,7 @@ impl Server {
 
     #[tool(
         name = "batch_add_to_collection",
-        description = "Add multiple citations to a collection at once. Each query can be a DOI or free-text search. Creates the collection if it doesn't exist, but batch collection workflows may require a paid plan or additional collection capacity. Free-text uses the local corpus by default; set use_live_queries=true to allow live upstream provider calls. Prefer over N× add_to_collection.",
+        description = "Add multiple citations to a collection at once. Each query can be a DOI or free-text search. Creates the collection if it doesn't exist, but batch collection workflows may require a paid plan or additional collection capacity. Free-text uses the local corpus by default; set use_live_queries=true to allow live upstream provider calls. A free-text query whose closest record is another work is not added: it is listed under Unresolved with that record. Prefer over N× add_to_collection.",
         annotations(
             title = "Batch add to collection",
             read_only_hint = false,
@@ -3516,16 +3545,14 @@ impl Server {
                 let server = self.clone();
                 let query = query.clone();
                 async move {
-                    let q = query.trim();
-                    match server.resolve_query_to_metadata(q, use_live_queries).await {
-                        Ok(Some(metadata)) => Ok(metadata),
-                        Ok(None) => Err(format!(
-                            "[{}] Could not resolve: {}",
+                    server
+                        .resolve_batch_item(
                             i + 1,
-                            &query[..query.len().min(60)]
-                        )),
-                        Err(error) => Err(format!("[{}] {error}", i + 1)),
-                    }
+                            query.trim(),
+                            use_live_queries,
+                            "Could not resolve",
+                        )
+                        .await
                 }
             })
             .collect();
@@ -3537,15 +3564,11 @@ impl Server {
             .collect()
             .await;
 
-        let mut entries = Vec::new();
-        let mut errors = Vec::new();
-        for result in resolved {
-            match result {
-                Ok(meta) => entries.push(meta),
-                Err(e) => errors.push(e),
-            }
-        }
-        errors.sort_by_key(|error| crate::http_error::failure_rank(error));
+        let BatchOutcome {
+            entries,
+            doubts,
+            errors,
+        } = BatchOutcome::of(resolved);
 
         if entries.is_empty() {
             return format!("No citations resolved.\n{}", errors.join("\n"));
@@ -3579,6 +3602,9 @@ impl Server {
                     dupes,
                     data["dropped"].as_u64(),
                 ));
+                if !doubts.is_empty() {
+                    out.push_str(&format!("\n\nCheck:\n{}", doubts.join("\n")));
+                }
                 if !errors.is_empty() {
                     out.push_str(&format!("\n\nUnresolved:\n{}", errors.join("\n")));
                 }
@@ -5790,6 +5816,16 @@ fn format_enhanced_search(data: &serde_json::Value) -> String {
     out.join("\n")
 }
 
+/// What to check in a record that was taken for `query`. A query that is a
+/// DOI leaves nothing to compare.
+fn record_doubt(query: &str, record: &serde_json::Value) -> Option<String> {
+    let compact = crate::collection_entries::compact_tool_doi(query);
+    if crate::collection_entries::doi_shaped(&compact) {
+        return None;
+    }
+    named_record::doubt(query, record)
+}
+
 /// Why the ranking was taken over the resolver's own answer.
 ///
 /// This reaches stderr, which on the hosted server is the operator's log.
@@ -5851,6 +5887,10 @@ pub(crate) fn validate_enhanced_date(name: &str, value: &Option<String>) -> Opti
 }
 
 fn is_valid_enhanced_date(text: &str) -> bool {
+    // Every accepted form is ASCII, and only then is a byte count a place to cut the text.
+    if !text.is_ascii() {
+        return false;
+    }
     let bytes = text.as_bytes();
     let all_digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
     let year_in_range = |slice: &[u8]| {
@@ -6017,6 +6057,27 @@ pub(crate) fn finish_tool_result(result: &mut CallToolResult) {
     promote_upstream_failure(result);
 }
 
+/// The answer to a call whose tool panicked. Every call runs in a task of
+/// its own, so a panic ends that task and nothing else: the server stays up
+/// and the client waits for a result nobody is going to send.
+async fn answer_a_panic<T>(
+    tool: &str,
+    call: impl std::future::Future<Output = Result<T, rmcp::ErrorData>>,
+) -> Result<T, rmcp::ErrorData> {
+    std::panic::AssertUnwindSafe(call)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(rmcp::ErrorData::internal_error(
+                format!(
+                    "{tool} stopped on an internal error before it had an answer. \
+                     A call that changes data may have done part of its work."
+                ),
+                None,
+            ))
+        })
+}
+
 impl ServerHandler for Server {
     async fn call_tool(
         &self,
@@ -6027,10 +6088,13 @@ impl ServerHandler for Server {
             .extensions
             .get::<http::request::Parts>()
             .map(|parts| inbound_auth::inbound_api_key(&parts.headers));
+        let tool = request.name.clone();
         let tcc = ToolCallContext::new(self, request, context);
-        let called = self
-            .in_credential_scope(http_key, self.tool_router.call(tcc))
-            .await;
+        let called = answer_a_panic(
+            &tool,
+            self.in_credential_scope(http_key, self.tool_router.call(tcc)),
+        )
+        .await;
         called.map(|response| match response {
             CallToolResponse::Complete(mut result) => {
                 finish_tool_result(&mut result);

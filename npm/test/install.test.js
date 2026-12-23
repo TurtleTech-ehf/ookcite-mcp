@@ -15,8 +15,10 @@ const {
   downloadAndVerify,
   tryBinstall,
   tryCargoInstall,
+  install,
   MAX_REDIRECTS,
 } = require("../scripts/install.js");
+const { version: VERSION } = require("../package.json");
 
 const RELEASE = "https://github.com/TurtleTech-ehf/ookcite-mcp/releases/download/v0.6.5/a.tar.gz";
 
@@ -75,34 +77,56 @@ test("requiring the installer does not run it", () => {
   assert.strictEqual(child.trim(), "");
 });
 
-test("the cargo fallbacks never hand the install path to a shell", { skip: process.platform === "win32" }, async () => {
+// Puts a `cargo` first on the PATH that notes where it runs and with which
+// arguments, one per line, and succeeds. Returns the lines of every call.
+async function withFakeCargo(run) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ookcite-install-"));
   const fakeBin = path.join(dir, "bin");
   fs.mkdirSync(fakeBin);
-  const argvLog = path.join(dir, "argv");
+  const log = path.join(dir, "calls");
   fs.writeFileSync(
     path.join(fakeBin, "cargo"),
-    `#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(argvLog)}\n`
+    `#!/bin/sh\n{ pwd; printf '%s\\n' "$@"; } >> ${JSON.stringify(log)}\n`
   );
   fs.chmodSync(path.join(fakeBin, "cargo"), 0o755);
-
-  // npm puts the package wherever the user's directory layout says, and that
-  // path is not ours to trust once it reaches a command line.
-  const marker = path.join(dir, "executed");
-  const target = path.join(dir, `pkg$(touch ${marker})`);
 
   const savedPath = process.env.PATH;
   process.env.PATH = `${fakeBin}${path.delimiter}${savedPath}`;
   try {
-    assert.strictEqual(await tryBinstall(target), true);
-    assert.strictEqual(await tryCargoInstall(target), true);
+    const result = await run(dir);
+    return { result, calls: fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n") : [] };
   } finally {
     process.env.PATH = savedPath;
+    fs.rmSync(dir, { recursive: true });
   }
+}
 
-  assert.ok(!fs.existsSync(marker), "the install path was evaluated by a shell");
-  const argv = fs.readFileSync(argvLog, "utf8").split("\n");
-  assert.ok(argv.includes(target), "the install path did not survive as one argument");
+const NO_SH = { skip: process.platform === "win32" };
+
+test("the cargo fallbacks never hand the install path to a shell", NO_SH, async () => {
+  // npm puts the package wherever the user's directory layout says, and that
+  // path is not ours to trust once it reaches a command line.
+  const { result, calls } = await withFakeCargo((dir) => {
+    const marker = path.join(dir, "executed");
+    const target = path.join(dir, `pkg$(touch ${marker})`);
+    assert.strictEqual(tryBinstall(target), true);
+    assert.strictEqual(tryCargoInstall(target), true);
+    return { target, evaluated: fs.existsSync(marker) };
+  });
+  assert.ok(!result.evaluated, "the install path was evaluated by a shell");
+  assert.ok(calls.includes(result.target), "the install path did not survive as one argument");
+});
+
+test("the cargo fallbacks install this version, outside the project npm runs in", NO_SH, async () => {
+  const { calls } = await withFakeCargo((dir) => {
+    tryBinstall(path.join(dir, "pkg", "bin"));
+    tryCargoInstall(path.join(dir, "pkg", "bin"));
+  });
+  const home = fs.realpathSync(os.homedir());
+  const crate = `ookcite-mcp@${VERSION}`;
+  assert.deepStrictEqual(calls.slice(0, 3), [home, "binstall", crate]);
+  const second = calls.indexOf("install") - 1;
+  assert.deepStrictEqual(calls.slice(second, second + 4), [home, "install", crate, "--locked"]);
 });
 
 // Answers every https.get from `respond(url)` without opening a socket, and
@@ -184,4 +208,26 @@ test("the download path gives up on a redirect loop", { timeout: 5000 }, async (
   assert.match(String(error), /Too many redirects/);
   // The archive and its checksum each get the first request plus the bound.
   assert.ok(requested.length <= 2 * (MAX_REDIRECTS + 1), `${requested.length} requests`);
+});
+
+test("an archive that fails its checksum ends the installation", NO_SH, async () => {
+  const wrong = `${"0".repeat(64)}  ${ASSET}\n`;
+  for (const [sum, reason] of [[[200, {}, wrong], /mismatch/i], ["error", /unverified/]]) {
+    const { result, calls } = await withFakeCargo((dir) =>
+      withStubbedGet(
+        (url) => (url.endsWith(".sha256") ? sum : [200, {}, ARCHIVE]),
+        () => install(path.join(dir, "pkg", "bin"))
+      )
+    );
+    assert.match(String(result.error), reason);
+    assert.deepStrictEqual(calls, [], "cargo was asked for the same archive");
+  }
+});
+
+test("an archive that cannot be downloaded leaves cargo to install it", NO_SH, async () => {
+  const { result, calls } = await withFakeCargo((dir) =>
+    withStubbedGet(() => [404, {}, ""], () => install(path.join(dir, "pkg", "bin")))
+  );
+  assert.strictEqual(result.result, true);
+  assert.ok(calls.includes("binstall"));
 });

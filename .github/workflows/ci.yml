@@ -58,6 +58,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  # The npm package downloads and unpacks a release archive when it is installed
+  npm-installer:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Test the installer
+        working-directory: npm
+        run: npm test
+
   # Verify the crate builds on all release targets (quick smoke test)
   build-check:
     strategy:

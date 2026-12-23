@@ -1,5 +1,6 @@
 const https = require("https");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const crypto = require("crypto");
@@ -77,6 +78,9 @@ function fetch(urlStr, redirectsLeft = MAX_REDIRECTS) {
   });
 }
 
+// The archive arrived and is not known to be the published one.
+class UnverifiedArchiveError extends Error {}
+
 // A checksum that did not arrive is not a checksum that passed. Treating it
 // as one means failing a single request is enough to skip verification.
 function verifyChecksum(asset, archive, checksumFile) {
@@ -84,13 +88,15 @@ function verifyChecksum(asset, archive, checksumFile) {
     ? checksumFile.toString("utf8").trim().split(/\s+/)[0].toLowerCase()
     : "";
   if (!/^[0-9a-f]{64}$/.test(published)) {
-    throw new Error(
+    throw new UnverifiedArchiveError(
       `No readable SHA-256 published for ${asset}; refusing to install an unverified binary.`
     );
   }
   const actual = crypto.createHash("sha256").update(archive).digest("hex");
   if (actual !== published) {
-    throw new Error(`Checksum mismatch for ${asset}: expected ${published}, got ${actual}`);
+    throw new UnverifiedArchiveError(
+      `Checksum mismatch for ${asset}: expected ${published}, got ${actual}`
+    );
   }
   return published;
 }
@@ -112,7 +118,7 @@ async function downloadAndVerify(asset) {
   return archive;
 }
 
-function extractTarGz(buffer) {
+function extractTarGz(buffer, binDir) {
   const decompressed = zlib.gunzipSync(buffer);
   // Minimal tar extraction: find the binary file in the archive
   let offset = 0;
@@ -128,7 +134,7 @@ function extractTarGz(buffer) {
 
     if (name === "ookcite-mcp" || name.endsWith("/ookcite-mcp")) {
       const data = decompressed.subarray(dataStart, dataEnd);
-      const outPath = path.join(BIN_DIR, "ookcite-mcp");
+      const outPath = path.join(binDir, "ookcite-mcp");
       fs.writeFileSync(outPath, data);
       fs.chmodSync(outPath, 0o755);
       return true;
@@ -140,7 +146,7 @@ function extractTarGz(buffer) {
   return false;
 }
 
-function extractZip(buffer) {
+function extractZip(buffer, binDir) {
   // Minimal zip extraction: find end-of-central-directory, then local file headers
   // For simplicity, search for the binary name in local file headers
   const binaryName = "ookcite-mcp.exe";
@@ -167,7 +173,7 @@ function extractZip(buffer) {
           continue;
         }
 
-        const outPath = path.join(BIN_DIR, binaryName);
+        const outPath = path.join(binDir, binaryName);
         fs.writeFileSync(outPath, data);
         return true;
       }
@@ -176,41 +182,46 @@ function extractZip(buffer) {
   return false;
 }
 
+// cargo and rustup read settings from the directory they start in and from
+// those above it. npm starts this script inside somebody's project, whose
+// toolchain and registry settings are not meant for this program.
+//
 // The install path comes from wherever npm placed the package, so it must
 // reach cargo as one argument rather than as text a shell gets to read.
-function tryBinstall(binDir = BIN_DIR) {
+function tryCargo(args) {
   try {
-    execFileSync("cargo", ["binstall", "ookcite-mcp", "--no-confirm", "--install-path", binDir], {
-      stdio: "inherit",
-    });
+    execFileSync("cargo", args, { stdio: "inherit", cwd: os.homedir() });
     return true;
   } catch {
     return false;
   }
+}
+
+function tryBinstall(binDir = BIN_DIR) {
+  return tryCargo(["binstall", `ookcite-mcp@${VERSION}`, "--no-confirm", "--install-path", binDir]);
 }
 
 function tryCargoInstall(binDir = BIN_DIR) {
-  try {
-    execFileSync("cargo", ["install", "ookcite-mcp", "--root", path.join(binDir, "..")], {
-      stdio: "inherit",
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return tryCargo([
+    "install",
+    `ookcite-mcp@${VERSION}`,
+    "--locked",
+    "--root",
+    path.join(binDir, ".."),
+  ]);
 }
 
-async function main() {
+async function install(binDir = BIN_DIR) {
   const ext = process.platform === "win32" ? ".exe" : "";
-  const binaryPath = path.join(BIN_DIR, `ookcite-mcp${ext}`);
+  const binaryPath = path.join(binDir, `ookcite-mcp${ext}`);
 
   // Skip if binary already exists (e.g. local development)
   if (fs.existsSync(binaryPath)) {
     console.log("ookcite-mcp binary already present, skipping download.");
-    return;
+    return true;
   }
 
-  fs.mkdirSync(BIN_DIR, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
 
   // Try GitHub release download first
   try {
@@ -219,38 +230,49 @@ async function main() {
 
     let extracted;
     if (asset.endsWith(".tar.gz")) {
-      extracted = extractTarGz(archive);
+      extracted = extractTarGz(archive, binDir);
     } else {
-      extracted = extractZip(archive);
+      extracted = extractZip(archive, binDir);
     }
 
     if (extracted) {
       console.log("ookcite-mcp installed successfully.");
-      return;
+      return true;
     }
     console.warn("Could not extract binary from archive.");
   } catch (e) {
+    // cargo binstall would fetch the same archive and check nothing.
+    if (e instanceof UnverifiedArchiveError) throw e;
     console.warn(`Download failed: ${e.message}`);
   }
 
   // Fallback: cargo binstall
   console.log("Trying cargo binstall...");
-  if (tryBinstall()) {
+  if (tryBinstall(binDir)) {
     console.log("ookcite-mcp installed via cargo binstall.");
-    return;
+    return true;
   }
 
   // Fallback: cargo install
   console.log("Trying cargo install (this may take a few minutes)...");
-  if (tryCargoInstall()) {
+  if (tryCargoInstall(binDir)) {
     console.log("ookcite-mcp installed via cargo install.");
-    return;
+    return true;
   }
+  return false;
+}
 
+async function main() {
+  try {
+    if (await install()) return;
+    console.error("\nFailed to install ookcite-mcp.");
+  } catch (e) {
+    console.error(`\n${e.message}\nNothing was installed. A second attempt helps when the download was cut short.`);
+  }
   console.error(
-    "\nFailed to install ookcite-mcp. Install manually:\n" +
-    "  cargo binstall ookcite-mcp\n" +
-    "  # or download from https://github.com/TurtleTech-ehf/ookcite-mcp/releases"
+    "Install manually:\n" +
+    `  cargo binstall ookcite-mcp@${VERSION}\n` +
+    `  # or download from https://github.com/TurtleTech-ehf/ookcite-mcp/releases/tag/v${VERSION}`
   );
   process.exit(1);
 }
@@ -265,5 +287,6 @@ module.exports = {
   downloadAndVerify,
   tryBinstall,
   tryCargoInstall,
+  install,
   MAX_REDIRECTS,
 };

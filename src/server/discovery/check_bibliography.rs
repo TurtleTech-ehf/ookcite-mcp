@@ -25,6 +25,7 @@ use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
     FREE_DAILY_LOOKUPS,
 };
+use crate::named_record::TextMatch;
 use crate::server::Server;
 
 /// A title found for an entry with no DOI must agree this closely with the
@@ -906,12 +907,11 @@ impl Server {
         if words(title).len() < 3 {
             return Found::Missing("the title is too short to search with");
         }
-        match self
-            .resolve_query_to_metadata(&resolution_query(entry), false)
-            .await
-        {
-            Ok(Some(answer)) => accept_title_match(entry, &answer),
-            Ok(None) => Found::Missing("no record matches the title"),
+        match self.match_text(&resolution_query(entry), false).await {
+            Ok(TextMatch::Named(answer) | TextMatch::Closest(answer)) => {
+                accept_title_match(entry, &answer)
+            }
+            Ok(TextMatch::Missing) => Found::Missing("no record matches the title"),
             Err(error) => Found::Failed(first_line(&error)),
         }
     }
@@ -2201,6 +2201,51 @@ mod tests {
             .filter(|request| request.url.path().starts_with("/api/v1/"))
             .count();
         assert_eq!(ookcite_calls, TITLE_LOOKUP_COST);
+    }
+
+    /// The resolver answered with the preprint, whose year the entry does not
+    /// give, and the article in the ranking was not looked at.
+    #[tokio::test]
+    async fn an_entry_without_a_doi_gets_the_version_of_its_year() {
+        let _key = EnvGuard::unset("OOKCITE_API_KEY");
+        let mock = MockServer::start().await;
+        let version = |doi: &str, year: i64| {
+            json!({
+                "doi": doi,
+                "title": "Fast crystallisation of sheared colloidal suspensions",
+                "date": {"year": year},
+                "authors": [{"family": "Smith"}]
+            })
+        };
+        let preprint = version("10.5555/preprint.2017", 2017);
+        let article = version("10.5555/found.2018", 2018);
+        for (route, answer) in [
+            ("/api/v1/resolve", json!({"paper": preprint})),
+            (
+                "/api/v1/reverse",
+                json!([{"metadata": preprint}, {"metadata": article}]),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&mock)
+                .await;
+        }
+        mount_doi(
+            &mock,
+            "10.5555/found.2018",
+            Some(json!({"DOI": "10.5555/found.2018", "type": "journal-article"})),
+            None,
+        )
+        .await;
+        let bib = "@article{n, title={Fast crystallisation of sheared colloidal suspensions}, author={Smith, Jo}, year={2018}}";
+
+        let text = server(&mock)
+            .check_bibliography(Parameters(args(bib)))
+            .await;
+
+        assert!(text.contains("[n] OK doi:10.5555/found.2018"), "{text}");
     }
 
     #[tokio::test]
