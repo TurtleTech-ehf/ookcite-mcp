@@ -369,19 +369,18 @@ fn is_operation_failure_prefix(head: &str) -> bool {
         && head.chars().all(|ch| ch.is_ascii_alphabetic() || ch == ' ')
 }
 
+/// Text from a record or a reply on one line. Tool answers are read line by
+/// line, here for a failed call and by the caller for a verdict, so a line
+/// break inside a title would start a line that this server did not write.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn citation_label(raw: &str) -> String {
-    let flat: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
-    let shown: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    let shown: String = shown.chars().take(80).collect();
+    let shown: String = one_line(raw).chars().take(80).collect();
     if shown.is_empty() {
         "invalid".into()
     } else {

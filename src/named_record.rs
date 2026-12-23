@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::bib_export::clean_text;
 use crate::bibliographic::{decode_latex_accents, folded_words, is_combining_mark};
+use crate::http_error::one_line;
 use crate::resolve_helpers::{
     excerpt, metadata_doi, resolve_payload_metadata, resolver_answer_agrees_with_ranking,
 };
@@ -261,15 +262,6 @@ pub fn describe(record: &Value) -> String {
         line.push_str(&format!(" doi:{}", one_line(&doi)));
     }
     line
-}
-
-/// Record text on one line. A line break in a title would start a line of
-/// its own in the answer.
-fn one_line(text: &str) -> String {
-    text.split(|ch: char| ch.is_whitespace() || ch.is_control())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn text_of(record: &Value, field: &str) -> String {

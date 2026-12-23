@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::bibliographic::{claim_verdict, ClaimStatus};
 use crate::collection_entries::{doi_segments_safe, looks_like_doi_token, normalize_doi_token};
+use crate::http_error::one_line;
 use crate::tool_args::BibliographicClaim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +107,7 @@ impl PublisherNotice {
         let tag = if self.source.is_empty() {
             String::new()
         } else {
-            format!(" [source: {}]", self.source)
+            format!(" [source: {}]", one_line(&self.source))
         };
         if self.from_title {
             let base = match self.kind {
@@ -123,7 +124,7 @@ impl PublisherNotice {
             NoticeKind::Concern => "expression of concern",
             NoticeKind::Correction => "correction",
         };
-        match (self.doi.as_deref(), self.date.as_deref()) {
+        match (self.doi.as_deref(), self.date.as_deref().map(one_line)) {
             (None, None) => format!("{verb} recorded by the publisher{tag}"),
             (Some(doi), None) => format!("{verb} doi:{doi}{tag}"),
             (None, Some(date)) => format!("{verb} on {date}{tag}"),
@@ -1147,7 +1148,7 @@ fn title_mark(title: &str) -> Option<NoticeKind> {
     }
 }
 
-fn date_from(value: &Value) -> Option<String> {
+pub(crate) fn date_from(value: &Value) -> Option<String> {
     if let Some(text) = value.as_str() {
         let text = text.trim();
         if !text.is_empty() {

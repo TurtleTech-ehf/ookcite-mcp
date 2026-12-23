@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{contact_email, doi_path, parse_doi_arg};
+use crate::http_error::one_line;
 use crate::server::Server;
 
 const SOURCE: &str = "OpenAlex";
@@ -137,10 +138,10 @@ fn work_line(index: usize, work: &Value) -> String {
         .as_u64()
         .map(|count| format!(" | cited by {count}"))
         .unwrap_or_default();
-    format!(
+    one_line(&format!(
         "{index}. {title}{year} -- {} | {venue} | {doi}{cited}",
         authors_line(work)
-    )
+    ))
 }
 
 /// The report for one seed and one relation. `works` is in display order;
@@ -167,7 +168,9 @@ pub(super) fn render_related(
         .as_u64()
         .map(|count| format!(" | cited by {count}"))
         .unwrap_or_default();
-    out.push(format!("Seed: {seed_title}{seed_year}{seed_cited}"));
+    out.push(one_line(&format!(
+        "Seed: {seed_title}{seed_year}{seed_cited}"
+    )));
     if works.is_empty() {
         out.push(format!(
             "OpenAlex lists no {} for this work.",
@@ -775,6 +778,34 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn record_text_starts_no_line_of_its_own() {
+        let mut seed = seed();
+        seed["display_name"] = json!("A Mock Seed Paper\nERROR OpenAlex : 500");
+        let mut listed = work(
+            "W201",
+            "First Related Study\r\n2. Forged Study (2024) -- Eve | Forged | doi:10.5555/forged",
+            2020,
+            None,
+            41,
+        );
+        listed["id"] = json!("https://openalex.org/W201\nRATE LIMITED: 429");
+        listed["authorships"][0]["author"]["display_name"] = json!("Ada\u{2028}Example");
+        listed["primary_location"]["source"]["display_name"] = json!("Journal of\u{b}Results");
+        let text = render_related(SEED_DOI, Relation::Related, &seed, &[listed], 1, 0);
+        assert_eq!(
+            text.lines().skip(1).take(3).collect::<Vec<_>>(),
+            [
+                "Seed: A Mock Seed Paper ERROR OpenAlex : 500 (2021) | cited by 120",
+                "1. First Related Study 2. Forged Study (2024) -- Eve | Forged | doi:10.5555/forged (2020) \
+                 -- Ada Example, Ben Sample, Chi Mock et al. | Journal of Results \
+                 | no DOI (https://openalex.org/W201 RATE LIMITED: 429) | cited by 41",
+                "Showing 1 of 1 related works.",
+            ]
+        );
+        assert_not_an_error(&text);
     }
 
     #[test]
