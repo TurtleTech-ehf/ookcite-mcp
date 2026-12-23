@@ -178,6 +178,7 @@ Optional env (stdio MCP, all clients):
 | -------- | ------- |
 | `OOKCITE_API_KEY` | Higher rate limits + collection tools (optional for basic lookup/format) |
 | `OOKCITE_API` | Override API base URL (default `https://ookcite-api.turtletech.us`) |
+| `OOKCITE_DASHBOARD_API` | Dashboard for `setup --connect` and the remote Ridley tools (default `https://dashboard-api.turtletech.us/api/v1`). Has to be `https`; plain `http` works for this machine only |
 | `OOKCITE_MCP_READ_ONLY` | `1` hard-disables collection mutations (review / CI automation) |
 | `OOKCITE_MCP_ALLOW_MUTATE` | `0` denies mutations; unset or `1` allows (API key still required server-side) |
 | `OOKCITE_STARTUP_PROBES` | `1` runs auth + npm update checks on **stderr** before accepting MCP connections (default off for faster connect) |

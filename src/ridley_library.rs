@@ -14,9 +14,8 @@ use serde::Deserialize;
 use crate::inbound_auth::{self, apply_bearer};
 use crate::policy::block_mutate;
 use crate::server::Server;
-use ookcite_mcp::endpoints;
+use ookcite_mcp::{connect, endpoints};
 
-const DEFAULT_DASHBOARD_API: &str = "https://dashboard-api.turtletech.us/api/v1";
 /// The head of every `list_libraries` failure, so the tool error keeps the
 /// HTTP status.
 const LIST_LIBRARIES_FAILED: &str = "List libraries failed";
@@ -363,16 +362,13 @@ impl Server {
 }
 
 impl Server {
-    fn dashboard_base() -> String {
+    /// Every dashboard request carries the caller's bearer to this address.
+    fn dashboard_base() -> Result<String, String> {
         #[cfg(test)]
         if let Ok(base) = TEST_DASHBOARD_API.try_with(Clone::clone) {
-            return base;
+            return connect::dashboard_base(Some(&base));
         }
-        std::env::var("OOKCITE_DASHBOARD_API")
-            .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_DASHBOARD_API.into())
+        connect::dashboard_base(std::env::var("OOKCITE_DASHBOARD_API").ok().as_deref())
     }
 
     fn dashboard_request(
@@ -380,7 +376,9 @@ impl Server {
         method: &str,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let url = format!("{}{}", Self::dashboard_base(), path);
+        let base = Self::dashboard_base()
+            .map_err(|error| format!("Failed to build Ridley dashboard request: {error}."))?;
+        let url = format!("{base}{path}");
         let request = match method {
             "GET" => self.http.get(url),
             "POST" => self.http.post(url),
@@ -1359,6 +1357,29 @@ mod tests {
         let structured = tool.structured_content.as_ref().expect("structured report");
         assert_eq!(structured["kind"], "operation_failed");
         assert!(structured["http_status"].is_null());
+    }
+
+    #[tokio::test]
+    async fn the_bearer_is_not_sent_to_an_unprotected_dashboard() {
+        let server = Server::new();
+        let result = authenticated(
+            "http://10.0.0.5:8080/api/v1".into(),
+            server.remote_search_library(&SearchLibraryArgs {
+                library: "Lab".into(),
+                query: "transformer".into(),
+                title: None,
+                author: None,
+                tag: None,
+                full_text: false,
+            }),
+        )
+        .await;
+        assert!(
+            result.starts_with(
+                "Failed to build Ridley dashboard request: OOKCITE_DASHBOARD_API has to be an https"
+            ),
+            "{result}"
+        );
     }
 
     #[tokio::test]

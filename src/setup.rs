@@ -1,7 +1,7 @@
 use ookcite_mcp::connect::{
-    finalize_installation, generate_pkce, open_browser_or_device, poll_device_until_authorized,
-    random_journey_id, random_token, ConnectMode, DashboardClient, LoopbackListener,
-    StartBrowserRequest, StartDeviceRequest, SystemBrowser,
+    dashboard_base, finalize_installation, generate_pkce, open_browser_or_device,
+    poll_device_until_authorized, random_journey_id, random_token, ConnectMode, DashboardClient,
+    LoopbackListener, StartBrowserRequest, StartDeviceRequest, SystemBrowser,
 };
 use ookcite_mcp::credentials::{
     CredentialReference, CredentialSink, PlatformCredentialSink, ProtectedFileSink,
@@ -346,11 +346,8 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
 }
 
 async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
-    let dashboard_api = std::env::var("OOKCITE_DASHBOARD_API")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "https://dashboard-api.turtletech.us/api/v1".into());
+    let configured = std::env::var("OOKCITE_DASHBOARD_API").ok();
+    let dashboard_api = dashboard_base(configured.as_deref()).map_err(anyhow::Error::msg)?;
     let dashboard = DashboardClient::new(dashboard_api);
     let (exchange, journey_id) =
         exchange_connected_credential(&dashboard, options.device_only).await?;

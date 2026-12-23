@@ -273,18 +273,77 @@ pub struct Readiness {
     pub lookups_limit: u64,
 }
 
+/// The dashboard that issues keys, unless `OOKCITE_DASHBOARD_API` names
+/// another one.
+pub const DASHBOARD_API: &str = "https://dashboard-api.turtletech.us/api/v1";
+
+/// The dashboard address to use: `configured` when it is set, otherwise
+/// [`DASHBOARD_API`].
+///
+/// Sign-in codes and keys are sent there, so it has to be an `https` address.
+/// Plain `http` is accepted for this machine only.
+pub fn dashboard_base(configured: Option<&str>) -> Result<String, String> {
+    let address = configured.unwrap_or_default().trim().trim_end_matches('/');
+    if address.is_empty() {
+        return Ok(DASHBOARD_API.into());
+    }
+    let accepted = url::Url::parse(address).is_ok_and(|url| {
+        let private = url.scheme() == "https" || (url.scheme() == "http" && is_this_machine(&url));
+        private
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if !accepted {
+        return Err(
+            "OOKCITE_DASHBOARD_API has to be an https address without a user name or a query \
+             (http is accepted for this machine only)"
+                .into(),
+        );
+    }
+    Ok(address.into())
+}
+
+fn is_this_machine(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
+}
+
+/// Client for requests that carry a sign-in code, its verifier or a key. They
+/// go to the configured address and to no other: a redirect is not followed.
+/// `None` when the TLS setup fails.
+fn direct_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .ok()
+}
+
 #[derive(Clone)]
 pub struct DashboardClient {
     base_url: String,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
 }
 
 impl DashboardClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            client: reqwest::Client::new(),
+            client: direct_client(),
         }
+    }
+
+    fn post(&self, path: &str) -> Result<reqwest::RequestBuilder, ConnectError> {
+        let client = self.client.as_ref().ok_or(ConnectError::Unavailable)?;
+        Ok(client.post(format!("{}{path}", self.base_url.trim_end_matches('/'))))
     }
 
     pub async fn start_browser(
@@ -292,8 +351,7 @@ impl DashboardClient {
         request: StartBrowserRequest<'_>,
     ) -> Result<StartBrowserResponse, ConnectError> {
         decode_response(
-            self.client
-                .post(self.endpoint("/mcp/ookcite/authorize"))
+            self.post("/mcp/ookcite/authorize")?
                 .json(&request)
                 .send()
                 .await
@@ -307,8 +365,7 @@ impl DashboardClient {
         request: StartDeviceRequest<'_>,
     ) -> Result<StartDeviceResponse, ConnectError> {
         decode_response(
-            self.client
-                .post(self.endpoint("/mcp/ookcite/device"))
+            self.post("/mcp/ookcite/device")?
                 .json(&request)
                 .send()
                 .await
@@ -333,8 +390,7 @@ impl DashboardClient {
             code: Option<String>,
         }
         let response: Response = decode_response(
-            self.client
-                .post(self.endpoint("/mcp/ookcite/device/poll"))
+            self.post("/mcp/ookcite/device/poll")?
                 .json(&Request { device_code, state })
                 .send()
                 .await
@@ -370,8 +426,7 @@ impl DashboardClient {
             plan: String,
         }
         let response: Response = decode_response(
-            self.client
-                .post(self.endpoint("/mcp/ookcite/exchange"))
+            self.post("/mcp/ookcite/exchange")?
                 .json(&Request {
                     code,
                     verifier,
@@ -391,8 +446,7 @@ impl DashboardClient {
 
     pub async fn redeem_receipt(&self, receipt: &str) -> Result<(), ConnectError> {
         let response = self
-            .client
-            .post(self.endpoint("/mcp/ookcite/receipt"))
+            .post("/mcp/ookcite/receipt")?
             .json(&serde_json::json!({ "receipt": receipt }))
             .send()
             .await
@@ -406,10 +460,9 @@ impl DashboardClient {
 
     pub async fn cancel(&self, authorization_id: &str, state: &str) -> Result<(), ConnectError> {
         let response = self
-            .client
-            .post(self.endpoint(&format!(
+            .post(&format!(
                 "/mcp/ookcite/authorizations/{authorization_id}/cancel"
-            )))
+            ))?
             .json(&serde_json::json!({ "state": state }))
             .send()
             .await
@@ -420,10 +473,6 @@ impl DashboardClient {
             Err(response_error(response).await)
         }
     }
-
-    fn endpoint(&self, path: &str) -> String {
-        format!("{}{}", self.base_url.trim_end_matches('/'), path)
-    }
 }
 
 pub async fn verify_readiness(
@@ -431,7 +480,8 @@ pub async fn verify_readiness(
     credential: &SecretString,
 ) -> Result<Readiness, ConnectError> {
     decode_response(
-        reqwest::Client::new()
+        direct_client()
+            .ok_or(ConnectError::Unavailable)?
             .get(format!("{}/api/v1/me", api_base.trim_end_matches('/')))
             .header("origin", "https://ookcite.turtletech.us")
             .bearer_auth(credential.expose_secret())
