@@ -529,6 +529,16 @@ pub fn escape_latex_specials(value: &str) -> String {
     out
 }
 
+/// Index after the formula or the command that starts at `index`. A command
+/// is a backslash with a name or with one other character.
+pub(crate) fn formula_or_command_end(chars: &[char], index: usize) -> Option<usize> {
+    if chars.get(index) != Some(&'\\') {
+        return math_span_end(chars, index);
+    }
+    let end = command_name(chars, index + 1).map_or(index + 2, |(_, end)| end);
+    Some(end.min(chars.len()))
+}
+
 /// Byte after a complete `\url{...}` or `\href{...}{...}` that starts at `index`.
 ///
 /// Arguments of those commands are copied unchanged, so a path underscore is

@@ -1672,7 +1672,10 @@ fn recase_word(word: &str, capitalize: bool) -> String {
     let mut part = String::new();
     let mut capital = capitalize;
     let mut finish = |part: &mut String, out: &mut String| {
-        if let Some(form) = short_form(part).filter(|_| capitalize) {
+        if out.ends_with('\\') {
+            // The name of a command.
+            out.push_str(part);
+        } else if let Some(form) = short_form(part).filter(|_| capitalize) {
             out.push_str(&form);
         } else {
             // "21ST" has no capital.
@@ -1743,8 +1746,8 @@ fn short_form(part: &str) -> Option<String> {
 /// title any other capitalised word after the first is a name, so it is
 /// braced too. In a title-case title those capitals are only title casing,
 /// so only known names are braced and the style can lowercase the rest; that
-/// keeps every reference in one case. Brace groups already in the title are
-/// copied unchanged.
+/// keeps every reference in one case. Brace groups, formulas and commands that
+/// are already in the title are copied unchanged.
 fn protect_case(title: &str, title_cased: bool) -> String {
     let mut out = String::new();
     let mut word = String::new();
@@ -1770,6 +1773,14 @@ fn protect_case(title: &str, title_cased: bool) -> String {
                 }
             }
             first_word = false;
+            continue;
+        }
+        if let Some(end) = crate::bib_source::formula_or_command_end(&chars, index) {
+            flush_word(&mut word, &mut out, &mut first_word, title_cased);
+            let copied = &chars[index..end];
+            out.extend(copied);
+            first_word = first_word && !copied.iter().any(|ch| ch.is_alphanumeric());
+            index = end;
             continue;
         }
         if ch.is_alphanumeric() || ch == '\'' || ch == '-' {
@@ -3504,6 +3515,26 @@ mod tests {
             display_title("The {JavaScript Object Notation (JSON)} Data Interchange Format"),
             "The {JavaScript Object Notation (JSON)} Data Interchange Format"
         );
+    }
+
+    #[test]
+    fn a_formula_and_a_command_in_a_title_are_copied() {
+        for (title, printed) in [
+            (
+                r"Constraints on $\Lambda$CDM cosmology",
+                r"Constraints on $\Lambda${CDM} cosmology",
+            ),
+            (
+                r"A 3 \AA resolution structure",
+                r"A 3 \AA resolution structure",
+            ),
+            (
+                r"STRUCTURE AT 3 \AA RESOLUTION",
+                r"Structure at 3 \AA Resolution",
+            ),
+        ] {
+            assert_eq!(display_title(title), printed);
+        }
     }
 
     #[test]
