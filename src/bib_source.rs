@@ -33,9 +33,7 @@
 //! asked to enrich, and then only a field the source left empty and the
 //! caller did not clear.
 
-#[cfg(test)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,8 +117,9 @@ pub fn source_from_meta(meta: &Value) -> Option<BibSource> {
 
 /// Parse a bibliography and attach each entry to the server record it became.
 ///
-/// A normalized DOI matches first. What is left matches one record by arXiv or
-/// eprint id, then by ISBN, then by the original citation key, then by URL.
+/// A normalized DOI matches first. Records that share a DOI are told apart by
+/// title, and the rest of them are taken in the order of the file. What is left
+/// matches one record by arXiv or eprint id, then by ISBN, then by the original citation key, then by URL.
 /// A title matches when that title hits one record on each side. Years have to
 /// agree when both sides have one. A title with no year on either side still
 /// matches. An entry that matches nothing is still returned, with no entry id,
@@ -132,15 +131,32 @@ pub fn pair_with_server(
     let entries = parse_bibtex_raw(content).map_err(BibliographyError::Parse)?;
     let mut used = vec![false; server.len()];
     let mut paired: Vec<Option<usize>> = vec![None; entries.len()];
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(doi) = source_doi(entry) else {
-            continue;
-        };
-        if let Some(pos) = server.iter().enumerate().position(|(pos, record)| {
-            !used[pos] && server_doi(record).as_deref() == Some(doi.as_str())
-        }) {
-            used[pos] = true;
-            paired[index] = Some(pos);
+    let mut records_of: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pos, record) in server.iter().enumerate() {
+        if let Some(doi) = server_doi(record) {
+            records_of.entry(doi).or_default().push(pos);
+        }
+    }
+    let dois: Vec<Option<String>> = entries.iter().map(source_doi).collect();
+    for by_title in [true, false] {
+        for (index, entry) in entries.iter().enumerate() {
+            let records = dois[index].as_ref().and_then(|doi| records_of.get(doi));
+            let (None, Some(records)) = (paired[index], records) else {
+                continue;
+            };
+            let title = loose_title(field_raw(entry, "title").unwrap_or(""));
+            let matches = |pos: usize| {
+                !by_title
+                    || (!title.is_empty() && loose_title(&server_title(&server[pos])) == title)
+            };
+            if let Some(pos) = records
+                .iter()
+                .copied()
+                .find(|pos| !used[*pos] && matches(*pos))
+            {
+                used[pos] = true;
+                paired[index] = Some(pos);
+            }
         }
     }
     let mut source_left: Vec<usize> = paired
@@ -1701,6 +1717,22 @@ mod tests {
         assert_eq!(web.source.entry_type, "manual");
         assert_eq!(web.source.field("title"), Some("A page"));
         assert_eq!(web.source.field("url"), Some("https://example.org/page"));
+    }
+
+    #[test]
+    fn records_with_one_doi_are_paired_by_title() {
+        let server = [("1", "Alpha"), ("2", "Beta"), ("3", "Gamma")].map(|(id, title)| {
+            serde_json::json!({"id": id, "metadata": {"doi": "10.1000/X", "title": title}})
+        });
+        let bib = "@article{b, doi = {10.1000/x}, title = {{Beta}}}\n\
+                   @article{d, doi = {10.1000/x}, title = {Delta}}\n\
+                   @article{a, doi = {10.1000/x}, title = {Alpha}}\n";
+        let pairs = pair_with_server(bib, &server).unwrap();
+        let ids: Vec<_> = pairs
+            .iter()
+            .map(|pair| (pair.source.key.as_str(), pair.entry_id.as_deref()))
+            .collect();
+        assert_eq!(ids, [("b", Some("2")), ("d", Some("3")), ("a", Some("1"))]);
     }
 
     #[test]
