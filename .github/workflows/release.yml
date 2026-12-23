@@ -19,11 +19,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             name: ookcite-mcp-aarch64-unknown-linux-gnu
+          # Xcode builds for both architectures, and an arm64 runner is often not to be had.
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-26-intel
             name: ookcite-mcp-x86_64-apple-darwin
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26-intel
             name: ookcite-mcp-aarch64-apple-darwin
           - target: x86_64-pc-windows-msvc
             os: windows-latest

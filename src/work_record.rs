@@ -436,10 +436,7 @@ fn read_stored_field(stored: &Value, key: &str) -> Option<Value> {
             if let Some(retraction) = stored.get("retraction") {
                 Some(retraction.clone())
             } else {
-                stored
-                    .get("update-to")
-                    .cloned()
-                    .map(|update| json!({ "update_to": update }))
+                crossref_notices(stored)
             }
         }
         "license" => stored.get("license").cloned(),
@@ -552,20 +549,27 @@ fn read_crossref_field(crossref: &Value, key: &str) -> Option<Value> {
                 .cloned()
                 .filter(|value| value.as_str().map(|text| !text.is_empty()).unwrap_or(false))
         }
-        "retraction" => {
-            // Crossref lists corrections and retractions under
-            // `update-to` as `[{"DOI": ..., "type": "retraction", ..}]`.
-            // The caller expects a structured object so it does not
-            // need to know the raw key name.
-            let updates = crossref.get("update-to").and_then(Value::as_array)?;
-            if updates.is_empty() {
-                None
-            } else {
-                Some(json!({ "update_to": Value::Array(updates.clone()) }))
-            }
-        }
+        "retraction" => crossref_notices(crossref),
         _ => None,
     }
+}
+
+/// The notices of a Crossref record, each as `{"DOI": .., "type": ..}`.
+/// `updated_by` has the retractions and corrections of this work. `update_to`
+/// is there when the record is itself a notice, and has the works it is about.
+fn crossref_notices(record: &Value) -> Option<Value> {
+    let lists: serde_json::Map<String, Value> =
+        [("updated-by", "updated_by"), ("update-to", "update_to")]
+            .into_iter()
+            .filter_map(|(key, name)| {
+                let list = record
+                    .get(key)?
+                    .as_array()
+                    .filter(|list| !list.is_empty())?;
+                Some((name.to_string(), Value::Array(list.clone())))
+            })
+            .collect();
+    (!lists.is_empty()).then_some(Value::Object(lists))
 }
 
 fn read_datacite_field(datacite: &Value, key: &str) -> Option<Value> {
@@ -1199,7 +1203,7 @@ mod tests {
         // The OokCite row carries only the fields OokCite indexed. The
         // Crossref payload carries ORCID per author, the abstract, the
         // licence array (both TDM and VoR URLs), the reference list,
-        // an OA PDF link, and an `update-to` retraction entry. The
+        // an OA PDF link, and an `updated-by` retraction entry. The
         // structured record must surface every one.
         let stored = serde_json::json!({
             "doi": "10.5555/structured.rich.1",
@@ -1231,7 +1235,7 @@ mod tests {
                      "content-type": "application/pdf",
                      "content-version": "vor"}
                 ],
-                "update-to": [{
+                "updated-by": [{
                     "DOI": "10.5555/structured.rich.1.retracted",
                     "type": "retraction"
                 }],
@@ -1259,7 +1263,7 @@ mod tests {
             author["orcid"].as_str(),
             Some("https://orcid.org/0000-0002-5555-0001")
         );
-        // Abstract, licence, references, update-to and OA PDF URL are
+        // Abstract, licence, references, updated-by and OA PDF URL are
         // on the record with provider provenance (the corpus row has
         // none of them).
         assert_eq!(
@@ -1279,7 +1283,7 @@ mod tests {
         );
         assert_eq!(fields["open_access_pdf_url"]["provenance"], "crossref");
         assert_eq!(
-            fields["retraction"]["value"]["update_to"][0]["type"].as_str(),
+            fields["retraction"]["value"]["updated_by"][0]["type"].as_str(),
             Some("retraction")
         );
         // ORCID list field agrees with the per-author ORCID.
@@ -1287,6 +1291,28 @@ mod tests {
             fields["orcids"]["value"][0].as_str(),
             Some("https://orcid.org/0000-0002-5555-0001")
         );
+    }
+
+    #[test]
+    fn a_notice_and_the_work_it_is_about_are_told_apart() {
+        let article = json!({
+            "DOI": "10.5555/article",
+            "update-to": [],
+            "updated-by": [{"DOI": "10.5555/notice", "type": "retraction"}]
+        });
+        assert_eq!(
+            crossref_notices(&article),
+            Some(json!({"updated_by": [{"DOI": "10.5555/notice", "type": "retraction"}]}))
+        );
+        let notice = json!({
+            "DOI": "10.5555/notice",
+            "update-to": [{"DOI": "10.5555/article", "type": "retraction"}]
+        });
+        assert_eq!(
+            crossref_notices(&notice),
+            Some(json!({"update_to": [{"DOI": "10.5555/article", "type": "retraction"}]}))
+        );
+        assert_eq!(crossref_notices(&json!({"update-to": null})), None);
     }
 
     #[test]

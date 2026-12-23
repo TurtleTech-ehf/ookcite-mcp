@@ -189,7 +189,7 @@ Optional env (stdio MCP, all clients):
 | `OOKCITE_MCP_READ_ONLY` | `1` hard-disables collection mutations (review / CI automation) |
 | `OOKCITE_MCP_ALLOW_MUTATE` | `0` denies mutations; unset or `1` allows (API key still required server-side) |
 | `OOKCITE_STARTUP_PROBES` | `1` runs auth + npm update checks on **stderr** before accepting MCP connections (default off for faster connect) |
-| `OOKCITE_MCP_CONTACT_EMAIL` | Your email address. Required by `find_open_access_pdf` (Unpaywall); sent as `mailto` to OpenAlex and in the User-Agent of provider requests. No default; nothing is sent when unset |
+| `OOKCITE_MCP_CONTACT_EMAIL` | Your email address. `find_open_access_pdf` needs it to ask Unpaywall; sent as `mailto` to OpenAlex and in the User-Agent of provider requests. No default; nothing is sent when unset |
 | `OOKCITE_API_KEY_COMMAND` | Command printing the key on stdout; stdin is closed |
 | `OOKCITE_API_KEY_FILE` | Owner-protected file whose first line is the key |
 | `OOKCITE_API_KEY_TIMEOUT` | Seconds allowed for credential retrieval (default 10) |
@@ -517,8 +517,9 @@ https to those two hosts only, with redirects pinned to the same hosts, and a
 response is read to at most 1 MiB.
 
 Set `OOKCITE_MCP_CONTACT_EMAIL` to your own email address. Unpaywall requires a
-contact address with every request, so `find_open_access_pdf` returns an error
-that names this variable, and makes no request, until it is set. OpenAlex and
+contact address with every request. Until it is set, `find_open_access_pdf`
+answers from the Crossref or DataCite record alone: the licence and the landing
+page, marked `[DEGRADED]`, without the copies in repositories. OpenAlex and
 Crossref ask for an address too: when it is set it is sent as `mailto` to
 OpenAlex and in the User-Agent of every Crossref, DataCite, Zenodo, doi.org,
 Unpaywall and OpenAlex request. When it is unset, no address is sent and
@@ -541,7 +542,9 @@ Input: `{"doi": "<bare DOI, doi: form, or doi.org URL>"}`.
 Only locations Unpaywall records as open access are returned, each with its
 host (publisher or repository), version (published, accepted, or submitted),
 and licence. `NOT OPEN ACCESS` means no free legal copy is recorded; it is an
-answer, not an error. The tool does not query shadow libraries.
+answer, not an error. The tool does not query shadow libraries. A link is left
+out when it carries a user name, when its host is not a public one, and when its
+path or query names an address that is not public. Host names are not resolved.
 
 Example (mock data):
 
@@ -611,7 +614,7 @@ year, venue, and DOI, so the reason for each suggestion is something you can
 read, not a verdict. A candidate whose Crossref or DataCite record carries a
 retraction, withdrawal, or expression of concern is held back and named
 (`HELD BACK doi:... retracted by doi:...`), and the next hit takes its place.
-If the publisher record cannot be read, the candidate is shown as `UNCHECKED`
+So is a retraction notice, which often has the title of the article. If the publisher record cannot be read, the candidate is shown as `UNCHECKED`
 rather than called clean. Matching is by keyword: no candidate is evidence that
 the paper supports the claim, so read it before citing, then use
 `validate_doi` and `format_citation` on the one you pick.
@@ -641,7 +644,9 @@ Only `content` is required (up to 1 MiB and 2000 entries). `format` defaults to
 For each entry it reports the DOI (the one written, or one found from the title
 when the entry has none), a retraction, withdrawal, or expression of concern
 from the Crossref or DataCite record, and, for a preprint, the published
-version the publisher records (`UPGRADE`). A DOI found from a title is accepted
+version the publisher records (`UPGRADE`). Crossref lists the notices of the
+publisher and those Retraction Watch found. An entry that cites the notice and
+not the article keeps its status and gets a line that says so. A DOI found from a title is accepted
 only when the title agrees closely and neither the year nor the first author
 conflicts; otherwise the entry stays `NO DOI` and the closest record is named,
 not used. Duplicates are grouped by DOI, by title (when year and first author
