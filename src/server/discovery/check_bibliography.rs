@@ -306,13 +306,28 @@ fn is_preprint_doi(doi: &str) -> bool {
         || doi
             .strip_prefix("10.1101/")
             .is_some_and(is_biorxiv_medrxiv_suffix)
+        // bioRxiv and medRxiv since openRxiv took them over.
+        || doi.starts_with("10.64898/")
         || doi.starts_with("10.26434/")
         || doi.starts_with("10.21203/rs.")
         || doi.starts_with("10.31219/osf.io/")
         || doi.starts_with("10.20944/preprints")
 }
 
+/// `2020.01.01.123456v2` and `2020.01.01.123456.v2` name a version of the
+/// preprint `2020.01.01.123456`.
+fn without_preprint_version(suffix: &str) -> &str {
+    let Some((head, version)) = suffix.rsplit_once('v') else {
+        return suffix;
+    };
+    if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return suffix;
+    }
+    head.strip_suffix('.').unwrap_or(head)
+}
+
 fn is_biorxiv_medrxiv_suffix(suffix: &str) -> bool {
+    let suffix = without_preprint_version(suffix);
     if suffix.len() >= 6 && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
@@ -1530,6 +1545,26 @@ mod tests {
             ],
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_versioned_preprint_doi_is_a_preprint_and_a_journal_article_is_not() {
+        for doi in [
+            "10.1101/2020.01.01.123456",
+            "10.1101/2020.01.01.123456v2",
+            "10.1101/2020.01.01.123456.v2",
+            "10.1101/123456v1",
+            "10.64898/2025.12.01.691234",
+        ] {
+            assert!(is_preprint_doi(doi), "{doi}");
+        }
+        for doi in [
+            "10.1101/gr.123456.111",
+            "10.1101/cshperspect.a123456",
+            "10.1101/2020.01.01.123456v",
+        ] {
+            assert!(!is_preprint_doi(doi), "{doi}");
+        }
     }
 
     #[test]
