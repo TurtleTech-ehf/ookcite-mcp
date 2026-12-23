@@ -484,7 +484,12 @@ fn first_line(text: &str) -> String {
 #[derive(Debug, Clone)]
 pub(super) enum Found {
     Given(String),
-    FromTitle { doi: String, overlap: f64 },
+    FromTitle {
+        doi: String,
+        overlap: f64,
+        /// Which of year and first author stood on both sides.
+        compared: &'static str,
+    },
     Rejected(String),
     Missing(&'static str),
     Failed(String),
@@ -500,8 +505,8 @@ impl Found {
 }
 
 /// Accept a corpus answer for an entry that has no DOI only when it names
-/// the same paper: a close title, a year that does not conflict, and a
-/// first author the answer also lists.
+/// the same paper: a close title, and a year or a first author that both have.
+/// Neither may conflict. A title alone is shared by too many works.
 pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
     let Some(doi) = answer["doi"].as_str().and_then(crate::bib_audit::clean_doi) else {
         return Found::Missing("the lookup answered without a DOI");
@@ -516,22 +521,40 @@ pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
             overlap * 100.0
         ));
     }
-    if let (Some(year), Some(found_year)) = (entry.year, answer["date"]["year"].as_i64()) {
+    let years = entry.year.zip(answer["date"]["year"].as_i64());
+    if let Some((year, found_year)) = years {
         if i64::from(year) != found_year {
             return Found::Rejected(format!(
                 "closest record doi:{doi} is from {found_year}, the entry says {year}"
             ));
         }
     }
-    if let (Some(first), Some(listed)) = (entry.authors.first(), answer["authors"].as_array()) {
-        let wanted = family_name(first);
-        if !crate::bibliographic::author_matches_record_list(first, listed) {
+    let first = entry.authors.first();
+    let listed = answer["authors"].as_array();
+    let listed = first.zip(listed).and_then(|(first, listed)| {
+        crate::bibliographic::author_matches_record_list(first, listed)
+            .map(|listed| (family_name(first), listed))
+    });
+    if let Some((wanted, false)) = &listed {
+        return Found::Rejected(format!(
+            "closest record doi:{doi} does not list {wanted} among its authors"
+        ));
+    }
+    let compared = match (years.is_some(), listed.is_some()) {
+        (true, true) => "year and first author do not conflict",
+        (true, false) => "the year does not conflict, no first author to compare",
+        (false, true) => "the first author does not conflict, no year to compare",
+        (false, false) => {
             return Found::Rejected(format!(
-                "closest record doi:{doi} does not list {wanted} among its authors"
+                "closest record doi:{doi} has the same title, but no year or first author to compare"
             ));
         }
+    };
+    Found::FromTitle {
+        doi,
+        overlap,
+        compared,
     }
-    Found::FromTitle { doi, overlap }
 }
 
 /// A title can lead to the notice about an article, since many notices repeat
@@ -625,14 +648,9 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
         return row;
     }
     match found {
-        Found::FromTitle { doi, overlap } => row.notes.push(format!(
-            "DOI found from the title: doi:{doi} (title overlap {:.0}%, year and first author do not conflict). Add it to the entry.",
-            overlap * 100.0
-        )),
         Found::Rejected(why) => {
             row.status = Status::NoDoi;
-            row.notes
-                .push(format!("no DOI; not guessed: {why}"));
+            row.notes.push(format!("no DOI; not guessed: {why}"));
             return row;
         }
         Found::Missing(why) => {
@@ -648,7 +666,7 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
             row.notes.push(error.clone());
             return row;
         }
-        Found::Given(_) => {}
+        Found::Given(_) | Found::FromTitle { .. } => {}
     }
     let Some(doi) = found.doi() else {
         return row;
@@ -717,6 +735,24 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
                 }
             }
         }
+    }
+    if let Found::FromTitle {
+        doi,
+        overlap,
+        compared,
+    } = found
+    {
+        let advice = match row.status {
+            Status::Ok | Status::Preprint => " Add it to the entry.",
+            _ => "",
+        };
+        row.notes.insert(
+            0,
+            format!(
+                "DOI found from the title: doi:{doi} (title overlap {:.0}%, {compared}).{advice}",
+                overlap * 100.0
+            ),
+        );
     }
     row
 }
@@ -1371,8 +1407,102 @@ mod tests {
         });
         let found = accept_title_match(&entries[0], &answer);
         assert!(
-            matches!(&found, Found::FromTitle { doi, overlap } if doi == "10.5555/article" && *overlap > 0.99),
+            matches!(&found, Found::FromTitle { doi, overlap, .. } if doi == "10.5555/article" && *overlap > 0.99),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_title_match_says_what_it_compared_and_a_title_alone_is_not_enough() {
+        let title = "Fast crystallisation of sheared colloidal suspensions";
+        let entry = |fields: &str| {
+            parse_bibtex(&format!("@article{{k, title={{{title}}}{fields}}}"))
+                .unwrap()
+                .remove(0)
+        };
+        let record = |year: Value, authors: Value| {
+            json!({
+                "doi": "10.5555/found.2018",
+                "title": title,
+                "date": {"year": year},
+                "authors": authors
+            })
+        };
+        let full = record(json!(2018), json!([{"family": "Smith"}]));
+        let compared = |entry: &BibEntry, answer: &Value| match accept_title_match(entry, answer) {
+            Found::FromTitle { compared, .. } => compared,
+            other => panic!("{other:?}"),
+        };
+        let both = entry(", author={Smith, Jo}, year={2018}");
+        assert_eq!(
+            compared(&both, &full),
+            "year and first author do not conflict"
+        );
+        assert_eq!(
+            compared(&both, &record(json!(2018), json!([]))),
+            "the year does not conflict, no first author to compare"
+        );
+        assert_eq!(
+            compared(&entry(", author={Smith, Jo}"), &full),
+            "the first author does not conflict, no year to compare"
+        );
+        for (entry, answer) in [(entry(""), full), (both, record(Value::Null, Value::Null))] {
+            assert!(
+                matches!(
+                    accept_title_match(&entry, &answer),
+                    Found::Rejected(why) if why.contains("doi:10.5555/found.2018 has the same title, but no year")
+                ),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_doi_of_a_retracted_article_is_not_recommended() {
+        let entry = parse_bibtex("@article{k, title={A claim that did not survive}}")
+            .unwrap()
+            .remove(0);
+        let doi = "10.5555/retracted.2019";
+        let found = Found::FromTitle {
+            doi: doi.into(),
+            overlap: 1.0,
+            compared: "year and first author do not conflict",
+        };
+        let state = |notices: Vec<PublisherNotice>| {
+            let facts = DoiFacts {
+                notices,
+                about: Vec::new(),
+                preprint: None,
+                unread: None,
+            };
+            HashMap::from([(doi.to_string(), DoiState::Read(facts))])
+        };
+        let row = row_for(&entry, &found, &state(Vec::new()));
+        assert_eq!(row.status, Status::Ok);
+        assert!(
+            row.notes[0].ends_with("Add it to the entry."),
+            "{:?}",
+            row.notes
+        );
+        let row = row_for(
+            &entry,
+            &found,
+            &state(vec![PublisherNotice {
+                kind: NoticeKind::Retraction,
+                doi: Some("10.5555/notice.2020".into()),
+                date: None,
+                from_title: false,
+                source: "crossref".into(),
+            }]),
+        );
+        assert_eq!(row.status, Status::Retracted);
+        assert_eq!(
+            row.notes,
+            [
+                "DOI found from the title: doi:10.5555/retracted.2019 (title overlap 100%, \
+                 year and first author do not conflict).",
+                "retracted by doi:10.5555/notice.2020 [source: crossref]"
+            ]
         );
     }
 
@@ -1402,6 +1532,7 @@ mod tests {
             Found::FromTitle {
                 doi: doi.into(),
                 overlap: 0.9,
+                compared: "year and first author do not conflict",
             },
         ]
         .map(|found| unless_a_notice(found, &states));
@@ -2568,6 +2699,7 @@ mod tests {
                 (None, "nodoi2018") => Found::FromTitle {
                     doi: "10.5555/found.2018".into(),
                     overlap: 1.0,
+                    compared: "year and first author do not conflict",
                 },
                 _ => Found::Missing("no record matches the title"),
             })

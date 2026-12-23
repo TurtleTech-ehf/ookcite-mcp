@@ -647,9 +647,9 @@ from the Crossref or DataCite record, and, for a preprint, the published
 version the publisher records (`UPGRADE`). Crossref lists the notices of the
 publisher and those Retraction Watch found. An entry that cites the notice and
 not the article keeps its status and gets a line that says so. A DOI found from a title is accepted
-only when the title agrees closely and neither the year nor the first author
-conflicts; otherwise the entry stays `NO DOI` and the closest record is named,
-not used. Duplicates are grouped by DOI, by title (when year and first author
+only when the title agrees closely, the year or the first author can be
+compared, and neither conflicts; otherwise the entry stays `NO DOI` and the
+closest record is named, not used. Duplicates are grouped by DOI, by title (when year and first author
 do not conflict), and as a preprint next to its published version. Set
 `resolve_missing_dois` to false to skip title lookups.
 
