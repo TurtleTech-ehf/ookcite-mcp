@@ -2,6 +2,29 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.10](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.9..v0.8.10) - 2026-12-23
+Check a bibliography again if an older version called it clean. The tools read which works a record gives
+notice of, and not the notices about it. A retracted article passed unless its title said so, and an entry that cited the
+retraction notice was called retracted. Such an entry keeps its status now and gets a line that names the article.
+
+- Notices that Retraction Watch found count too. Their line ends in `[source: retraction-watch]`.
+- `validate_doi` prints a `Notice:` line for each notice about the work, and the structured record lists them in
+  `retraction.updated_by`. `retraction.update_to` is there only when the record is itself a notice.
+- `cite_while_writing` does not suggest a retraction notice.
+- `find_open_access_pdf` leaves out links that lead into a private network. Without a contact address it says
+  `OPEN ACCESS` only for a Creative Commons licence that is in force.
+
+#### Bugfixes
+- (**discovery**) keep record text on one line - (bbfca4f) - Rohit Goswami
+- (**notices**) read the notices about a work and not those it gives - (d91e1ee) - Rohit Goswami
+- (**open-access**) return links to public hosts only - (73595a7) - Rohit Goswami
+#### Continuous Integration
+- build for macOS on Intel runners - (c86655c) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (7057d36) - Rohit Goswami
+- (**release**) merge v0.8.9 back into develop - (f146e78) - Rohit Goswami
+
+- - -
 ## [v0.8.9](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.8..v0.8.9) - 2026-12-23
 Setup configures a client for the server that checked the key. With `OOKCITE_API` set, `setup --key` checked the key
 there and left the address out of the client configuration, so the client sent that key to the public server. Run setup
