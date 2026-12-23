@@ -12,11 +12,34 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
-const JWKS_TTL: Duration = Duration::from_secs(600);
+/// Redirects followed for one request, all on the origin of the issuer.
+const MAX_REDIRECTS: usize = 3;
 /// Largest OIDC discovery document or JWKS JSON response body read (512 KiB).
 const OIDC_BODY_LIMIT: usize = 512 * 1024;
 /// Largest OIDC userinfo JSON response body read (64 KiB).
 const USERINFO_BODY_LIMIT: usize = 64 * 1024;
+
+/// How long fetched signing keys serve.
+#[derive(Debug, Clone, Copy)]
+struct KeyAges {
+    /// Without asking the issuer again.
+    fresh: Duration,
+    /// While the issuer does not answer. A key it withdrew is not honored for
+    /// longer than that.
+    outage: Duration,
+    /// Between two requests to the issuer.
+    retry: Duration,
+}
+
+impl Default for KeyAges {
+    fn default() -> Self {
+        Self {
+            fresh: Duration::from_secs(600),
+            outage: Duration::from_secs(3600),
+            retry: Duration::from_secs(30),
+        }
+    }
+}
 
 /// One extra authorization server, paired with the audience that server writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,9 +253,26 @@ fn username_ok(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// A name as the issuer writes it, with or without a domain. The domain is
+/// part of the name: `ada@one.example` and `ada@two.example` are two accounts.
+fn account_name_ok(value: &str) -> bool {
+    match value.split_once('@') {
+        Some((name, domain)) => {
+            username_ok(name)
+                && !domain.is_empty()
+                && domain.len() <= 253
+                && !domain
+                    .chars()
+                    .any(|c| c == '@' || c.is_whitespace() || c.is_control())
+        }
+        None => username_ok(value),
+    }
+}
+
 pub struct OidcVerifier {
     policy: OidcPolicy,
     http: reqwest::Client,
+    ages: KeyAges,
     cache: tokio::sync::RwLock<HashMap<String, CachedJwks>>,
     refresh: tokio::sync::Mutex<()>,
 }
@@ -244,19 +284,39 @@ struct CachedJwks {
     refreshed_at: Instant,
 }
 
+impl CachedJwks {
+    fn keys_younger_than(&self, age: Duration) -> Option<JwkSet> {
+        self.set.clone().filter(|_| self.fetched.elapsed() < age)
+    }
+}
+
 impl OidcVerifier {
     pub fn from_env() -> Result<Self, String> {
         Self::new(OidcPolicy::from_env()?)
     }
 
     pub fn new(policy: OidcPolicy) -> Result<Self, String> {
+        // The issuer answers for itself. A redirect to another origin would
+        // let that origin choose the keys that every token is checked against.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let stays = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|first| is_one_origin(first, attempt.url()));
+                if stays && attempt.previous().len() <= MAX_REDIRECTS {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect away from the issuer refused")
+                }
+            }))
             .build()
             .map_err(|err| err.to_string())?;
         Ok(Self {
             policy,
             http,
+            ages: KeyAges::default(),
             cache: tokio::sync::RwLock::new(HashMap::new()),
             refresh: tokio::sync::Mutex::new(()),
         })
@@ -300,12 +360,20 @@ impl OidcVerifier {
         if subject.username != subject.subject {
             return Ok(subject);
         }
-        let name = self.account_name(token, issuer).await.map_err(|_| ())?;
+        let name = self
+            .account_name(token, issuer, &subject.subject)
+            .await
+            .map_err(|_| ())?;
         subject.username = name;
         Ok(subject)
     }
 
-    async fn account_name(&self, token: &str, issuer: &str) -> Result<String, String> {
+    async fn account_name(
+        &self,
+        token: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<String, String> {
         let url = self
             .cache
             .read()
@@ -326,42 +394,52 @@ impl OidcVerifier {
             .error_for_status()
             .map_err(|err| err.to_string())?;
         let doc: AccountInfo = read_capped_json(response, USERINFO_BODY_LIMIT).await?;
-        let name = doc
-            .preferred_username
-            .as_deref()
-            .map(account_local_name)
-            .filter(|name| username_ok(name))
-            .ok_or_else(|| "account name missing".to_string())?;
-        Ok(name)
+        // OpenID Connect Core, section 5.3.2: an answer about another subject
+        // must not be used.
+        if doc.sub.as_deref() != Some(subject) {
+            return Err("account name belongs to another subject".into());
+        }
+        doc.preferred_username
+            .filter(|name| account_name_ok(name))
+            .ok_or_else(|| "account name missing".to_string())
     }
 
     async fn refresh_for_unknown_key(&self, issuer: &str) -> Result<JwkSet, String> {
         let _hold = self.refresh.lock().await;
-        if let Some(cached) = self.cache.read().await.get(issuer) {
-            if cached.refreshed_at.elapsed() < Duration::from_secs(30) {
-                return cached
-                    .set
-                    .clone()
-                    .ok_or_else(|| "signing keys unavailable".into());
-            }
-        }
-        self.fetch_keys(issuer).await
+        self.refresh_keys(issuer).await
     }
 
     async fn jwks_for(&self, issuer: &str) -> Result<JwkSet, String> {
+        // Fresh keys are read without the lock. Its holder waits for the
+        // issuer, and any token with an unknown key id can cause that wait.
+        if let Some(set) = self.cached_keys(issuer, self.ages.fresh).await {
+            return Ok(set);
+        }
         let _hold = self.refresh.lock().await;
-        if let Some(cached) = self.cache.read().await.get(issuer) {
-            if cached.fetched.elapsed() < JWKS_TTL {
-                if let Some(set) = &cached.set {
-                    return Ok(set.clone());
-                }
-            }
-            if cached.refreshed_at.elapsed() < Duration::from_secs(30) {
-                return cached
-                    .set
-                    .clone()
-                    .ok_or_else(|| "signing keys unavailable".into());
-            }
+        if let Some(set) = self.cached_keys(issuer, self.ages.fresh).await {
+            return Ok(set);
+        }
+        self.refresh_keys(issuer).await
+    }
+
+    async fn cached_keys(&self, issuer: &str, age: Duration) -> Option<JwkSet> {
+        self.cache.read().await.get(issuer)?.keys_younger_than(age)
+    }
+
+    /// Ask the issuer unless it was asked a moment ago. The caller holds
+    /// `refresh`.
+    async fn refresh_keys(&self, issuer: &str) -> Result<JwkSet, String> {
+        let asked_lately = self
+            .cache
+            .read()
+            .await
+            .get(issuer)
+            .is_some_and(|cached| cached.refreshed_at.elapsed() < self.ages.retry);
+        if asked_lately {
+            return self
+                .cached_keys(issuer, self.ages.outage)
+                .await
+                .ok_or_else(|| "signing keys unavailable".into());
         }
         self.fetch_keys(issuer).await
     }
@@ -384,23 +462,16 @@ impl OidcVerifier {
                 Ok(set)
             }
             Err(err) => {
-                if let Some(cached) = guard.get_mut(issuer) {
-                    cached.refreshed_at = now;
-                    if let Some(set) = &cached.set {
-                        return Ok(set.clone());
-                    }
-                } else {
-                    guard.insert(
-                        issuer.to_string(),
-                        CachedJwks {
-                            set: None,
-                            userinfo: None,
-                            fetched: now,
-                            refreshed_at: now,
-                        },
-                    );
-                }
-                Err(err)
+                let cached = guard
+                    .entry(issuer.to_string())
+                    .or_insert_with(|| CachedJwks {
+                        set: None,
+                        userinfo: None,
+                        fetched: now,
+                        refreshed_at: now,
+                    });
+                cached.refreshed_at = now;
+                cached.keys_younger_than(self.ages.outage).ok_or(err)
             }
         }
     }
@@ -471,15 +542,9 @@ struct Discovery {
 #[derive(Debug, Deserialize)]
 struct AccountInfo {
     #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
     preferred_username: Option<String>,
-}
-
-fn account_local_name(value: &str) -> String {
-    value
-        .split_once('@')
-        .map(|(name, _)| name)
-        .unwrap_or(value)
-        .to_string()
 }
 
 async fn discovery_document(http: &reqwest::Client, issuer: &str) -> Result<Discovery, String> {
@@ -516,9 +581,13 @@ fn same_origin(url: &str, issuer: &str) -> bool {
     let Ok(issuer) = reqwest::Url::parse(issuer) else {
         return false;
     };
-    url.scheme() == issuer.scheme()
-        && url.host_str() == issuer.host_str()
-        && url.port() == issuer.port()
+    is_one_origin(&url, &issuer)
+}
+
+fn is_one_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port() == right.port()
 }
 
 fn extra_clients() -> Result<Vec<TrustedClient>, String> {
@@ -620,6 +689,8 @@ mod tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::traits::PublicKeyParts;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn policy() -> OidcPolicy {
         OidcPolicy {
@@ -858,6 +929,200 @@ mod tests {
         );
         assert_eq!(policy.extra[0].audience, "second-client");
         assert!(OidcPolicy::from_env().is_err());
+    }
+
+    /// One key pair for the tests with a mock issuer. Making a pair takes far
+    /// longer than such a test.
+    fn issuer_keys() -> &'static Signer {
+        static KEYS: std::sync::OnceLock<Signer> = std::sync::OnceLock::new();
+        KEYS.get_or_init(signer)
+    }
+
+    fn publishes(keys: &Signer) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(&keys.jwks)
+    }
+
+    async fn answer(issuer: &MockServer, at: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(response)
+            .mount(issuer)
+            .await;
+    }
+
+    /// An issuer that publishes its addresses. Each test adds `/jwks`.
+    async fn mock_issuer() -> MockServer {
+        let issuer = MockServer::start().await;
+        let base = issuer.uri();
+        let discovery = serde_json::json!({
+            "issuer": base,
+            "jwks_uri": format!("{base}/jwks"),
+            "userinfo_endpoint": format!("{base}/userinfo"),
+        });
+        answer(
+            &issuer,
+            "/.well-known/openid-configuration",
+            ResponseTemplate::new(200).set_body_json(discovery),
+        )
+        .await;
+        issuer
+    }
+
+    fn verifier(issuer: &MockServer, ages: KeyAges) -> OidcVerifier {
+        let mut verifier = OidcVerifier::new(OidcPolicy {
+            issuer: issuer.uri(),
+            ..policy()
+        })
+        .unwrap();
+        verifier.ages = ages;
+        verifier
+    }
+
+    #[tokio::test]
+    async fn signing_keys_are_taken_from_the_issuer_only() {
+        let foreign_keys = signer();
+        let foreign = MockServer::start().await;
+        answer(&foreign, "/jwks", publishes(&foreign_keys)).await;
+        let issuer = mock_issuer().await;
+        let away = ResponseTemplate::new(302)
+            .insert_header("location", format!("{}/jwks", foreign.uri()).as_str());
+        answer(&issuer, "/jwks", away).await;
+        let token = sign(
+            &foreign_keys,
+            &issuer.uri(),
+            "https://api.example",
+            "openid",
+        );
+        let verified = verifier(&issuer, KeyAges::default()).verify(&token).await;
+        assert!(verified.is_err(), "{verified:?}");
+        assert!(foreign.received_requests().await.unwrap().is_empty());
+
+        let moved = mock_issuer().await;
+        let within = ResponseTemplate::new(302).insert_header("location", "/keys");
+        answer(&moved, "/jwks", within).await;
+        answer(&moved, "/keys", publishes(issuer_keys())).await;
+        let token = sign(issuer_keys(), &moved.uri(), "https://api.example", "openid");
+        let verified = verifier(&moved, KeyAges::default()).verify(&token).await;
+        assert!(verified.is_ok(), "{verified:?}");
+    }
+
+    #[tokio::test]
+    async fn the_account_name_belongs_to_the_subject_of_the_token() {
+        for (account, name) in [
+            (
+                serde_json::json!({"sub": "user-1", "preferred_username": "ada@id.example"}),
+                Some("ada@id.example"),
+            ),
+            (
+                serde_json::json!({"sub": "user-1", "preferred_username": "ada"}),
+                Some("ada"),
+            ),
+            (
+                serde_json::json!({"sub": "user-2", "preferred_username": "ada"}),
+                None,
+            ),
+            (serde_json::json!({"preferred_username": "ada"}), None),
+        ] {
+            let issuer = mock_issuer().await;
+            answer(&issuer, "/jwks", publishes(issuer_keys())).await;
+            let info = ResponseTemplate::new(200).set_body_json(&account);
+            answer(&issuer, "/userinfo", info).await;
+            let mut body = claims(&issuer.uri(), "https://api.example", "openid");
+            body.as_object_mut().unwrap().remove("preferred_username");
+            let token = sign_claims(issuer_keys(), &body);
+            let verified = verifier(&issuer, KeyAges::default()).verify(&token).await;
+            let expected = name.map(|name| AccessSubject {
+                subject: "user-1".into(),
+                username: name.into(),
+            });
+            assert_eq!(verified.ok(), expected, "{account}");
+        }
+    }
+
+    #[tokio::test]
+    async fn old_keys_serve_through_a_short_outage_only() {
+        let hour = Duration::from_secs(3600);
+        for (outage, retry, accepted) in [
+            (hour, Duration::ZERO, true),
+            (hour, hour, true),
+            (Duration::ZERO, Duration::ZERO, false),
+            (Duration::ZERO, hour, false),
+        ] {
+            let issuer = mock_issuer().await;
+            Mock::given(method("GET"))
+                .and(path("/jwks"))
+                .respond_with(publishes(issuer_keys()))
+                .up_to_n_times(1)
+                .mount(&issuer)
+                .await;
+            let verifier = verifier(
+                &issuer,
+                KeyAges {
+                    fresh: Duration::ZERO,
+                    outage,
+                    retry,
+                },
+            );
+            let token = sign(
+                issuer_keys(),
+                &issuer.uri(),
+                "https://api.example",
+                "openid",
+            );
+            assert!(verifier.verify(&token).await.is_ok());
+            assert_eq!(
+                verifier.verify(&token).await.is_ok(),
+                accepted,
+                "outage {outage:?}, retry {retry:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_id_does_not_hold_up_other_sign_ins() {
+        let issuer = mock_issuer().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(publishes(issuer_keys()))
+            .up_to_n_times(1)
+            .mount(&issuer)
+            .await;
+        let slow = publishes(issuer_keys()).set_delay(Duration::from_secs(60));
+        answer(&issuer, "/jwks", slow).await;
+        let verifier = std::sync::Arc::new(verifier(
+            &issuer,
+            KeyAges {
+                retry: Duration::ZERO,
+                ..KeyAges::default()
+            },
+        ));
+        let body = claims(&issuer.uri(), "https://api.example", "openid");
+        let good = sign_claims(issuer_keys(), &body);
+        assert!(verifier.verify(&good).await.is_ok());
+
+        let mut unknown = header();
+        unknown.kid = Some("not-a-key".into());
+        let unknown = sign_with_header(issuer_keys(), &unknown, &body);
+        let refresh = tokio::spawn({
+            let verifier = verifier.clone();
+            async move { verifier.verify(&unknown).await }
+        });
+        // Once the second request for the keys is there, the refresh waits for
+        // its answer.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let requests = issuer.received_requests().await.unwrap();
+                if requests.iter().filter(|r| r.url.path() == "/jwks").count() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh did not reach the issuer");
+        let other = tokio::time::timeout(Duration::from_secs(5), verifier.verify(&good)).await;
+        assert!(matches!(other, Ok(Ok(_))), "{other:?}");
+        refresh.abort();
     }
 
     #[tokio::test]
