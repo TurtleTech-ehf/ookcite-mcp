@@ -399,7 +399,6 @@ where
     L: FnMut(&str, Duration) -> Fut,
     Fut: Future<Output = anyhow::Result<CommandCredential>>,
 {
-    let mut command_timed_out = false;
     if let Some(value) = config
         .api_key
         .as_ref()
@@ -414,7 +413,9 @@ where
     {
         match command_loader(command, config.command_timeout).await? {
             CommandCredential::Loaded(credential) => return Ok(Some(credential)),
-            CommandCredential::TimedOut => command_timed_out = true,
+            // As for a command that fails: the file or the keyring can hold
+            // the key of another account.
+            CommandCredential::TimedOut => anyhow::bail!("credential command timed out"),
         }
     }
     if let Some(path) = config.file.as_ref() {
@@ -431,9 +432,6 @@ where
         if let Some(secret) = backend.get_password(service, account)? {
             return Ok(Some(secret));
         }
-    }
-    if command_timed_out {
-        anyhow::bail!("credential command timed out")
     }
     Ok(None)
 }
@@ -639,25 +637,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn command_timeout_falls_through_to_file_without_sleeping() {
+    async fn command_timeout_fails_closed_before_file_or_keyring() {
         let backend = MemoryKeyring::default();
+        backend
+            .set_password("svc", "acct", &SecretString::new("platform-secret".into()))
+            .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("credential");
-        std::fs::write(&file, "file-key\n").unwrap();
+        std::fs::write(&file, "file-secret\n").unwrap();
         let config = CredentialConfig {
             api_key: None,
             command: Some("never-completes".into()),
             file: Some(file),
-            platform: None,
+            platform: Some(("svc".into(), "acct".into())),
             command_timeout: Duration::from_secs(1),
         };
-        let credential = load_credential_with_command_loader(&config, &backend, |_, _| async {
+        let error = load_credential_with_command_loader(&config, &backend, |_, _| async {
             Ok(CommandCredential::TimedOut)
         })
         .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(credential.expose_secret(), "file-key");
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "credential command timed out");
+        assert!(!error.contains("file-secret"));
+        assert!(!error.contains("platform-secret"));
+
+        // A file that cannot be read must not replace the timeout either.
+        let unreadable = CredentialConfig {
+            file: Some(directory.path().to_path_buf()),
+            ..config
+        };
+        let error = load_credential_with_command_loader(&unreadable, &backend, |_, _| async {
+            Ok(CommandCredential::TimedOut)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "credential command timed out");
+        assert!(!error.contains("could not be read"));
     }
 
     #[tokio::test]

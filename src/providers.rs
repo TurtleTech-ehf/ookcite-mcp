@@ -127,14 +127,20 @@ fn trim_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
 }
 
+/// A provider address for the status line: scheme, host, port and path. The
+/// user name, the password and the query can be secret, and a value that is no
+/// `http` address can be one as a whole.
 pub fn display_base(base: &str) -> String {
-    let Ok(mut url) = Url::parse(base) else {
-        return trim_base(base);
+    let address = Url::parse(base)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let Some(mut url) = address else {
+        return "(not an http address)".into();
     };
-    if url.password().is_some() || !url.username().is_empty() {
-        let _ = url.set_password(None);
-        let _ = url.set_username("");
-    }
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
     trim_base(url.as_str())
 }
 
@@ -148,5 +154,21 @@ mod tests {
         assert_eq!(shown, "http://127.0.0.1:9/crossref");
         assert!(!shown.contains("secret"));
         assert!(!shown.contains("user"));
+    }
+
+    #[test]
+    fn display_base_shows_nothing_that_can_be_a_secret() {
+        for (base, shown) in [
+            ("https://api.example.org/", "https://api.example.org"),
+            (
+                "https://api.example.org/works?api_key=secret#secret",
+                "https://api.example.org/works",
+            ),
+            ("user:secret@api.example.org/works", "(not an http address)"),
+            ("secret@api.example.org", "(not an http address)"),
+            ("api.example.org?api_key=secret", "(not an http address)"),
+        ] {
+            assert_eq!(display_base(base), shown);
+        }
     }
 }

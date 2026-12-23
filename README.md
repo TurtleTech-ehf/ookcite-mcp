@@ -38,6 +38,11 @@ An existing API key remains supported:
 npx @turtletech/ookcite-mcp setup --key YOUR_API_KEY
 ```
 
+Setup asks the server about the key first. A key the server refuses is not
+written, and an OokCite entry that already exists stays as it is. For a server
+of your own, set `OOKCITE_API` when you run setup: the key is checked there, and
+the address goes into the client configuration next to the key.
+
 No API key required for basic usage (20 lookups/day): `format_citation` and a
 small plaintext `import_bibliography` (omit `collection`, up to 20 items).
 [Sign up](https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp) for more.
@@ -162,11 +167,13 @@ reference. With none of them the server starts anonymous. `setup --key` remains
 available for existing deployments that intentionally keep the key in client
 configuration.
 
-Credential retrieval obeys two constraints:
+Credential retrieval obeys three constraints:
 
 - Retrieval receives closed standard input, so it cannot consume MCP JSON-RPC.
 - Retrieval is bounded by `OOKCITE_API_KEY_TIMEOUT`, which defaults to 10
   seconds, and its output is never copied into diagnostics.
+- A command that fails or runs out of time stops the server. The next source is
+  not tried, because it can hold the key of another account.
 
 Consult your client's MCP documentation for its configuration-file location.
 Use the `mcpServers.ookcite` JSON above when automatic setup is unavailable,
@@ -177,7 +184,8 @@ Optional env (stdio MCP, all clients):
 | Variable | Purpose |
 | -------- | ------- |
 | `OOKCITE_API_KEY` | Higher rate limits + collection tools (optional for basic lookup/format) |
-| `OOKCITE_API` | Override API base URL (default `https://ookcite-api.turtletech.us`) |
+| `OOKCITE_API` | Override API base URL (default `https://ookcite-api.turtletech.us`). `setup` copies it into the client configuration |
+| `OOKCITE_DASHBOARD_API` | Dashboard for `setup --connect` and the remote Ridley tools (default `https://dashboard-api.turtletech.us/api/v1`). Has to be `https`; plain `http` works for this machine only. `setup` copies it too |
 | `OOKCITE_MCP_READ_ONLY` | `1` hard-disables collection mutations (review / CI automation) |
 | `OOKCITE_MCP_ALLOW_MUTATE` | `0` denies mutations; unset or `1` allows (API key still required server-side) |
 | `OOKCITE_STARTUP_PROBES` | `1` runs auth + npm update checks on **stderr** before accepting MCP connections (default off for faster connect) |
@@ -336,7 +344,11 @@ eduGenAI Chat, after `ookcite-api.turtletech.us` is whitelisted:
 | `OOKCITE_MCP_HTTP_AUTH` | `oauth` for sign-in, `bearer` for your own copy, or `none` |
 | `OOKCITE_MCP_OIDC_ISSUER` | Sign-in issuer. Required when auth is `oauth` |
 | `OOKCITE_MCP_OIDC_AUDIENCE` | Token audience. Required when auth is `oauth`. A token without it is refused |
+| `OOKCITE_MCP_RESOURCE` | Public https address of the endpoint, for example `https://mcp.example.org/mcp`. Clients look up the sign-in there. Defaults to the audience, which has to be an address then |
 | `OOKCITE_MCP_OIDC_SCOPE` | Required scope (default `openid`) |
+| `OOKCITE_MCP_OIDC_EXTRA_ISSUERS` | Further issuers whose tokens are accepted, comma-separated |
+| `OOKCITE_MCP_OIDC_EXTRA_AUDIENCES` | One audience for each of these issuers, in the same order |
+| `OOKCITE_MCP_BIND` | Address and port to listen on (default `127.0.0.1:8080`). `--bind` wins |
 | `OOKCITE_MCP_PATH` | MCP path (default `/mcp`) |
 | `OOKCITE_MCP_ALLOWED_HOSTS` | Extra `Host` names, comma-separated. Loopback is always allowed |
 | `OOKCITE_MCP_ALLOWED_ORIGINS` | Browser `Origin` values that may call the endpoint. A missing Origin is allowed |

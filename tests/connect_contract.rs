@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ookcite_mcp::connect::{
-    callback_state_matches, connection_config_env, device_poll_delay, finalize_installation,
-    generate_pkce, open_browser_or_device, poll_device_until_authorized, random_journey_id,
-    random_token, redact_diagnostic, verify_readiness, ConnectError, ConnectMode, ConnectSecrets,
-    DashboardClient, DevicePoll, LoopbackListener, Pkce, StartBrowserRequest, StartDeviceRequest,
+    callback_state_matches, connection_config_env, dashboard_base, device_poll_delay,
+    finalize_installation, generate_pkce, open_browser_or_device, poll_device_until_authorized,
+    random_journey_id, random_token, redact_diagnostic, verify_readiness, ConnectError,
+    ConnectMode, ConnectSecrets, DashboardClient, DevicePoll, LoopbackListener, Pkce,
+    StartBrowserRequest, StartDeviceRequest, DASHBOARD_API,
 };
 use ookcite_mcp::credentials::{
     choose_source, load_credential, load_credential_with_command_loader, CommandCredential,
@@ -18,7 +19,7 @@ use ookcite_mcp::credentials::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::oneshot;
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{any, body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -864,6 +865,65 @@ async fn exchange_readiness_and_receipt_complete_without_diagnostic_leakage() {
         .redeem_receipt(&exchanged.installation_receipt)
         .await
         .unwrap();
+}
+
+#[test]
+fn the_dashboard_has_to_be_an_https_address() {
+    for unset in [None, Some(""), Some(" / ")] {
+        assert_eq!(dashboard_base(unset).as_deref(), Ok(DASHBOARD_API));
+    }
+    for accepted in [
+        "https://dashboard.example.org/api/v1",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080/api",
+        "http://[::1]:8080",
+    ] {
+        let written = format!(" {accepted}/ ");
+        assert_eq!(dashboard_base(Some(&written)).as_deref(), Ok(accepted));
+    }
+    for refused in [
+        "http://dashboard.example.org",
+        "http://10.0.0.5:8080",
+        "http://localhost.example.org",
+        "https://ada:secret@dashboard.example.org",
+        "https://dashboard.example.org/api?key=secret",
+        "ftp://dashboard.example.org",
+        "dashboard.example.org",
+    ] {
+        let error = dashboard_base(Some(refused)).expect_err(refused);
+        assert!(error.contains("OOKCITE_DASHBOARD_API"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn sign_in_codes_and_keys_do_not_follow_a_redirect() {
+    let elsewhere = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "api_key": KEY,
+            "installation_receipt": "receipt-secret-value",
+            "authenticated": true,
+            "plan": "Free",
+            "lookups_remaining": 60,
+            "lookups_limit": 60
+        })))
+        .mount(&elsewhere)
+        .await;
+    let server = MockServer::start().await;
+    let location = format!("{}/moved", elsewhere.uri());
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+        .mount(&server)
+        .await;
+
+    let exchanged = DashboardClient::new(server.uri())
+        .exchange("authorization-code", VERIFIER, "state-value-123456")
+        .await;
+    assert_eq!(exchanged.unwrap_err(), ConnectError::Unavailable);
+    let readiness = verify_readiness(&server.uri(), &SecretString::from(KEY.to_string())).await;
+    assert_eq!(readiness.unwrap_err(), ConnectError::Unavailable);
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
