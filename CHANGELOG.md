@@ -2,6 +2,59 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.12](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.11..v0.8.12) - 2026-12-23
+Export a bibliography again if one of these concerns it. Older versions wrote
+
+- `@article` for an entry that was added as `@misc`, `@manual` or `@proceedings` and has no source entry on this
+  machine, and `@misc` for an edited book, a section of a book or a dissertation;
+- the editors of a book as its authors, and a name with the word "and" as two people. Some names with a hyphen were
+  missing;
+- a DOI together with its address, `Nmr` for `NMR` in a title that the publisher deposited in capitals, and a title
+  such as "T < 10 K and P > 5 GPa" without the part between the two signs;
+- a formula such as `$\Lambda$` in a title with a brace inside, so that the document did not compile;
+- a brace without a partner as it was, so that BibTeX could not read the entries behind it.
+
+A command that reads a file or runs a program, such as `\input`, is printed as text when it comes from a record.
+
+For imported collections and local edits:
+
+- Each collection has an override file of its own. "My Papers" and "My_Papers" shared one. An older file is read for
+  each of them until it has its own.
+- An edit stays with its entry when two entries have the same DOI, and when the DOI itself is edited.
+- `enrich=true` also fills the number of a report, the chapter, the editors of a volume, the version and the article
+  number.
+
+`cite_while_writing` takes two words for the same one only when they have the same stem. "Electrode" no longer counts
+for "electron", so the label `high` appears less often.
+
+A server that was started with `serve` ends on SIGTERM. Calls that are under way get eight seconds.
+
+#### Bugfixes
+- (**discovery**) count only the same word as a shared word - (07858c6) - Rohit Goswami
+- (**export**) print a command from a record instead of obeying it - (4bd0d45) - Rohit Goswami
+- (**export**) keep the formulas and commands of a title whole - (bc6a04c) - Rohit Goswami
+- (**export**) give every record its own entry type - (9d46060) - Rohit Goswami
+- (**export**) fill every field of an imported entry with enrich=true - (398adc6) - Rohit Goswami
+- (**export**) read years and markup the way they are stored - (39d85ef) - Rohit Goswami
+- (**export**) keep short forms in a title in capitals - (025e4ae) - Rohit Goswami
+- (**export**) print the DOI itself and compare addresses by DOI - (c49a4df) - Rohit Goswami
+- (**export**) keep every author with the whole name - (acdc0cf) - Rohit Goswami
+- (**export**) keep every value inside its BibTeX field - (a202169) - Rohit Goswami
+- (**import**) pair entries that share a DOI by their titles - (bcf865d) - Rohit Goswami
+- (**overrides**) apply cleared keys, new years and loose sources correctly - (fd8e95b) - Rohit Goswami
+- (**overrides**) keep an edit with the entry it was made for - (9753ceb) - Rohit Goswami
+- (**overrides**) give every collection an override file of its own - (2b54ff9) - Rohit Goswami
+- (**serve**) let calls finish when the server is stopped - (f7f0451) - Rohit Goswami
+#### Documentation
+- describe the brace rule and list a release note once - (722a827) - Rohit Goswami
+#### Continuous Integration
+- test a landing branch before it reaches develop - (1a085d8) - Rohit Goswami
+- audit history for files at or above 1M - (bcee22c) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (25a9006) - Rohit Goswami
+- (**release**) merge v0.8.11 back into develop - (247c7ea) - Rohit Goswami
+
+- - -
 ## [v0.8.11](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.10..v0.8.11) - 2026-12-23
 #### Bugfixes
 - (**check**) do not recommend a retracted published version - (92ddfdb) - Rohit Goswami
