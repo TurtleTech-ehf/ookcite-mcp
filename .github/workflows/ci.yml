@@ -2,12 +2,19 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    # A landing branch is tested before it reaches develop.
+    branches: [main, develop, 'land/**']
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
+
+# On a landing branch one run at a time: the newest push waits, and an older
+# push that is still waiting gives way to it.
+concurrency:
+  group: ci-${{ startsWith(github.ref, 'refs/heads/land/') && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
