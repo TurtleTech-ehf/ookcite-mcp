@@ -529,6 +529,60 @@ pub fn escape_latex_specials(value: &str) -> String {
     out
 }
 
+/// Commands that do more than set text: they read or write a file, run a
+/// program, end the document, or change what another command means.
+const ACTIVE_COMMANDS: &str = "\
+    AddToHook AtBeginDocument AtEndDocument DeclareDocumentCommand DeclareRobustCommand \
+    ExpandArgs ExplSyntaxOn IfFileExists InputIfFileExists LoadClass NewDocumentCommand \
+    ProvideDocumentCommand RenewDocumentCommand RequirePackage ShellEscape UseName VerbatimInput \
+    addbibresource begin bibliography bye catcode csdef csname csuse def directlua documentclass \
+    edef end endcsname endinput expandafter filedump futurelet gdef immediate import include \
+    includegraphics includepdf input inputminted latelua let letcs loop lstinputlisting luadirect \
+    luaexec newcommand openin openout pdffiledump pdfximage providecommand read readline \
+    renewcommand scantextokens scantokens special subfile subimport typein usepackage \
+    verbatiminput write xdef";
+
+fn is_active_command(name: &str) -> bool {
+    // A condition without an end skips the rest of the file. `\iff` is a symbol.
+    (name.starts_with("if") && name != "iff")
+        || ACTIVE_COMMANDS
+            .split_whitespace()
+            .any(|active| active == name)
+}
+
+/// Text of a record, in which such a command is printed and not obeyed.
+///
+/// Whoever deposits a work writes its record, and TeX would run the command
+/// with the rights of the person who cites the work. Accents, fonts and
+/// formulas stay as they are.
+pub(crate) fn print_active_commands(value: &str) -> String {
+    let mut chars: Vec<char> = value.chars().collect();
+    // TeX reads `^^69` as an `i`, in the name of a command too.
+    chars.dedup_by(|next, kept| *next == '^' && *kept == '^');
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let Some((name, end)) = command_name(&chars, index + 1) else {
+            out.extend(chars.iter().skip(index).take(2));
+            index += 2;
+            continue;
+        };
+        out.push_str(if is_active_command(&name) {
+            r"\textbackslash{}"
+        } else {
+            r"\"
+        });
+        out.push_str(&name);
+        index = end;
+    }
+    out
+}
+
 /// Index after the formula or the command that starts at `index`. A command
 /// is a backslash with a name or with one other character.
 pub(crate) fn formula_or_command_end(chars: &[char], index: usize) -> Option<usize> {
@@ -1818,6 +1872,38 @@ mod tests {
         assert_eq!(web.source.entry_type, "manual");
         assert_eq!(web.source.field("title"), Some("A page"));
         assert_eq!(web.source.field("url"), Some("https://example.org/page"));
+    }
+
+    #[test]
+    fn a_command_that_does_more_than_set_text_is_printed() {
+        for (value, printed) in [
+            (
+                r"\input{/etc/passwd}",
+                r"\textbackslash{}input{/etc/passwd}",
+            ),
+            (
+                r"\immediate\write18{id}",
+                r"\textbackslash{}immediate\textbackslash{}write18{id}",
+            ),
+            (
+                r"\csname input\endcsname x",
+                r"\textbackslash{}csname input\textbackslash{}endcsname x",
+            ),
+            (r"\iffalse x", r"\textbackslash{}iffalse x"),
+            (r"\^^69nput x", r"\^69nput x"),
+            (r"^^5cinput x", r"^5cinput x"),
+        ] {
+            assert_eq!(print_active_commands(value), printed);
+            assert_eq!(print_active_commands(printed), printed, "a second pass");
+        }
+        for text in [
+            r#"\"Ubung \o \v{S} \textit{ab initio} $\alpha \iff \inf x^2$ \& \_"#,
+            r"\\input is a new line and a word",
+            "a\\",
+            "",
+        ] {
+            assert_eq!(print_active_commands(text), text);
+        }
     }
 
     #[test]

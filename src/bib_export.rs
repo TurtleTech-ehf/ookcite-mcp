@@ -688,9 +688,9 @@ fn additions_from_provider(
     let mut out = Vec::new();
     let mut push = |name: &str, value: Option<String>| {
         let value = value.unwrap_or_default();
-        let value = crate::bib_source::text_value(value.trim());
+        let value = plain_value(name, crate::bib_source::text_value(value.trim()));
         if !value.is_empty() {
-            out.push((name.to_string(), value.to_string()));
+            out.push((name.to_string(), value));
         }
     };
     let text = |value: &Option<String>| {
@@ -1445,10 +1445,28 @@ fn caller_or_text(name: &str, value: &str, locked: &HashSet<String>) -> String {
     }
 }
 
-/// A field with plain text. An address is copied as it is.
+/// A field with plain text or with an address.
 fn push_plain(fields: &mut Vec<String>, name: &str, value: &str) {
-    let value = crate::bib_source::text_value(value);
-    fields.extend(crate::bib_source::format_field_line(name, value, " = "));
+    let value = plain_value(name, crate::bib_source::text_value(value));
+    fields.extend(crate::bib_source::format_field_line(name, &value, " = "));
+}
+
+/// `value` with nothing in it that TeX would obey. No address has a command,
+/// so the start of one is percent-encoded there.
+fn plain_value(name: &str, value: &str) -> String {
+    if !matches!(name, "doi" | "url" | "eprint") {
+        return crate::bib_source::print_active_commands(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek()) {
+            ('\\', Some(next)) if next.is_ascii_alphabetic() => out.push_str("%5C"),
+            ('^', Some('^')) => out.push_str("%5E"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn format_people(people: &[Person]) -> Option<String> {
@@ -1952,8 +1970,9 @@ fn needs_brace(word: &str, first: bool, title_cased: bool) -> bool {
 
 fn escape_bib_text(value: &str) -> String {
     // Same rules as the source renderer: `\_` outside `\url` / `\href` and
-    // outside math, and those commands copied unchanged.
-    crate::bib_source::escape_latex_specials(value)
+    // outside math, and those commands copied unchanged. The text is not the
+    // caller's, so a command that does more than set text is printed.
+    crate::bib_source::escape_latex_specials(&crate::bib_source::print_active_commands(value))
 }
 
 /// Plain text of a provider string: HTML entities decoded, JATS, HTML and
@@ -3534,6 +3553,32 @@ mod tests {
             ),
         ] {
             assert_eq!(display_title(title), printed);
+        }
+    }
+
+    #[test]
+    fn a_command_from_a_record_is_printed_and_not_obeyed() {
+        let bib = bib_of(json!({
+            "crossref": {
+                "type": "journal-article",
+                "title": [r"Decay of $\Lambda$ baryons \input{/etc/passwd}"],
+                "container-title": [r"Letters \write18{id}"],
+                "DOI": r"10.5555/a\input{b}",
+                "volume": r"\input{c}",
+                "issue": r"\input{d}",
+                "page": r"\input{e}",
+                "author": [{"family": r"\input{f}", "given": r"\input{g}"}]
+            }
+        }));
+        for command in [r"\input", r"\write"] {
+            assert!(!bib.contains(command), "{command}: {bib}");
+        }
+        for field in [
+            r"title = {Decay of $\Lambda$ baryons \textbackslash{}input{/etc/passwd}}",
+            r"volume = {\textbackslash{}input{c}}",
+            r"doi = {10.5555/a%5Cinput{b}}",
+        ] {
+            assert!(bib.contains(field), "{field}: {bib}");
         }
     }
 

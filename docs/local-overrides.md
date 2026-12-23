@@ -115,5 +115,6 @@ A source entry follows the normalisation list above. For a record that has no so
 - Whitespace is collapsed, with no space before closing punctuation.
 - An em dash becomes `---`, an en dash or a spaced hyphen becomes `--`, and Unicode hyphens become `-`.
 - Initials print as `S. R.`, not `S.r.`.
+- A command that does more than set text, such as one that reads a file, runs a program or defines another command, is printed as text: `\input` becomes `\textbackslash{}input`. Accents, fonts and formulas are kept.
 - Titles keep acronyms, internal capitals and names braced. In a title-case title the other capitals are left to the style, so a sentence-casing style prints every reference in one case. A lowercase `python`, `gaussian`, `bayesian` or `hessian` exports as the braced name. Brace groups in a caller title are copied unchanged.
 - With `software_entry=misc`, a software record gets `howpublished` from its publisher (for example `Zenodo`) and a `note` of `Software, version 0.16.2` or, for a Zenodo concept DOI, `Software, all versions`. A caller `howpublished` or `note` wins.
