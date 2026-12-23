@@ -167,11 +167,13 @@ reference. With none of them the server starts anonymous. `setup --key` remains
 available for existing deployments that intentionally keep the key in client
 configuration.
 
-Credential retrieval obeys two constraints:
+Credential retrieval obeys three constraints:
 
 - Retrieval receives closed standard input, so it cannot consume MCP JSON-RPC.
 - Retrieval is bounded by `OOKCITE_API_KEY_TIMEOUT`, which defaults to 10
   seconds, and its output is never copied into diagnostics.
+- A command that fails or runs out of time stops the server. The next source is
+  not tried, because it can hold the key of another account.
 
 Consult your client's MCP documentation for its configuration-file location.
 Use the `mcpServers.ookcite` JSON above when automatic setup is unavailable,
