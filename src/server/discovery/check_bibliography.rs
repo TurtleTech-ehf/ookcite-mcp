@@ -5,8 +5,9 @@
 //! found from the title when it is missing and the match is strict), a
 //! retraction, withdrawal, or expression of concern read from the publisher
 //! record, and, for a preprint, the published version the publisher
-//! records. Across entries it groups duplicates. Field-by-field comparison
-//! with the record stays with `audit_bibliography`.
+//! records and any such notice about that version. Across entries it groups
+//! duplicates. Field-by-field comparison with the record stays with
+//! `audit_bibliography`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -39,6 +40,11 @@ const MIN_DUPLICATE_TITLE_CHARS: usize = 12;
 /// OokCite calls one title lookup makes: resolve, reverse, and the lookup of
 /// the DOI they find. The quota check counts all three.
 const TITLE_LOOKUP_COST: usize = 3;
+
+/// Published versions read for one paste beyond those it lists itself.
+const MAX_PUBLISHED_READS: usize = 32;
+
+const NO_PROVIDER_RECORD: &str = "no Crossref or DataCite record was read";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -472,7 +478,7 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
             let unread = match (provider, provider_error, corpus_notices) {
                 (Some(_), None, _) | (_, None, Some(_)) => None,
                 (_, Some(error), _) => Some(first_line(error)),
-                (None, None, None) => Some("no Crossref or DataCite record was read".to_string()),
+                (None, None, None) => Some(NO_PROVIDER_RECORD.to_string()),
             };
             let notices = crate::bib_audit::resolved_notices(
                 metadata,
@@ -495,6 +501,53 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
 
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Published versions that the preprints of a paste name and that are no
+/// entries of it, in the order of the entries.
+fn unread_published_versions(founds: &[Found], states: &HashMap<String, DoiState>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    founds
+        .iter()
+        .filter_map(|found| match states.get(found.doi()?)? {
+            DoiState::Read(facts) => facts.preprint.as_ref(),
+            _ => None,
+        })
+        .flat_map(|preprint| &preprint.published)
+        .filter(|doi| !states.contains_key(*doi) && seen.insert(*doi))
+        .take(MAX_PUBLISHED_READS)
+        .cloned()
+        .collect()
+}
+
+/// What is known about the published version of a preprint.
+enum Version<'a> {
+    Sound,
+    /// The gravest notice about it, and the lines of all of them.
+    Noticed(Status, String),
+    Unread(&'a str),
+}
+
+fn published_version<'a>(doi: &str, states: &'a HashMap<String, DoiState>) -> Version<'a> {
+    let facts = match states.get(doi) {
+        Some(DoiState::Read(facts)) => facts,
+        Some(DoiState::Upstream(reason)) => return Version::Unread(reason),
+        _ => return Version::Unread("its record was not read"),
+    };
+    let serious: Vec<(Status, String)> = facts
+        .notices
+        .iter()
+        .filter_map(|notice| Some((notice_status(notice.kind)?, notice.line())))
+        .collect();
+    let lines: Vec<&str> = serious.iter().map(|(_, line)| line.as_str()).collect();
+    match (
+        serious.iter().map(|(status, _)| *status).min(),
+        &facts.unread,
+    ) {
+        (Some(worst), _) => Version::Noticed(worst, lines.join("; ")),
+        (None, Some(reason)) => Version::Unread(reason),
+        (None, None) => Version::Sound,
+    }
 }
 
 // ----------------------------------------------------- DOI resolution
@@ -731,18 +784,39 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
                         }
                     }
                     versions => {
-                        let listed = versions
-                            .iter()
-                            .map(|doi| format!("doi:{doi}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        row.notes.push(format!(
-                            "preprint ({}); published version {listed}. Cite the published version.",
-                            preprint.basis
-                        ));
-                        if row.status == Status::Ok {
-                            row.status = Status::Upgrade;
+                        let mut citable = Vec::new();
+                        let mut remarks = Vec::new();
+                        let mut gravest = Status::Upgrade;
+                        for doi in versions {
+                            let version = format!("published version doi:{doi}");
+                            match published_version(doi, states) {
+                                Version::Sound => citable.push(format!("doi:{doi}")),
+                                Version::Unread(reason) => {
+                                    citable.push(format!("doi:{doi}"));
+                                    remarks.push(format!(
+                                        "{version} was not checked for a retraction: {reason}"
+                                    ));
+                                }
+                                Version::Noticed(status, lines) => {
+                                    gravest = gravest.min(status);
+                                    remarks.push(format!(
+                                        "{version}: {lines}. Do not cite it as sound work."
+                                    ));
+                                }
+                            }
                         }
+                        let basis = preprint.basis;
+                        if citable.is_empty() {
+                            row.notes.push(format!("preprint ({basis})"));
+                            row.status = row.status.min(gravest);
+                        } else {
+                            row.notes.push(format!(
+                                "preprint ({basis}); published version {}. Cite the published version.",
+                                citable.join(", ")
+                            ));
+                            row.status = row.status.min(Status::Upgrade);
+                        }
+                        row.notes.extend(remarks);
                     }
                 }
             }
@@ -989,13 +1063,29 @@ impl Server {
             Err(error) => Found::Failed(first_line(&error)),
         }
     }
+
+    /// The Crossref or DataCite record of a published version. It is no entry
+    /// of the paste, so OokCite is not asked and nothing is metered.
+    async fn published_version_state(&self, doi: &str) -> DoiState {
+        let (provider, unread) = match self.provider_record(doi).await {
+            Ok(Some(record)) => (Some(record), None),
+            Ok(None) => (None, Some(NO_PROVIDER_RECORD.to_string())),
+            Err(error) => (None, Some(first_line(&error))),
+        };
+        DoiState::Read(DoiFacts {
+            notices: crate::bib_audit::notices_from_provider(provider.as_ref()),
+            about: crate::bib_audit::notice_about(provider.as_ref()),
+            preprint: None,
+            unread,
+        })
+    }
 }
 
 #[tool_router(router = check_bibliography_tool_router, vis = "pub(super)")]
 impl Server {
     #[tool(
         name = "check_bibliography",
-        description = "Check a pasted BibTeX or RIS bibliography for what a reference manager hides. For each entry it reports the DOI (the one written, or one found from the title when it is missing and the title, year, and first author agree; a weak match is not guessed), a retraction, withdrawal, or expression of concern read from the Crossref or DataCite record, and, for a preprint, the published version the publisher records. It also groups duplicates: the same DOI, the same title, or a preprint next to its published version. Call this on a bibliography the user pasted, as text, before submission or before merging two lists. For a manuscript .bib compared field by field with the record (title, authors, pages) use audit_bibliography; for a collection use check_duplicates. RIS is read here and not in audit_bibliography. Every DOI looked up counts against the daily quota, and a large paste is refused up front when it cannot fit. A 429 or 402 is reported with its Retry-After and the entry is UPSTREAM, never clean.",
+        description = "Check a pasted BibTeX or RIS bibliography for what a reference manager hides. For each entry it reports the DOI (the one written, or one found from the title when it is missing and the title, year, and first author agree; a weak match is not guessed), a retraction, withdrawal, or expression of concern read from the Crossref or DataCite record, and, for a preprint, the published version the publisher records and whether that version was retracted. It also groups duplicates: the same DOI, the same title, or a preprint next to its published version. Call this on a bibliography the user pasted, as text, before submission or before merging two lists. For a manuscript .bib compared field by field with the record (title, authors, pages) use audit_bibliography; for a collection use check_duplicates. RIS is read here and not in audit_bibliography. Every DOI looked up counts against the daily quota, and a large paste is refused up front when it cannot fit. A 429 or 402 is reported with its Retry-After and the entry is UPSTREAM, never clean.",
         annotations(
             title = "Check bibliography",
             read_only_hint = true,
@@ -1136,7 +1226,7 @@ impl Server {
             .collect();
         let outcomes: Vec<(String, DoiOutcome)> =
             stream::iter(inspections).buffered(conc).collect().await;
-        let states: HashMap<String, DoiState> = outcomes
+        let mut states: HashMap<String, DoiState> = outcomes
             .iter()
             .map(|(doi, outcome)| (doi.clone(), state_from_outcome(doi, outcome)))
             .collect();
@@ -1144,6 +1234,20 @@ impl Server {
             .into_iter()
             .map(|found| unless_a_notice(found, &states))
             .collect();
+
+        let versions: Vec<_> = unread_published_versions(&founds, &states)
+            .into_iter()
+            .map(|doi| {
+                let server = self.clone();
+                async move {
+                    let state = server.published_version_state(&doi).await;
+                    (doi, state)
+                }
+            })
+            .collect();
+        let versions: Vec<(String, DoiState)> =
+            stream::iter(versions).buffered(conc).collect().await;
+        states.extend(versions);
 
         render_check(format_label, &entries, &founds, &states)
     }
@@ -1310,6 +1414,13 @@ mod tests {
                     {"relationType": "IsPreprintOf", "relatedIdentifierType": "DOI", "relatedIdentifier": "10.5555/pub.2022"}
                 ]
             })),
+        )
+        .await;
+        mount_doi(
+            mock,
+            "10.5555/pub.2022",
+            Some(plain("10.5555/pub.2022")),
+            None,
         )
         .await;
         mount_doi(
@@ -1522,6 +1633,100 @@ mod tests {
                 "retracted by doi:10.5555/notice.2020 [source: crossref]"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_retracted_published_version_is_not_recommended() {
+        let _key = EnvGuard::unset("OOKCITE_API_KEY");
+        let mock = MockServer::start().await;
+        let preprint = |published: &[&str]| {
+            let published: Vec<Value> = published
+                .iter()
+                .map(|doi| json!({"id-type": "doi", "id": doi}))
+                .collect();
+            json!({"type": "posted-content", "relation": {"is-preprint-of": published}})
+        };
+        let retracted = json!({
+            "type": "journal-article",
+            "updated-by": [{"type": "retraction", "DOI": "10.5555/notice.2023", "updated": {"date-parts": [[2023, 4]]}}]
+        });
+        for (doi, record) in [
+            (
+                "10.5555/pre.one",
+                Some(preprint(&["10.5555/pub.retracted"])),
+            ),
+            (
+                "10.5555/pre.two",
+                Some(preprint(&["10.5555/pub.retracted", "10.5555/pub.sound"])),
+            ),
+            (
+                "10.5555/pre.three",
+                Some(preprint(&["10.5555/pub.unknown"])),
+            ),
+            ("10.5555/pub.retracted", Some(retracted)),
+            (
+                "10.5555/pub.sound",
+                Some(json!({"type": "journal-article"})),
+            ),
+        ] {
+            mount_doi(&mock, doi, record, None).await;
+        }
+
+        let bib = "@misc{one, title={One}, doi={10.5555/pre.one}}\n\
+                   @misc{two, title={Two}, doi={10.5555/pre.two}}\n\
+                   @misc{three, title={Three}, doi={10.5555/pre.three}}";
+        let text = server(&mock)
+            .check_bibliography(Parameters(args(bib)))
+            .await;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1..11],
+            [
+                "Summary: 1 RETRACTED, 2 UPGRADE; 0 duplicate group(s)",
+                "[one] RETRACTED doi:10.5555/pre.one (misc)",
+                "    preprint (Crossref type posted-content)",
+                "    published version doi:10.5555/pub.retracted: retracted by doi:10.5555/notice.2023 on 2023-04 [source: crossref]. Do not cite it as sound work.",
+                "[two] UPGRADE doi:10.5555/pre.two (misc)",
+                "    preprint (Crossref type posted-content); published version doi:10.5555/pub.sound. Cite the published version.",
+                "    published version doi:10.5555/pub.retracted: retracted by doi:10.5555/notice.2023 on 2023-04 [source: crossref]. Do not cite it as sound work.",
+                "[three] UPGRADE doi:10.5555/pre.three (misc)",
+                "    preprint (Crossref type posted-content); published version doi:10.5555/pub.unknown. Cite the published version.",
+                "    published version doi:10.5555/pub.unknown was not checked for a retraction: no Crossref or DataCite record was read",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn published_versions_are_read_once_and_in_the_order_of_the_paste() {
+        let read = |published: Vec<String>| {
+            DoiState::Read(DoiFacts {
+                notices: Vec::new(),
+                about: Vec::new(),
+                preprint: Some(PreprintFacts {
+                    published,
+                    basis: "Crossref type posted-content",
+                    publisher_checked: true,
+                }),
+                unread: None,
+            })
+        };
+        let entry = |n: usize| format!("10.5555/pre.{n}");
+        let version = |n: usize| format!("10.5555/pub.{n}");
+        let mut states: HashMap<String, DoiState> = (0..40)
+            .map(|n| (entry(n), read(vec![version(n), version(0)])))
+            .collect();
+        // Listed in the paste as well, so its record was read before.
+        states.insert(version(1), read(Vec::new()));
+        let founds: Vec<Found> = (0..40).map(|n| Found::Given(entry(n))).collect();
+        let expected: Vec<String> = std::iter::once(0)
+            .chain(2..40)
+            .take(MAX_PUBLISHED_READS)
+            .map(version)
+            .collect();
+        assert_eq!(unread_published_versions(&founds, &states), expected);
+        let limit = format!("up to {MAX_PUBLISHED_READS} published versions");
+        assert!(include_str!("../../../README.md").contains(&limit));
     }
 
     #[test]
@@ -2790,6 +2995,7 @@ mod tests {
         for doi in [
             "10.5555/clean.2020",
             "10.5555/pub.2021",
+            "10.5555/pub.2022",
             "10.5555/found.2018",
         ] {
             states.insert(doi.to_string(), read(vec![], None));

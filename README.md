@@ -646,15 +646,23 @@ when the entry has none), a retraction, withdrawal, or expression of concern
 from the Crossref or DataCite record, and, for a preprint, the published
 version the publisher records (`UPGRADE`). Crossref lists the notices of the
 publisher and those Retraction Watch found. An entry that cites the notice and
-not the article keeps its status and gets a line that says so. A DOI found from a title is accepted
-only when the title agrees closely, the year or the first author can be
-compared, and neither conflicts; otherwise the entry stays `NO DOI` and the
-closest record is named, not used. Duplicates are grouped by DOI, by title (when year and first author
-do not conflict), and as a preprint next to its published version. Set
-`resolve_missing_dois` to false to skip title lookups.
+not the article keeps its status and gets a line that says so.
+
+A published version is recommended only when there is no such notice about it.
+If every published version of a preprint has one, the entry gets the status of
+the gravest. The records of up to 32 published versions that are not in the
+paste are read for this, and a line names each version that was not checked.
+
+A DOI found from a title is accepted only when the title agrees closely, the
+year or the first author can be compared, and neither conflicts; otherwise the
+entry stays `NO DOI` and the closest record is named, not used. Duplicates are
+grouped by DOI, by title (when year and first author do not conflict), and as a
+preprint next to its published version. Set `resolve_missing_dois` to false to
+skip title lookups.
 
 Each DOI looked up counts against the daily quota. A title lookup counts three
-times: resolve, reverse, and the lookup of the DOI they find. A paste that
+times: resolve, reverse, and the lookup of the DOI they find. Reading the
+record of a published version takes nothing from it. A paste that
 cannot fit is refused before any request. If a provider answers `429` or `402`
 for an entry, from the publisher record or from doi.org, that entry is
 `UPSTREAM` with the provider's `Retry-After`, never `OK` or `UNCHECKED`, and

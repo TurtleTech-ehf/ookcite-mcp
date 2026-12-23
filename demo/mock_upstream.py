@@ -15,6 +15,7 @@ PLAIN = lambda doi: {"DOI": doi, "type": "journal-article"}
 CROSSREF = {
     "10.5555/clean.2020": PLAIN("10.5555/clean.2020"),
     "10.5555/pub.2021": PLAIN("10.5555/pub.2021"),
+    "10.5555/pub.2022": PLAIN("10.5555/pub.2022"),
     "10.5555/found.2018": PLAIN("10.5555/found.2018"),
     "10.5555/demo.a": PLAIN("10.5555/demo.a"),
     "10.5555/demo.b": PLAIN("10.5555/demo.b"),
