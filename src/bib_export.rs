@@ -242,23 +242,35 @@ fn ris_name(person: &Person) -> String {
 }
 
 fn ris_type_tag(meta: &Value) -> &'static str {
-    let entry = meta
-        .get("entry_type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let entry = stored_type(meta).to_ascii_lowercase();
     match entry.as_str() {
-        "journal-article" | "article" | "journalarticle" => "JOUR",
-        "proceedings-article" | "inproceedings" | "conferencepaper" => "CPAPER",
-        "book" => "BOOK",
-        "book-chapter" | "incollection" | "bookchapter" => "CHAP",
-        "report" | "techreport" => "RPRT",
-        "software" => "COMP",
+        "" => "GEN",
         "preprint" | "posted-content" => "UNPD",
         "standard" => "STAND",
-        "manual" => "GEN",
-        _ => "GEN",
+        "dataset" => "DATA",
+        "webpage" | "online" => "ELEC",
+        other => match map_type(other, false) {
+            "article" => "JOUR",
+            "inproceedings" => "CPAPER",
+            "proceedings" => "CONF",
+            "book" => "BOOK",
+            "incollection" | "inbook" => "CHAP",
+            "techreport" => "RPRT",
+            "phdthesis" | "mastersthesis" => "THES",
+            "software" => "COMP",
+            "unpublished" => "UNPD",
+            "patent" => "PAT",
+            _ => "GEN",
+        },
     }
+}
+
+/// The entry type of a record. The server writes a type that it does not know
+/// as `{"Other": name}`.
+fn stored_type(meta: &Value) -> String {
+    text(meta, "entry_type")
+        .or_else(|| text(meta.get("entry_type")?, "Other"))
+        .unwrap_or_default()
 }
 
 fn push_ris_tag(out: &mut String, tag: &str, value: &str) {
@@ -1112,7 +1124,7 @@ fn scheme_free_doi(raw: &str) -> Option<String> {
 
 fn work_from_stored(meta: &Value) -> Work {
     let mut work = Work::empty();
-    work.source_type = text(meta, "entry_type").unwrap_or_default();
+    work.source_type = stored_type(meta);
     if user_fields(meta).contains("entry_type") && !work.source_type.is_empty() {
         work.entry_override = Some(work.source_type.clone());
     }
@@ -1235,7 +1247,13 @@ fn render_entry(work: &Work, key: &str, options: &BibOptions) -> String {
         };
         push_raw(&mut fields, "title", &title);
     }
-    if let Some(author) = format_people(&work.authors) {
+    // A volume that names no author prints its editors as editors.
+    let by_editors = work.edited
+        && matches!(
+            bib_type,
+            "book" | "inbook" | "proceedings" | "incollection" | "inproceedings"
+        );
+    if let Some(author) = format_people(&work.authors).filter(|_| !by_editors) {
         fields.push(format!("  author = {{{author}}}"));
     }
     if let Some(year) = work.year {
@@ -1314,7 +1332,16 @@ fn render_entry(work: &Work, key: &str, options: &BibOptions) -> String {
         }
     }
     if let Some(publisher) = &publisher {
-        push_caller_or_text(&mut fields, "publisher", publisher, &work.caller_fields);
+        // The publisher of a thesis is the school.
+        let thesis = matches!(bib_type, "phdthesis" | "mastersthesis");
+        let has_school = work.extra.iter().any(|(name, _)| name == "school");
+        let name = if thesis && !has_school {
+            "school"
+        } else {
+            "publisher"
+        };
+        let value = caller_or_text("publisher", publisher, &work.caller_fields);
+        push_raw(&mut fields, name, &value);
     }
     if bib_type == "techreport" || work.caller_fields.contains("institution") {
         if let Some(institution) = &work.institution {
@@ -1348,7 +1375,7 @@ fn render_entry(work: &Work, key: &str, options: &BibOptions) -> String {
             &crate::bib_source::prepare_field_value(value),
         );
     }
-    if !work.editors.is_empty() && (work.editors != work.authors || bib_type == "techreport") {
+    if by_editors || work.editors != work.authors || bib_type == "techreport" {
         if let Some(editor) = format_people(&work.editors) {
             fields.push(format!("  editor = {{{editor}}}"));
         }
@@ -1405,12 +1432,17 @@ fn push_caller_or_text(
     value: &str,
     locked: &HashSet<String>,
 ) {
-    let value = if locked.contains(name) {
+    push_raw(fields, name, &caller_or_text(name, value, locked));
+}
+
+/// `value` as the caller wrote it in the field `name`, or a provider's text
+/// without its markup.
+fn caller_or_text(name: &str, value: &str, locked: &HashSet<String>) -> String {
+    if locked.contains(name) {
         crate::bib_source::prepare_field_value(value)
     } else {
         escape_bib_text(&clean_text(value))
-    };
-    push_raw(fields, name, &value);
+    }
 }
 
 /// A field with plain text. An address is copied as it is.
@@ -1552,16 +1584,21 @@ fn title_key_words(title: &str) -> String {
 
 fn map_type(raw: &str, software_as_misc: bool) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "journal-article" | "article" | "article-journal" => "article",
+        "journal-article" | "journalarticle" | "article" | "article-journal" => "article",
         "proceedings-article"
         | "inproceedings"
         | "conference"
-        | "paper-conference"
-        | "proceedings" => "inproceedings",
-        "book-chapter" | "incollection" | "chapter" => "incollection",
+        | "conferencepaper"
+        | "paper-conference" => "inproceedings",
+        "proceedings" | "conferenceproceeding" => "proceedings",
+        "book-chapter" | "bookchapter" | "book-section" | "book-part" | "reference-entry"
+        | "incollection" | "chapter" => "incollection",
         "inbook" => "inbook",
-        "book" | "monograph" | "book-monograph" => "book",
-        "report" | "report-technical" | "techreport" => "techreport",
+        "book" | "monograph" | "book-monograph" | "edited-book" | "reference-book" | "book-set"
+        | "book-series" => "book",
+        "report" | "report-technical" | "report-component" | "report-series" | "techreport" => {
+            "techreport"
+        }
         "preprint" | "posted-content" => "misc",
         "software" | "softwaresourcecode" => {
             if software_as_misc {
@@ -1570,7 +1607,7 @@ fn map_type(raw: &str, software_as_misc: bool) -> &'static str {
                 "software"
             }
         }
-        "phdthesis" | "thesis" => "phdthesis",
+        "phdthesis" | "thesis" | "dissertation" => "phdthesis",
         "mastersthesis" => "mastersthesis",
         "manual" => "manual",
         "booklet" => "booklet",
@@ -3095,7 +3132,7 @@ mod tests {
         let bib = render(json!({"doi": doi, "user_fields": ["editors"]}));
         assert!(!bib.contains("editor ="), "{bib}");
 
-        // A volume with editors only: the caller's list is its byline too.
+        // A volume with editors only takes the caller's list for them.
         let volume = json!({
             "crossref": {
                 "type": "book",
@@ -3106,8 +3143,98 @@ mod tests {
         });
         let stored = json!({"doi": doi, "editor": editor});
         let bib = render_works(&[assemble(&stored, Some(&volume))], &BibOptions::default());
-        assert!(bib.contains("author = {Smith, A.}"), "{bib}");
+        assert!(bib.contains("editor = {Smith, A.}"), "{bib}");
+        assert!(!bib.contains("author ="), "{bib}");
         assert!(!bib.contains("Løvstad"), "{bib}");
+    }
+
+    #[test]
+    fn every_record_gets_its_own_entry_type() {
+        let ris_of = |entry_type: &Value| {
+            render_single_ris("", &json!({"title": "A work", "entry_type": entry_type}))
+        };
+        for (kind, bib_type, ris_type) in [
+            ("journal-article", "article", "JOUR"),
+            ("proceedings-article", "inproceedings", "CPAPER"),
+            ("proceedings", "proceedings", "CONF"),
+            ("monograph", "book", "BOOK"),
+            ("edited-book", "book", "BOOK"),
+            ("reference-book", "book", "BOOK"),
+            ("book-section", "incollection", "CHAP"),
+            ("reference-entry", "incollection", "CHAP"),
+            ("report-component", "techreport", "RPRT"),
+            ("dissertation", "phdthesis", "THES"),
+            ("standard", "misc", "STAND"),
+            ("dataset", "misc", "DATA"),
+            ("posted-content", "misc", "UNPD"),
+            ("component", "misc", "GEN"),
+        ] {
+            let bib = bib_of(json!({"crossref": {"type": kind, "title": ["A work"]}}));
+            assert!(bib.starts_with(&format!("@{bib_type}{{")), "{kind}: {bib}");
+            let ris = ris_of(&json!(kind));
+            assert!(
+                ris.starts_with(&format!("TY  - {ris_type}\n")),
+                "{kind}: {ris}"
+            );
+        }
+        // The server has eleven names of its own and writes any other as an object.
+        for (stored, bib_type, ris_type) in [
+            (json!("Article"), "article", "JOUR"),
+            (json!("InCollection"), "incollection", "CHAP"),
+            (json!("Thesis"), "phdthesis", "THES"),
+            (json!("Webpage"), "misc", "ELEC"),
+            (json!({"Other": "manual"}), "manual", "GEN"),
+            (json!({"Other": "misc"}), "misc", "GEN"),
+            (json!({"Other": "proceedings"}), "proceedings", "CONF"),
+            (json!({"Other": "preprint"}), "misc", "UNPD"),
+        ] {
+            let ris = ris_of(&stored);
+            assert!(
+                ris.starts_with(&format!("TY  - {ris_type}\n")),
+                "{stored}: {ris}"
+            );
+            let record = json!({"title": "A work", "entry_type": stored});
+            let bib = render_stored_entries(&[record]).expect("citation keys");
+            assert!(
+                bib.starts_with(&format!("@{bib_type}{{")),
+                "{stored}: {bib}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edited_volume_names_its_editors_and_a_thesis_its_school() {
+        let edited = |kind: &str| {
+            bib_of(json!({"crossref": {
+                "type": kind,
+                "title": ["Minerals"],
+                "editor": [{"given": "Ada", "family": "Pell"}]
+            }}))
+        };
+        for kind in ["edited-book", "proceedings", "book-chapter"] {
+            let bib = edited(kind);
+            assert!(bib.contains("editor = {Pell, Ada}"), "{kind}: {bib}");
+            assert!(!bib.contains("author ="), "{kind}: {bib}");
+        }
+        // `@misc` has no editor.
+        let bib = edited("posted-content");
+        assert!(bib.contains("author = {Pell, Ada}"), "{bib}");
+        assert!(!bib.contains("editor ="), "{bib}");
+
+        let thesis = json!({
+            "title": "A thesis",
+            "entry_type": "Thesis",
+            "publisher": "University of R&amp;D"
+        });
+        let bib = render_stored_entries(std::slice::from_ref(&thesis)).expect("citation keys");
+        assert!(bib.contains(r"school = {University of R\&D}"), "{bib}");
+        assert!(!bib.contains("publisher ="), "{bib}");
+        let mut named = thesis;
+        named["school"] = json!("Own School");
+        named["user_fields"] = json!(["school"]);
+        let bib = render_stored_entries(&[named]).expect("citation keys");
+        assert!(bib.contains("school = {Own School}"), "{bib}");
+        assert_eq!(bib.matches("school =").count(), 1, "{bib}");
     }
 
     #[test]
