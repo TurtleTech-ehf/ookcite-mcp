@@ -2,6 +2,33 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.8](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.7..v0.8.8) - 2026-12-23
+A reference that nobody wrote was given the record of another work: a search returns a first row for any text, and the
+tools took it. A citation written as text now gets a record only when title, first author and year fit it.
+
+- `batch_format`, `batch_add_to_collection` and a pasted list in `import_bibliography` name the others under `Unresolved`,
+  with the closest record and its DOI. `batch_resolve` says `NO CONFIDENT MATCH` and names it too, and
+  `add_to_collection` lists the candidates instead of adding one.
+- A record that was taken although a point differs is repeated under `Check` with that point.
+- A citation with accented letters that could not be resolved left the call without an answer.
+- `npm install` ends when the archive does not match its checksum. It went on with `cargo` before.
+
+Bibliographies and collections that were built from pasted text with an older version can contain such records. Check them
+against the source.
+
+#### Bugfixes
+- (**import**) keep bare DOIs whole and read any first letter - (ab0bf2f) - Rohit Goswami
+- (**npm**) end the installation when the checksum does not match - (894b999) - Rohit Goswami
+- (**resolve**) take only a record that the citation names - (e233289) - Rohit Goswami
+- (**search**) refuse a date with multibyte characters - (d0b9fc7) - Rohit Goswami
+- (**server**) report an unresolved citation that has accents - (0cd1d5c) - Rohit Goswami
+#### Continuous Integration
+- run the tests of the npm installer - (dce3d3c) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (2fd072b) - Rohit Goswami
+- (**release**) merge v0.8.7 back into develop - (a198a2a) - Rohit Goswami
+
+- - -
 ## [v0.8.7](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.6..v0.8.7) - 2026-12-22
 Over HTTP the caller is checked before the request body is read, and requests have to follow the protocol more closely:
 `Accept` lists `application/json` and `text/event-stream`, `Content-Type` is `application/json`, and a tool call without
