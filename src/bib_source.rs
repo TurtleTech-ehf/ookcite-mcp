@@ -388,20 +388,23 @@ fn server_title(record: &Value) -> String {
         .to_string()
 }
 
+/// The year of a server record, from `year` or from `date.year`.
 pub(crate) fn server_year(record: &Value) -> Option<i32> {
     let meta = record.get("metadata").unwrap_or(record);
-    if let Some(year) = meta
-        .get("year")
-        .and_then(Value::as_i64)
-        .or_else(|| meta.pointer("/date/year").and_then(Value::as_i64))
-    {
-        return i32::try_from(year)
-            .ok()
-            .filter(|year| (1000..3000).contains(year));
-    }
     meta.get("year")
-        .and_then(Value::as_str)
-        .and_then(first_year)
+        .and_then(year_value)
+        .or_else(|| meta.pointer("/date/year").and_then(year_value))
+}
+
+/// A year of four digits, stored as a number or as text.
+pub(crate) fn year_value(value: &Value) -> Option<i32> {
+    match value {
+        Value::String(text) => first_year(text),
+        _ => value
+            .as_i64()
+            .and_then(|year| i32::try_from(year).ok())
+            .filter(|year| (1000..3000).contains(year)),
+    }
 }
 
 fn entry_year(entry: &RawBibEntry) -> Option<i32> {
@@ -1733,6 +1736,10 @@ mod tests {
   title = {Nested year manual},
   year = {2018}
 }
+@manual{nestedtext,
+  title = {Nested text manual},
+  year = {2016}
+}
 @manual{ancient,
   title = {Out of range manual},
   year = {999}
@@ -1741,6 +1748,7 @@ mod tests {
         let server = vec![
             json!({"id": "s-string", "metadata": {"title": "String year manual", "year": "2017"}}),
             json!({"id": "s-nested", "metadata": {"title": "Nested year manual", "date": {"year": 2018}}}),
+            json!({"id": "s-text", "metadata": {"title": "Nested text manual", "date": {"year": "2016"}}}),
             json!({"id": "s-ancient", "metadata": {"title": "Out of range manual", "year": 999}}),
         ];
         let paired = pair_with_server(bib, &server).unwrap();
@@ -1752,6 +1760,7 @@ mod tests {
         };
         assert_eq!(id("stringy").as_deref(), Some("s-string"), "{paired:?}");
         assert_eq!(id("nested").as_deref(), Some("s-nested"), "{paired:?}");
+        assert_eq!(id("nestedtext").as_deref(), Some("s-text"), "{paired:?}");
         assert_eq!(id("ancient").as_deref(), Some("s-ancient"), "{paired:?}");
     }
 

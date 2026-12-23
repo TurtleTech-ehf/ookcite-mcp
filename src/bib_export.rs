@@ -179,11 +179,7 @@ pub fn render_single_ris(doi: &str, meta: &Value) -> String {
     for author in people_under(meta, ["authors", "author"]) {
         push_ris_tag(&mut out, "AU", &ris_name(&author));
     }
-    if let Some(year) = meta
-        .pointer("/date/year")
-        .and_then(Value::as_i64)
-        .or_else(|| meta.get("year").and_then(Value::as_i64))
-    {
+    if let Some(year) = stored_year(meta) {
         push_ris_tag(&mut out, "PY", &year.to_string());
     }
     if let Some(journal) = text(meta, "journal") {
@@ -836,14 +832,7 @@ fn work_from_datacite(attrs: &Value) -> Work {
     work.authors = datacite_people(attrs.get("creators"));
     work.year = attrs
         .get("publicationYear")
-        .and_then(Value::as_i64)
-        .map(|year| year as i32)
-        .or_else(|| {
-            attrs
-                .get("publicationYear")
-                .and_then(Value::as_str)
-                .and_then(|year| year.parse().ok())
-        });
+        .and_then(crate::bib_source::year_value);
     work.publisher = text(attrs, "publisher");
     work.doi = text(attrs, "doi")
         .map(|doi| bare_doi(&doi).to_ascii_lowercase())
@@ -1089,11 +1078,7 @@ fn work_from_stored(meta: &Value) -> Work {
     work.title = text(meta, "title").unwrap_or_default();
     work.authors = people_under(meta, ["authors", "author"]);
     work.editors = people_under(meta, ["editor", "editors"]);
-    work.year = meta
-        .pointer("/date/year")
-        .and_then(Value::as_i64)
-        .or_else(|| meta.get("year").and_then(Value::as_i64))
-        .map(|year| year as i32);
+    work.year = stored_year(meta);
     work.journal = text(meta, "journal");
     work.booktitle = text(meta, "booktitle");
     work.chapter = text(meta, "chapter");
@@ -1125,6 +1110,19 @@ fn work_from_stored(meta: &Value) -> Work {
         work.booktitle = work.journal.take();
     }
     work
+}
+
+/// The year to print. `date.year` comes before `year`, and a number before a
+/// year that is stored as text. A number too large for a year is no year.
+fn stored_year(meta: &Value) -> Option<i32> {
+    let number = |path: &str| {
+        meta.pointer(path)
+            .and_then(Value::as_i64)
+            .and_then(|year| i32::try_from(year).ok())
+    };
+    number("/date/year")
+        .or_else(|| number("/year"))
+        .or_else(|| crate::bib_source::server_year(meta))
 }
 
 fn choose_booktitle(containers: &[String], kind: &str) -> Option<String> {
@@ -1888,36 +1886,24 @@ fn strip_tags(value: &str) -> String {
     let mut name_tags: Vec<bool> = Vec::new();
     let mut run = String::new();
     while index < chars.len() {
-        let ch = chars[index];
-        if ch != '<' {
+        let Some((tag, after)) = tag_at(&chars, index) else {
             if name_tags.last().copied().unwrap_or(false) {
-                run.push(ch);
+                run.push(chars[index]);
             } else {
-                out.push(ch);
+                out.push(chars[index]);
             }
             index += 1;
             continue;
-        }
-        let Some(close) = chars[index..].iter().position(|ch| *ch == '>') else {
-            out.push(ch);
-            index += 1;
-            continue;
         };
-        let tag: String = chars[index + 1..index + close].iter().collect();
-        index += close + 1;
-        let tag = tag.trim();
+        index = after;
         let closing = tag.starts_with('/');
-        let name = tag
-            .trim_start_matches('/')
-            .split(|ch: char| ch.is_whitespace() || ch == '/')
-            .next()
-            .unwrap_or("")
+        let name = tag_name(tag.trim_start_matches('/'))
             .rsplit(':')
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
         let is_name = matches!(name.as_str(), "tt" | "monospace" | "code" | "sc" | "scp");
-        if tag.ends_with('/') {
+        if tag.ends_with('/') || tag.starts_with(['!', '?']) {
             continue;
         }
         if !closing {
@@ -1933,12 +1919,11 @@ fn strip_tags(value: &str) -> String {
             continue;
         }
         let trimmed_len = out.trim_end().len();
-        let before: Vec<char> = out[..trimmed_len].chars().collect();
-        let joins_capital = name.starts_with("sc")
-            && before.last().is_some_and(|ch| ch.is_uppercase())
-            && (before.len() == 1 || !before[before.len() - 2].is_alphanumeric());
-        if joins_capital {
-            let capital = before[before.len() - 1];
+        let mut before = out[..trimmed_len].chars().rev();
+        let last = before.next();
+        let alone = !before.next().is_some_and(char::is_alphanumeric);
+        let capital = last.filter(|ch| alone && name.starts_with("sc") && ch.is_uppercase());
+        if let Some(capital) = capital {
             out.truncate(trimmed_len - capital.len_utf8());
             out.push('{');
             out.push(capital);
@@ -1952,6 +1937,39 @@ fn strip_tags(value: &str) -> String {
     }
     out.push_str(&run);
     out
+}
+
+/// The text inside the tag that starts at `index`, and the index after it.
+///
+/// A `<` in a formula is text. A tag has a name, after the name nothing but
+/// attributes, and no second `<` before its `>`. The last rule also ends
+/// each search at the next `<`, so a text full of them takes linear time.
+fn tag_at(chars: &[char], index: usize) -> Option<(String, usize)> {
+    if chars[index] != '<' {
+        return None;
+    }
+    let inner = &chars[index + 1..];
+    let end = inner.iter().position(|ch| matches!(ch, '<' | '>'))?;
+    if inner[end] == '<' {
+        return None;
+    }
+    let tag: String = inner[..end].iter().collect();
+    let tag = tag.trim();
+    let named = tag.strip_prefix('/').unwrap_or(tag);
+    let name = tag_name(named);
+    let attributes = named[name.len()..].trim_end_matches('/').trim();
+    let is_tag = tag.starts_with(['!', '?'])
+        || name.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && (attributes.is_empty() || attributes.contains('='));
+    is_tag.then(|| (tag.to_string(), index + end + 2))
+}
+
+/// The name at the start of `tag`, with its namespace.
+fn tag_name(tag: &str) -> &str {
+    let end = tag
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_' | '.')))
+        .unwrap_or(tag.len());
+    &tag[..end]
 }
 
 fn decode_entities(value: &str) -> String {
@@ -3226,6 +3244,39 @@ mod tests {
             ),
             "{bib}"
         );
+    }
+
+    #[test]
+    fn a_less_than_sign_is_text() {
+        for (raw, text) in [
+            (
+                "Order at T &lt; 10 K and P &gt; 5 GPa",
+                "Order at T < 10 K and P > 5 GPa",
+            ),
+            ("Clusters with n<N and N>10", "Clusters with n<N and N>10"),
+            (
+                "Gaps <mml:math><mml:mi>x</mml:mi><mml:mo>&lt;</mml:mo><mml:mn>2</mml:mn></mml:math>",
+                "Gaps x<2",
+            ),
+            (
+                r#"The <a href="https://example.org">phase</a> of < i >ice< /i ><br/>"#,
+                "The phase of ice",
+            ),
+            ("<!-- note --><tt>ase</tt> tools", "{ase} tools"),
+        ] {
+            assert_eq!(clean_text(raw), text, "{raw}");
+        }
+    }
+
+    #[test]
+    fn long_markup_is_cleaned_in_linear_time() {
+        let limit = std::time::Duration::from_secs(10);
+        let names = finish_within(limit, || clean_text(&"<code>a</code>".repeat(100_000)));
+        assert_eq!(names, "{a}".repeat(100_000));
+        for (raw, text) in [("<", "<".repeat(200_000)), ("<>", "<>".repeat(200_000))] {
+            let cleaned = finish_within(limit, move || clean_text(&raw.repeat(200_000)));
+            assert_eq!(cleaned, text);
+        }
     }
 
     #[test]
@@ -4609,6 +4660,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_possible_year_is_printed() {
+        for meta in [
+            json!({"title": "Far", "year": 3_000_000_000_i64}),
+            json!({"title": "Far", "date": {"year": 3_000_000_000_i64}}),
+            json!({"title": "Far", "date": {"year": "in press"}}),
+        ] {
+            let bib = render_stored_entries(std::slice::from_ref(&meta)).expect("citation keys");
+            assert!(!bib.contains("year ="), "{bib}");
+            let ris = render_single_ris("", &meta);
+            assert!(!ris.contains("PY  -"), "{ris}");
+        }
+        for meta in [
+            json!({"title": "Near", "year": "2020"}),
+            json!({"title": "Near", "date": {"year": "2020"}}),
+            json!({"title": "Near", "year": 2020, "date": {"year": 3_000_000_000_i64}}),
+        ] {
+            let bib = render_stored_entries(std::slice::from_ref(&meta)).expect("citation keys");
+            assert!(bib.contains("year = {2020}"), "{bib}");
+            let ris = render_single_ris("", &meta);
+            assert!(ris.contains("PY  - 2020\n"), "{ris}");
+        }
+        for (year, printed) in [
+            (json!(3_000_000_000_i64), None),
+            (json!("2020"), Some(2020)),
+            (json!(2020), Some(2020)),
+        ] {
+            let work = work_from_datacite(&json!({"publicationYear": year}));
+            assert_eq!(work.year, printed, "{year}");
+        }
+    }
+
+    #[test]
     fn metadata_export_stops_at_the_citation_key_cap() {
         // One base key, `a`–`z`, then `aa`–`zz`.
         const KEYS: usize = 1 + 26 + 26 * 26;
@@ -4664,11 +4747,11 @@ mod tests {
             Ok(Ok(value)) => value,
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!("citation key disambiguation did not finish within {limit:?}");
+                eprintln!("the call did not finish within {limit:?}");
                 std::process::exit(101);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("citation key disambiguation stopped before returning a key");
+                panic!("the call stopped without a result");
             }
         }
     }
