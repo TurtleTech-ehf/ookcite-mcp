@@ -34,12 +34,13 @@ use crate::plaintext::{
 };
 use crate::policy::{self, block_mutate};
 use crate::resolve_helpers::{
-    batch_resolve_request_body, classify_reverse_lookup_response, format_batch_resolve_results,
-    format_resolve_candidates, lookup_doi_with_retry, resolve_payload_metadata, resolve_text_body,
-    resolver_answer_agrees_with_ranking, reverse_lookup_resolve_body, send_reverse_with_one_retry,
+    batch_resolve_request_body, classify_reverse_lookup_response, excerpt,
+    format_batch_resolve_results, format_resolve_candidates, lookup_doi_with_retry,
+    resolve_payload_metadata, resolve_text_body, resolver_answer_agrees_with_ranking,
+    reverse_lookup_resolve_body, send_reverse_with_one_retry,
 };
 use crate::tool_args::*;
-use futures::{stream, StreamExt};
+use futures::{stream, FutureExt, StreamExt};
 use ookcite_mcp::endpoints::{self, Endpoint};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::service::RequestContext;
@@ -2219,10 +2220,7 @@ impl Server {
                         .await
                     {
                         Ok(Some(meta)) => Ok(meta),
-                        Ok(None) => Err(format!(
-                            "[{position}] Not found: {}",
-                            &text[..text.len().min(60)]
-                        )),
+                        Ok(None) => Err(format!("[{position}] Not found: {}", excerpt(&text))),
                         Err(error) => Err(format!("[{position}] {error}")),
                     }
                 }
@@ -3018,7 +3016,7 @@ impl Server {
                         Ok(Some(metadata)) => Ok(metadata),
                         Ok(None) => Err(format!(
                             "[{position}] Could not resolve: {}",
-                            &query[..query.len().min(60)]
+                            excerpt(&query)
                         )),
                         Err(error) => Err(format!("[{position}] {error}")),
                     }
@@ -3526,7 +3524,7 @@ impl Server {
                         Ok(None) => Err(format!(
                             "[{}] Could not resolve: {}",
                             i + 1,
-                            &query[..query.len().min(60)]
+                            excerpt(&query)
                         )),
                         Err(error) => Err(format!("[{}] {error}", i + 1)),
                     }
@@ -6025,6 +6023,27 @@ pub(crate) fn finish_tool_result(result: &mut CallToolResult) {
     promote_upstream_failure(result);
 }
 
+/// The answer to a call whose tool panicked. Every call runs in a task of
+/// its own, so a panic ends that task and nothing else: the server stays up
+/// and the client waits for a result nobody is going to send.
+async fn answer_a_panic<T>(
+    tool: &str,
+    call: impl std::future::Future<Output = Result<T, rmcp::ErrorData>>,
+) -> Result<T, rmcp::ErrorData> {
+    std::panic::AssertUnwindSafe(call)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(rmcp::ErrorData::internal_error(
+                format!(
+                    "{tool} stopped on an internal error before it had an answer. \
+                     A call that changes data may have done part of its work."
+                ),
+                None,
+            ))
+        })
+}
+
 impl ServerHandler for Server {
     async fn call_tool(
         &self,
@@ -6035,10 +6054,13 @@ impl ServerHandler for Server {
             .extensions
             .get::<http::request::Parts>()
             .map(|parts| inbound_auth::inbound_api_key(&parts.headers));
+        let tool = request.name.clone();
         let tcc = ToolCallContext::new(self, request, context);
-        let called = self
-            .in_credential_scope(http_key, self.tool_router.call(tcc))
-            .await;
+        let called = answer_a_panic(
+            &tool,
+            self.in_credential_scope(http_key, self.tool_router.call(tcc)),
+        )
+        .await;
         called.map(|response| match response {
             CallToolResponse::Complete(mut result) => {
                 finish_tool_result(&mut result);

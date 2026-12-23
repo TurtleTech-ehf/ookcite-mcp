@@ -260,6 +260,19 @@ pub fn reverse_lookup_resolve_body(
     body
 }
 
+/// Characters of a citation repeated in the line that calls it unresolved.
+const EXCERPT_CHARS: usize = 60;
+
+/// The start of a citation for an error line, cut between two characters.
+/// Counted in bytes, the cut falls inside a letter as soon as a name before
+/// it has an accent, and slicing there panics.
+pub fn excerpt(citation: &str) -> &str {
+    citation
+        .char_indices()
+        .nth(EXCERPT_CHARS)
+        .map_or(citation, |(end, _)| &citation[..end])
+}
+
 pub fn format_resolve_candidates(query: &str, candidates: &[serde_json::Value]) -> String {
     let mut lines = vec![format!("Ambiguous match for '{}'. Top candidates:", query)];
     for (idx, candidate) in candidates.iter().take(5).enumerate() {

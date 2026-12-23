@@ -6300,6 +6300,95 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
     );
 }
 
+/// An "unresolved" line repeats the start of the citation. Cut by bytes, the
+/// line below ends inside the "é" and the tool panicked instead of answering.
+#[tokio::test]
+async fn an_unresolved_citation_with_accents_is_reported_by_every_batch_tool() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "col-1", "name": "Lab", "entry_count": 0}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/resolve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query_type": "text",
+            "candidates": []
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/reverse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+        .mount(&mock)
+        .await;
+
+    let citation = "Moreau. Sur la conduction de la chaleur dans les cristaux réfractaires";
+    assert!(!citation.is_char_boundary(60));
+    let start = "Moreau. Sur la conduction de la chaleur dans les cristaux ré";
+
+    let server = test_server(&mock.uri());
+    let formatted = server
+        .batch_format(Parameters(BatchArgs {
+            citations: vec![citation.into()],
+            style: "apa".into(),
+            locale: "en-US".into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(
+        formatted,
+        format!("No citations resolved.\n[1] Not found: {start}")
+    );
+    let added = server
+        .batch_add_to_collection(Parameters(BatchAddArgs {
+            collection: "Lab".into(),
+            queries: vec![citation.into()],
+            use_live_queries: false,
+        }))
+        .await;
+    assert_eq!(
+        added,
+        format!("No citations resolved.\n[1] Could not resolve: {start}")
+    );
+    let imported = server
+        .import_bibliography(Parameters(ImportBibliographyArgs {
+            content: citation.into(),
+            collection: None,
+            format: "plaintext".into(),
+            style: None,
+            locale: "en-US".into(),
+        }))
+        .await;
+    assert_eq!(
+        imported,
+        format!("No citations resolved.\n[1] Could not resolve: {start}")
+    );
+}
+
+/// The client of a panicked call waited for a result until its own timeout.
+#[tokio::test]
+async fn a_tool_that_panics_still_answers() {
+    let broken = async {
+        if true {
+            panic!("byte index 60 is not a char boundary");
+        }
+        Ok::<_, rmcp::ErrorData>("never reached")
+    };
+    let error = answer_a_panic("batch_format", broken)
+        .await
+        .expect_err("a panic is reported");
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+    assert!(error.message.starts_with("batch_format stopped"), "{error}");
+    assert!(!error.message.contains("char boundary"), "{error}");
+
+    let fine = answer_a_panic("batch_format", async { Ok("the answer") }).await;
+    assert_eq!(fine.expect("no panic"), "the answer");
+}
+
 /// Regression guard: `resolve_or_create_collection` must not swallow a
 /// 5xx on the LIST step with a misleading "Failed to create collection"
 /// after blindly retrying CREATE. It must surface the original list error
