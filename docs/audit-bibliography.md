@@ -38,11 +38,15 @@ A collection membership does not skip the lookup. Retraction is not stored on th
 
 Crossref:
 
-- `update-to[].type` of `retraction`, `withdrawal`, `expression_of_concern`, `correction`, or `erratum`
-- `relation` keys `is-retracted-by`, `is-withdrawn-by`, `is-expression-of-concern`, and `is-corrected-by`
-- a publisher-record title that begins with `RETRACTED:` or `WITHDRAWN:`
+- `updated-by[].type` of `retraction`, `withdrawal`, `removal`, `expression_of_concern`, `correction`, `corrigendum`, or `erratum`. Crossref lists the notices of the publisher here, and those Retraction Watch found (`[source: retraction-watch]`).
+- `relation` keys `is-retracted-by`, `is-withdrawn-by`, `has-expression-of-concern`, and `is-corrected-by`
+- a publisher-record title that begins with `RETRACTED:`, `RETRACTED ARTICLE:`, or `WITHDRAWN:`
 
 A manuscript title with that prefix is a note, or a `MISMATCH` when it disagrees with the record. It does not by itself mark the entry retracted or withdrawn.
+
+A notice that took the place of the article has no DOI of its own. Its line gives the date only.
+
+`update-to` points the other way: a notice names the works it is about there. A retraction notice is therefore not marked retracted, also when its title repeats the title of the article. The line `this record is the retraction notice for doi:...` shows that the entry cites the notice and not the article.
 
 DataCite:
 

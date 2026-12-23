@@ -2489,6 +2489,50 @@ async fn validate_doi_cache_hit_keeps_provider_and_corpus_provenance_tags() {
 }
 
 #[tokio::test]
+async fn validate_doi_names_a_retraction_live_and_from_the_cache() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/article.retracted";
+    mount_registered(&mock, doi).await;
+    mount_doi_lookup(&mock, doi, "A result that did not hold", 2014).await;
+    let mut record = crossref_article(
+        doi,
+        "A result that did not hold",
+        "Smith",
+        2014,
+        "Journal of Examples",
+    );
+    record["updated-by"] = serde_json::json!([{
+        "DOI": "10.5555/notice",
+        "type": "retraction",
+        "source": "publisher",
+        "updated": {"date-parts": [[2014, 7, 2]]}
+    }]);
+    mount_crossref(&mock, doi, record).await;
+
+    let server = test_server(&mock.uri()).with_providers(mock.uri());
+    for source in ["live", "cached"] {
+        let answer = server
+            .validate_doi(Parameters(DoiArgs {
+                doi: doi.into(),
+                ..Default::default()
+            }))
+            .await;
+        assert!(answer.starts_with("VALID\nDOI: "), "{answer}");
+        assert!(
+            answer.contains(&format!(
+                "\nNotice: retracted by doi:10.5555/notice on 2014-07-02 [source: crossref]\n\
+                 Metadata: {source} "
+            )),
+            "{answer}"
+        );
+        let structured = extract_structured(&answer).expect("the answer has a record");
+        let notices = &structured["fields"]["retraction"]["value"];
+        assert_eq!(notices["updated_by"][0]["DOI"], "10.5555/notice");
+        assert!(notices.get("update_to").is_none(), "{notices}");
+    }
+}
+
+#[tokio::test]
 async fn validate_doi_reports_live_then_cached_metadata_age() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -4859,7 +4903,7 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
         2018,
         "Journal of Examples",
     );
-    retracted_record["update-to"] = serde_json::json!([{
+    retracted_record["updated-by"] = serde_json::json!([{
         "DOI": "10.5555/retraction-notice",
         "type": "retraction",
         "label": "Retraction",
@@ -4880,7 +4924,7 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
     .await;
     let mut concern_record =
         crossref_article(concern, "A finding under review", "Adey", 2017, "Nature");
-    concern_record["update-to"] = serde_json::json!([{
+    concern_record["updated-by"] = serde_json::json!([{
         "DOI": "10.5555/concern-notice",
         "type": "expression_of_concern",
         "updated": {"date-parts": [[2018, 1, 9]]}

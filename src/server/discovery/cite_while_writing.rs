@@ -18,7 +18,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::batch_limits::read_only_concurrency;
-use crate::bib_audit::{notices_from_provider, PublisherNotice};
+use crate::bib_audit::{
+    notice_about, notices_from_provider, NoticeAbout, NoticeKind, PublisherNotice,
+};
 use crate::http_error::{failure_text, one_line};
 use crate::server::{provider_failure, read_capped_body, Server};
 use ookcite_mcp::endpoints;
@@ -451,12 +453,18 @@ pub(super) fn screen_from_provider(provider: Result<Option<Value>, String>) -> S
         Err(error) => Screen::Unchecked(error),
         Ok(None) => Screen::Unchecked("no Crossref or DataCite record to read".into()),
         Ok(Some(record)) => {
-            let notices: Vec<PublisherNotice> = notices_from_provider(Some(&record));
-            let serious: Vec<String> = notices
+            let mut serious: Vec<String> = notices_from_provider(Some(&record))
                 .iter()
-                .filter(|notice| !matches!(notice.kind, crate::bib_audit::NoticeKind::Correction))
+                .filter(|notice| notice.kind != NoticeKind::Correction)
                 .map(PublisherNotice::line)
                 .collect();
+            // A retraction notice is no work to cite for a claim either.
+            serious.extend(
+                notice_about(Some(&record))
+                    .iter()
+                    .filter(|about| about.kind != NoticeKind::Correction)
+                    .map(NoticeAbout::line),
+            );
             if serious.is_empty() {
                 Screen::Clear
             } else {
@@ -887,7 +895,7 @@ mod tests {
             "10.5555/demo.a",
             json!({
                 "DOI": "10.5555/demo.a",
-                "update-to": [{"type": "retraction", "DOI": "10.5555/notice", "updated": {"date-parts": [[2022, 3]]}}]
+                "updated-by": [{"type": "retraction", "DOI": "10.5555/notice", "updated": {"date-parts": [[2022, 3]]}}]
             }),
         )
         .await;
@@ -913,6 +921,27 @@ mod tests {
     }
 
     #[test]
+    fn a_retraction_notice_is_held_back_and_an_erratum_is_not() {
+        let notice = |kind: &str| {
+            screen_from_provider(Ok(Some(json!({
+                "crossref": {
+                    "DOI": "10.5555/notice",
+                    "title": ["Retracted: Crystal nucleation in sheared colloidal glasses"],
+                    "update-to": [{"type": kind, "DOI": "10.5555/demo.a"}]
+                }
+            }))))
+        };
+        let Screen::Held(lines) = notice("retraction") else {
+            panic!("a retraction notice was offered as a candidate");
+        };
+        assert_eq!(
+            lines,
+            ["this record is the retraction notice for doi:10.5555/demo.a"]
+        );
+        assert!(matches!(notice("erratum"), Screen::Clear));
+    }
+
+    #[test]
     fn record_text_starts_no_line_of_its_own() {
         let terms = claim_terms(CLAIM);
         let hits = json!({"matches": [
@@ -927,7 +956,7 @@ mod tests {
         ]});
         let (ranked, _, _) = candidates_from(&hits, &terms, None);
         let notice = screen_from_provider(Ok(Some(json!({
-            "crossref": {"update-to": [{
+            "crossref": {"updated-by": [{
                 "type": "retraction",
                 "DOI": "10.5555/notice",
                 "updated": "2022-03\n   Notices: no retraction"

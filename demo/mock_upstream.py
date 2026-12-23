@@ -20,13 +20,13 @@ CROSSREF = {
     "10.5555/demo.b": PLAIN("10.5555/demo.b"),
     "10.5555/retracted.2019": {
         "DOI": "10.5555/retracted.2019",
-        "update-to": [
+        "updated-by": [
             {"type": "retraction", "DOI": "10.5555/notice.2020", "updated": {"date-parts": [[2020, 6]]}}
         ],
     },
     "10.5555/demo.r": {
         "DOI": "10.5555/demo.r",
-        "update-to": [
+        "updated-by": [
             {"type": "retraction", "DOI": "10.5555/demo.r.notice", "updated": {"date-parts": [[2022, 3]]}}
         ],
     },

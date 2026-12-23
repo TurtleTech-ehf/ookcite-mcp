@@ -614,7 +614,7 @@ year, venue, and DOI, so the reason for each suggestion is something you can
 read, not a verdict. A candidate whose Crossref or DataCite record carries a
 retraction, withdrawal, or expression of concern is held back and named
 (`HELD BACK doi:... retracted by doi:...`), and the next hit takes its place.
-If the publisher record cannot be read, the candidate is shown as `UNCHECKED`
+So is a retraction notice, which often has the title of the article. If the publisher record cannot be read, the candidate is shown as `UNCHECKED`
 rather than called clean. Matching is by keyword: no candidate is evidence that
 the paper supports the claim, so read it before citing, then use
 `validate_doi` and `format_citation` on the one you pick.
@@ -644,7 +644,9 @@ Only `content` is required (up to 1 MiB and 2000 entries). `format` defaults to
 For each entry it reports the DOI (the one written, or one found from the title
 when the entry has none), a retraction, withdrawal, or expression of concern
 from the Crossref or DataCite record, and, for a preprint, the published
-version the publisher records (`UPGRADE`). A DOI found from a title is accepted
+version the publisher records (`UPGRADE`). Crossref lists the notices of the
+publisher and those Retraction Watch found. An entry that cites the notice and
+not the article keeps its status and gets a line that says so. A DOI found from a title is accepted
 only when the title agrees closely and neither the year nor the first author
 conflicts; otherwise the entry stays `NO DOI` and the closest record is named,
 not used. Duplicates are grouped by DOI, by title (when year and first author

@@ -118,18 +118,56 @@ impl PublisherNotice {
             };
             return format!("{base}{tag}");
         }
-        let verb = match self.kind {
-            NoticeKind::Retraction => "retracted by",
-            NoticeKind::Withdrawal => "withdrawn by",
-            NoticeKind::Concern => "expression of concern",
-            NoticeKind::Correction => "correction",
+        // A notice in the place of the article has no DOI to name.
+        let (verb, noun) = match self.kind {
+            NoticeKind::Retraction => ("retracted by", "retraction"),
+            NoticeKind::Withdrawal => ("withdrawn by", "withdrawal"),
+            NoticeKind::Concern => ("expression of concern", "expression of concern"),
+            NoticeKind::Correction => ("correction", "correction"),
         };
         match (self.doi.as_deref(), self.date.as_deref().map(one_line)) {
-            (None, None) => format!("{verb} recorded by the publisher{tag}"),
+            (None, None) => format!("{noun} recorded{tag}"),
             (Some(doi), None) => format!("{verb} doi:{doi}{tag}"),
-            (None, Some(date)) => format!("{verb} on {date}{tag}"),
+            (None, Some(date)) => format!("{noun} on {date}{tag}"),
             (Some(doi), Some(date)) => format!("{verb} doi:{doi} on {date}{tag}"),
         }
+    }
+}
+
+/// A record that is itself a notice, and the works it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeAbout {
+    pub kind: NoticeKind,
+    pub works: Vec<String>,
+}
+
+/// Works named on the line of a notice. One notice can retract a whole volume.
+const NAMED_WORKS: usize = 3;
+
+impl NoticeAbout {
+    pub(crate) fn line(&self) -> String {
+        format!("this record is {}", self.what())
+    }
+
+    pub(crate) fn what(&self) -> String {
+        let what = match self.kind {
+            NoticeKind::Retraction => "the retraction notice for",
+            NoticeKind::Withdrawal => "the withdrawal notice for",
+            NoticeKind::Concern => "an expression of concern about",
+            NoticeKind::Correction => "a correction to",
+        };
+        let named = self
+            .works
+            .iter()
+            .take(NAMED_WORKS)
+            .map(|doi| format!("doi:{doi}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match self.works.len().saturating_sub(NAMED_WORKS) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!("{what} {named}{more}")
     }
 }
 
@@ -956,10 +994,8 @@ pub fn notices_from_provider(provider: Option<&Value>) -> Vec<PublisherNotice> {
         return Vec::new();
     };
     let mut notices = Vec::new();
-    if let Some(message) = provider.get("crossref").filter(|value| value.is_object()) {
+    if let Some(message) = crossref_message(provider) {
         collect_crossref(message, &mut notices);
-    } else if provider.get("update-to").is_some() || provider.get("relation").is_some() {
-        collect_crossref(provider, &mut notices);
     }
     if let Some(attrs) = provider.get("datacite").filter(|value| value.is_object()) {
         collect_datacite(attrs, &mut notices);
@@ -969,28 +1005,118 @@ pub fn notices_from_provider(provider: Option<&Value>) -> Vec<PublisherNotice> {
     dedup_notices(notices)
 }
 
-fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
-    if let Some(updates) = message.get("update-to").and_then(Value::as_array) {
-        for update in updates {
-            let Some(kind) = update
-                .get("type")
-                .and_then(Value::as_str)
-                .and_then(notice_kind)
-            else {
-                continue;
-            };
-            notices.push(PublisherNotice {
-                kind,
-                doi: update
-                    .get("DOI")
-                    .or_else(|| update.get("doi"))
-                    .and_then(Value::as_str)
-                    .and_then(clean_doi),
-                date: update.get("updated").and_then(date_from),
-                from_title: false,
-                source: "crossref".to_string(),
-            });
+/// The Crossref record of a provider answer, inside `crossref` or bare.
+fn crossref_message(provider: &Value) -> Option<&Value> {
+    if let Some(message) = provider.get("crossref").filter(|value| value.is_object()) {
+        return Some(message);
+    }
+    has_crossref_notices(provider).then_some(provider)
+}
+
+fn has_crossref_notices(record: &Value) -> bool {
+    ["updated-by", "update-to", "relation"]
+        .iter()
+        .any(|key| record.get(key).is_some())
+}
+
+/// Kind and DOI of one entry of `updated-by` or `update-to`.
+fn crossref_update(update: &Value) -> Option<(NoticeKind, Option<String>)> {
+    let kind = update
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(notice_kind)?;
+    let doi = update
+        .get("DOI")
+        .or_else(|| update.get("doi"))
+        .and_then(Value::as_str)
+        .and_then(clean_doi);
+    Some((kind, doi))
+}
+
+fn crossref_updates<'a>(message: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    message
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn from_retraction_watch(update: &Value) -> bool {
+    update["source"] == "retraction-watch"
+}
+
+fn own_doi(message: &Value) -> Option<String> {
+    message
+        .get("DOI")
+        .and_then(Value::as_str)
+        .and_then(clean_doi)
+}
+
+/// What a Crossref record that is itself a notice is about, the gravest kind
+/// first. A retraction notice has a DOI and a record of its own, and names the
+/// retracted works under `update-to`. A notice in the place of the article
+/// names only itself there, which makes the record no notice about others.
+pub(crate) fn notice_about(provider: Option<&Value>) -> Vec<NoticeAbout> {
+    let Some(message) = provider.and_then(crossref_message) else {
+        return Vec::new();
+    };
+    let own = own_doi(message);
+    let mut found: Vec<NoticeAbout> = Vec::new();
+    for update in crossref_updates(message, "update-to") {
+        let Some((kind, Some(doi))) = crossref_update(update) else {
+            continue;
+        };
+        if own.as_ref() == Some(&doi) {
+            continue;
         }
+        match found.iter_mut().find(|about| about.kind == kind) {
+            Some(about) if about.works.contains(&doi) => {}
+            Some(about) => about.works.push(doi),
+            None => found.push(NoticeAbout {
+                kind,
+                works: vec![doi],
+            }),
+        }
+    }
+    found.sort_by_key(|about| std::cmp::Reverse(kind_rank(about.kind)));
+    found
+}
+
+/// Every notice of a provider record as printed: those about the work, and
+/// what the record is about when it is a notice itself.
+pub(crate) fn notice_lines(provider: Option<&Value>) -> Vec<String> {
+    let mut lines: Vec<String> = notices_from_provider(provider)
+        .iter()
+        .map(PublisherNotice::line)
+        .collect();
+    lines.extend(notice_about(provider).iter().map(NoticeAbout::line));
+    lines
+}
+
+/// Notices about the work of this Crossref record. They are listed under
+/// `updated-by`: those of the publisher and those Retraction Watch found.
+/// `update-to` points the other way and is read by [`notice_about`].
+fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
+    let own = own_doi(message);
+    let mut updates: Vec<&Value> = crossref_updates(message, "updated-by").collect();
+    // Both can list the same notice. The entry that comes first names its
+    // source, and that is the publisher.
+    updates.sort_by_key(|update| from_retraction_watch(update));
+    for update in updates {
+        let Some((kind, doi)) = crossref_update(update) else {
+            continue;
+        };
+        notices.push(PublisherNotice {
+            kind,
+            doi: doi.filter(|doi| own.as_ref() != Some(doi)),
+            date: update.get("updated").and_then(date_from),
+            from_title: false,
+            source: if from_retraction_watch(update) {
+                "retraction-watch".to_string()
+            } else {
+                "crossref".to_string()
+            },
+        });
     }
     if let Some(relation) = message.get("relation").and_then(Value::as_object) {
         for (key, value) in relation {
@@ -1015,6 +1141,10 @@ fn collect_crossref(message: &Value, notices: &mut Vec<PublisherNotice>) {
                 });
             }
         }
+    }
+    // The title of a notice can repeat the title of the article, mark included.
+    if !notice_about(Some(message)).is_empty() {
+        return;
     }
     if let Some(title) = message
         .get("title")
@@ -1105,9 +1235,9 @@ fn same_notice(left: &PublisherNotice, right: &PublisherNotice) -> bool {
 fn notice_kind(raw: &str) -> Option<NoticeKind> {
     match alnum_key(raw).as_str() {
         "retraction" => Some(NoticeKind::Retraction),
-        "withdrawal" => Some(NoticeKind::Withdrawal),
+        "withdrawal" | "removal" => Some(NoticeKind::Withdrawal),
         "expressionofconcern" => Some(NoticeKind::Concern),
-        "correction" | "erratum" => Some(NoticeKind::Correction),
+        "correction" | "corrigendum" | "erratum" => Some(NoticeKind::Correction),
         _ => None,
     }
 }
@@ -1116,7 +1246,7 @@ fn relation_kind(raw: &str) -> Option<NoticeKind> {
     match alnum_key(raw).as_str() {
         "isretractedby" => Some(NoticeKind::Retraction),
         "iswithdrawnby" => Some(NoticeKind::Withdrawal),
-        "isexpressionofconcern" | "hasexpressionofconcern" => Some(NoticeKind::Concern),
+        "hasexpressionofconcern" => Some(NoticeKind::Concern),
         "iscorrectedby" => Some(NoticeKind::Correction),
         _ => None,
     }
@@ -1137,15 +1267,30 @@ fn alnum_key(raw: &str) -> String {
         .collect()
 }
 
+/// The mark a publisher puts before the title of a retracted or withdrawn
+/// article, as in `RETRACTED ARTICLE: Title`.
 fn title_mark(title: &str) -> Option<NoticeKind> {
-    let lower = title.trim().to_ascii_lowercase();
-    if lower.starts_with("retracted:") || lower.starts_with("retracted :") {
-        Some(NoticeKind::Retraction)
-    } else if lower.starts_with("withdrawn:") || lower.starts_with("withdrawn :") {
-        Some(NoticeKind::Withdrawal)
-    } else {
-        None
-    }
+    split_title_mark(title).0
+}
+
+/// The title without that mark.
+pub(crate) fn unmarked_title(title: &str) -> &str {
+    split_title_mark(title).1
+}
+
+fn split_title_mark(title: &str) -> (Option<NoticeKind>, &str) {
+    let Some((mark, rest)) = title.split_once(':') else {
+        return (None, title);
+    };
+    // The mark can be set in small capitals: `<scp>RETRACTED</scp>: Title`.
+    let kind = match alnum_key(&crate::bib_export::clean_text(mark)).as_str() {
+        "retracted" | "retractedarticle" | "retractedchapter" | "retractedpaper" => {
+            NoticeKind::Retraction
+        }
+        "withdrawn" | "withdrawnarticle" | "withdrawnpaper" => NoticeKind::Withdrawal,
+        _ => return (None, title),
+    };
+    (Some(kind), rest.trim_start())
 }
 
 pub(crate) fn date_from(value: &Value) -> Option<String> {
@@ -1255,7 +1400,7 @@ fn error_payload(value: &Value) -> bool {
 
 /// `ok` and HTTP 200 are the only success statuses. A missing status is not
 /// an error, so `{"crossref": {}}` stays a real empty publisher record.
-/// Any other status fails closed, even when `title`, `doi`, or `update-to`
+/// Any other status fails closed, even when `title`, `doi`, or `updated-by`
 /// sit on the same object.
 fn status_is_failure(status: &Value) -> bool {
     match status {
@@ -1319,7 +1464,7 @@ fn provider_was_checked(provider: Option<&Value>) -> bool {
     if let Some(value) = provider.get("crossref") {
         return value.is_object() && !error_payload(value);
     }
-    if provider.get("update-to").is_some() || provider.get("relation").is_some() {
+    if has_crossref_notices(provider) {
         return !error_payload(provider);
     }
     if let Some(value) = provider.get("datacite") {
@@ -1567,8 +1712,12 @@ fn resolved_row(
     let retraction_checked =
         (provider_was_checked(provider) && provider_error.is_none()) || corpus_authoritative;
     let (status, mut details) = classify(&notices, &verdict, retraction_checked);
-    if let Some(note) = manuscript_title_note(entry.title.as_deref(), &notices) {
-        details.push(note);
+    let about = notice_about(provider);
+    details.extend(about.iter().map(NoticeAbout::line));
+    if about.is_empty() {
+        if let Some(note) = manuscript_title_note(entry.title.as_deref(), &notices) {
+            details.push(note);
+        }
     }
     if !retraction_checked {
         if let Some(error) = provider_error {
@@ -2192,11 +2341,11 @@ mod tests {
     }
 
     #[test]
-    fn crossref_update_to_and_relation_and_title_are_notices() {
+    fn crossref_updated_by_and_relation_and_title_are_notices() {
         let provider = json!({
             "crossref": {
                 "title": ["RETRACTED: A result"],
-                "update-to": [{
+                "updated-by": [{
                     "DOI": "10.5555/notice",
                     "type": "retraction",
                     "updated": {"date-parts": [[2021, 6, 2]]}
@@ -2231,8 +2380,162 @@ mod tests {
                 )
                 .count(),
             1,
-            "the same retraction DOI from update-to and relation is one notice"
+            "the same retraction DOI from updated-by and relation is one notice"
         );
+    }
+
+    #[test]
+    fn an_article_is_retracted_by_the_notices_crossref_lists_for_it() {
+        // Retraction Watch and the publisher list the same notice.
+        let article = json!({
+            "crossref": {
+                "DOI": "10.5555/article",
+                "title": ["A result"],
+                "updated-by": [{
+                    "DOI": "10.5555/notice",
+                    "type": "retraction",
+                    "source": "retraction-watch",
+                    "updated": {"date-parts": [[2014, 7, 2]]}
+                }, {
+                    "DOI": "10.5555/notice",
+                    "type": "retraction",
+                    "source": "publisher",
+                    "updated": {"date-parts": [[2014, 7, 2]]}
+                }, {
+                    "DOI": "10.5555/concern",
+                    "type": "expression_of_concern",
+                    "source": "retraction-watch",
+                    "updated": {"date-parts": [[2014, 3]]}
+                }]
+            }
+        });
+        assert_eq!(
+            notice_lines(Some(&article)),
+            [
+                "retracted by doi:10.5555/notice on 2014-07-02 [source: crossref]",
+                "expression of concern doi:10.5555/concern on 2014-03 [source: retraction-watch]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retraction_notice_is_not_retracted_itself() {
+        // Many notices repeat the title of the article with its mark.
+        let notice = json!({
+            "crossref": {
+                "DOI": "10.5555/notice",
+                "title": ["Retracted: A result"],
+                "update-to": [{
+                    "DOI": "10.5555/article",
+                    "type": "retraction",
+                    "updated": {"date-parts": [[2021, 6, 2]]}
+                }]
+            }
+        });
+        assert!(notices_from_provider(Some(&notice)).is_empty());
+
+        let bib = parse_bibtex(
+            "@article{n, title={Retracted: A result}, year={2021}, doi={10.5555/notice}}",
+        )
+        .unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "10.5555/notice".into(),
+            resolved(
+                json!({"title": "Retracted: A result", "date": {"year": 2021}}),
+                notice,
+            ),
+        );
+        let report = render_audit(&bib, &outcomes);
+        assert!(report.contains("n | OK | doi:10.5555/notice"), "{report}");
+        assert!(
+            report.contains("this record is the retraction notice for doi:10.5555/article"),
+            "{report}"
+        );
+        assert!(!report.contains("does not say so"), "{report}");
+    }
+
+    #[test]
+    fn a_notice_in_the_place_of_the_article_counts_against_it() {
+        let article = json!({
+            "crossref": {
+                "DOI": "10.5555/Article",
+                "title": ["WITHDRAWN: A result"],
+                "update-to": [{"DOI": "10.5555/article", "type": "removal"}],
+                "updated-by": [{
+                    "DOI": "10.5555/article",
+                    "type": "removal",
+                    "source": "publisher",
+                    "updated": {"date-parts": [[2019, 3]]}
+                }]
+            }
+        });
+        assert!(notice_about(Some(&article)).is_empty());
+        assert_eq!(
+            notice_lines(Some(&article)),
+            [
+                "withdrawal on 2019-03 [source: crossref]",
+                "title marked withdrawn [source: crossref]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_notice_about_many_works_names_the_first_ones() {
+        let works: Vec<Value> = (1..=5)
+            .map(|n| json!({"DOI": format!("10.5555/work.{n}"), "type": "retraction"}))
+            .collect();
+        let notice = json!({"crossref": {"DOI": "10.5555/notice", "update-to": works}});
+        assert_eq!(
+            notice_lines(Some(&notice)),
+            [
+                "this record is the retraction notice for doi:10.5555/work.1, \
+              doi:10.5555/work.2, doi:10.5555/work.3 and 2 more"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_version_is_no_notice() {
+        let record = json!({
+            "crossref": {
+                "DOI": "10.5555/second",
+                "title": ["RETRACTED: A result"],
+                "update-to": [{"DOI": "10.5555/first", "type": "new_version"}],
+                "updated-by": [{"DOI": "10.5555/third", "type": "new_version"}]
+            }
+        });
+        assert_eq!(
+            notice_lines(Some(&record)),
+            ["title marked retracted [source: crossref]"]
+        );
+    }
+
+    #[test]
+    fn the_mark_before_a_title_has_several_forms() {
+        for title in [
+            "RETRACTED: A result",
+            "Retracted : A result",
+            "Retracted Article: A result",
+            "RETRACTED CHAPTER: A result",
+            "<scp>RETRACTED</scp>: A result",
+        ] {
+            assert_eq!(title_mark(title), Some(NoticeKind::Retraction), "{title}");
+            assert_eq!(unmarked_title(title), "A result", "{title}");
+        }
+        assert_eq!(
+            title_mark("WITHDRAWN: A result"),
+            Some(NoticeKind::Withdrawal)
+        );
+        for title in [
+            "A result",
+            "Retraction: A result",
+            "[Retracted] A result",
+            "Retracted papers: a survey",
+        ] {
+            assert_eq!(title_mark(title), None, "{title}");
+            assert_eq!(unmarked_title(title), title);
+        }
     }
 
     #[test]
@@ -2263,7 +2566,7 @@ mod tests {
         outcomes.insert(
             "10.1/w".into(),
             resolved(json!({"title": "Left", "date": {"year": 2019}}), json!({
-                "crossref": {"update-to": [{"type": "withdrawal", "DOI": "10.1/wd", "updated": {"date-parts": [[2019, 3]]}}]}
+                "crossref": {"updated-by": [{"type": "withdrawal", "DOI": "10.1/wd", "updated": {"date-parts": [[2019, 3]]}}]}
             })),
         );
         outcomes.insert(
@@ -2271,7 +2574,7 @@ mod tests {
             resolved(
                 json!({"title": "Left", "date": {"year": 2019}}),
                 json!({
-                    "crossref": {"update-to": [{"type": "expression_of_concern", "DOI": "10.1/cn"}]}
+                    "crossref": {"updated-by": [{"type": "expression_of_concern", "DOI": "10.1/cn"}]}
                 }),
             ),
         );
@@ -2303,7 +2606,7 @@ mod tests {
             resolved(
                 json!({"title": "Left", "date": {"year": 2020}}),
                 json!({
-                    "crossref": {"update-to": [{"type": "correction", "DOI": "10.1/erratum"}]}
+                    "crossref": {"updated-by": [{"type": "correction", "DOI": "10.1/erratum"}]}
                 }),
             ),
         );
@@ -2956,7 +3259,7 @@ mod tests {
                 json!({"title": "Left", "date": {"year": 2020}}),
                 json!({
                     "crossref": {
-                        "update-to": [{"type": "correction", "DOI": "10.1/erratum"}]
+                        "updated-by": [{"type": "correction", "DOI": "10.1/erratum"}]
                     }
                 }),
             ),
@@ -2967,7 +3270,7 @@ mod tests {
                 json!({"title": "Left", "date": {"year": 2020}}),
                 json!({
                     "crossref": {
-                        "update-to": [{"type": "retraction", "DOI": "10.5555/notice"}]
+                        "updated-by": [{"type": "retraction", "DOI": "10.5555/notice"}]
                     }
                 }),
             ),
@@ -3001,7 +3304,7 @@ mod tests {
                 json!({"title": "Left", "date": {"year": 2020}}),
                 json!({
                     "crossref": {
-                        "update-to": [{"type": "retraction", "DOI": "10.5555/notice"}]
+                        "updated-by": [{"type": "retraction", "DOI": "10.5555/notice"}]
                     }
                 }),
             ),

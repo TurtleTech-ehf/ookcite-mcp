@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::batch_limits::read_only_concurrency;
 use crate::bib_audit::{
-    audit_quota_refusal, parse_bibtex, AuditQuota, BibEntry, DoiOutcome, NoticeKind,
-    PublisherNotice,
+    audit_quota_refusal, parse_bibtex, unmarked_title, AuditQuota, BibEntry, DoiOutcome,
+    NoticeAbout, NoticeKind, PublisherNotice,
 };
 use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
@@ -420,6 +420,8 @@ pub(super) fn preprint_facts_from_metadata(metadata: &Value, doi: &str) -> Optio
 #[derive(Debug, Clone)]
 pub(super) struct DoiFacts {
     pub(super) notices: Vec<PublisherNotice>,
+    /// What the record is about when it is a notice itself.
+    pub(super) about: Vec<NoticeAbout>,
     pub(super) preprint: Option<PreprintFacts>,
     /// The publisher record could not be read, so notices and preprint
     /// status are unknown. Holds the reason.
@@ -465,6 +467,7 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
             };
             DoiState::Read(DoiFacts {
                 notices,
+                about: crate::bib_audit::notice_about(provider.as_ref()),
                 preprint,
                 unread,
             })
@@ -505,7 +508,8 @@ pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
     };
     let title = entry.title.as_deref().unwrap_or("");
     let found_title = answer["title"].as_str().unwrap_or("");
-    let overlap = title_overlap(title, found_title);
+    // A retracted article keeps its title behind a mark.
+    let overlap = title_overlap(unmarked_title(title), unmarked_title(found_title));
     if overlap < TITLE_MATCH_THRESHOLD {
         return Found::Rejected(format!(
             "closest record doi:{doi} has a different title ({:.0}% word overlap)",
@@ -528,6 +532,21 @@ pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
         }
     }
     Found::FromTitle { doi, overlap }
+}
+
+/// A title can lead to the notice about an article, since many notices repeat
+/// it. The DOI of the notice is not the DOI of the entry.
+fn unless_a_notice(found: Found, states: &HashMap<String, DoiState>) -> Found {
+    let Found::FromTitle { doi, .. } = &found else {
+        return found;
+    };
+    let Some(DoiState::Read(facts)) = states.get(doi) else {
+        return found;
+    };
+    match facts.about.first() {
+        Some(about) => Found::Rejected(format!("closest record doi:{doi} is {}", about.what())),
+        None => found,
+    }
 }
 
 fn resolution_query(entry: &BibEntry) -> String {
@@ -648,6 +667,7 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
             row.notes.push(error.clone());
         }
         Some(DoiState::Read(facts)) => {
+            row.notes.extend(facts.about.iter().map(NoticeAbout::line));
             let mut worst: Option<(Status, &PublisherNotice)> = None;
             for notice in &facts.notices {
                 if let Some(status) = notice_status(notice.kind) {
@@ -1066,6 +1086,10 @@ impl Server {
             .iter()
             .map(|(doi, outcome)| (doi.clone(), state_from_outcome(doi, outcome)))
             .collect();
+        let founds: Vec<Found> = founds
+            .into_iter()
+            .map(|found| unless_a_notice(found, &states))
+            .collect();
 
         render_check(format_label, &entries, &founds, &states)
     }
@@ -1198,7 +1222,7 @@ mod tests {
             "10.5555/retracted.2019",
             Some(json!({
                 "DOI": "10.5555/retracted.2019",
-                "update-to": [{"type": "retraction", "DOI": "10.5555/notice.2020", "updated": {"date-parts": [[2020, 6]]}}]
+                "updated-by": [{"type": "retraction", "DOI": "10.5555/notice.2020", "updated": {"date-parts": [[2020, 6]]}}]
             })),
             None,
         )
@@ -1332,6 +1356,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_retracted_article_is_found_behind_the_mark_of_its_title() {
+        let title = "Stimulus-triggered fate conversion of somatic cells into pluripotency";
+        let entries = parse_bibtex(&format!(
+            "@article{{k, title={{{title}}}, author={{Obokata, Haruko}}, year={{2014}}}}"
+        ))
+        .unwrap();
+        let answer = json!({
+            "doi": "10.5555/article",
+            "title": format!("RETRACTED ARTICLE: {title}"),
+            "date": {"year": 2014},
+            "authors": [{"family": "Obokata", "given": "Haruko"}]
+        });
+        let found = accept_title_match(&entries[0], &answer);
+        assert!(
+            matches!(&found, Found::FromTitle { doi, overlap } if doi == "10.5555/article" && *overlap > 0.99),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn the_doi_of_a_retraction_notice_is_named_and_not_given_to_an_entry() {
+        let doi = "10.5555/notice.2020";
+        let outcome = DoiOutcome::Resolved {
+            metadata: json!({"doi": doi, "title": "Retracted: A claim that did not survive"}),
+            provider: Some(json!({
+                "crossref": {
+                    "DOI": doi,
+                    "title": ["Retracted: A claim that did not survive"],
+                    "update-to": [{"type": "retraction", "DOI": "10.5555/retracted.2019"}]
+                }
+            })),
+            provider_error: None,
+            corpus_notices: None,
+        };
+        let states = HashMap::from([(doi.to_string(), state_from_outcome(doi, &outcome))]);
+        let entries = parse_bibtex(
+            "@article{given, title={A claim}, doi={10.5555/notice.2020}}
+             @article{bare, title={A claim that did not survive}}",
+        )
+        .unwrap();
+        let founds = [
+            Found::Given(doi.into()),
+            Found::FromTitle {
+                doi: doi.into(),
+                overlap: 0.9,
+            },
+        ]
+        .map(|found| unless_a_notice(found, &states));
+
+        let text = render_check("BibTeX", &entries, &founds, &states);
+
+        assert!(
+            text.contains(
+                "[given] OK doi:10.5555/notice.2020 (article)\n    \
+                 this record is the retraction notice for doi:10.5555/retracted.2019\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[bare] NO DOI (article)\n    no DOI; not guessed: closest record \
+                 doi:10.5555/notice.2020 is the retraction notice for doi:10.5555/retracted.2019\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("0 DOI(s) found from titles"), "{text}");
+    }
+
     #[tokio::test]
     async fn an_ris_paste_is_read_and_checked() {
         let _key = EnvGuard::unset("OOKCITE_API_KEY");
@@ -1341,7 +1434,7 @@ mod tests {
             "10.5555/retracted.2019",
             Some(json!({
                 "DOI": "10.5555/retracted.2019",
-                "update-to": [{"type": "retraction", "DOI": "10.5555/notice.2020"}]
+                "updated-by": [{"type": "retraction", "DOI": "10.5555/notice.2020"}]
             })),
             None,
         )
@@ -2482,6 +2575,7 @@ mod tests {
         let read = |notices: Vec<PublisherNotice>, preprint: Option<PreprintFacts>| {
             DoiState::Read(DoiFacts {
                 notices,
+                about: Vec::new(),
                 preprint,
                 unread: None,
             })
@@ -2850,7 +2944,7 @@ mod tests {
                     "DOI": doi,
                     "title": ["Fallback Paper"],
                     "type": "journal-article",
-                    "update-to": [{
+                    "updated-by": [{
                         "type": "retraction",
                         "DOI": "10.5555/fallback.ret",
                         "updated": {"date-parts": [[2025, 3, 15]]}
