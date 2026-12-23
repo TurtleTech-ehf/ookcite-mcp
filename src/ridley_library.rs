@@ -613,17 +613,26 @@ impl Server {
                         "Dashboard returned an invalid item page.",
                     )
                 })?;
+            if page_number > 1 && page.page != page_number {
+                return Err(format!(
+                    "Failed to load Ridley items: the dashboard answered page {page_number} \
+                     with page {}.",
+                    page.page
+                ));
+            }
             if collections.is_empty() {
                 collections = page.collections;
             }
+            // Items that were removed meanwhile still count in `total`.
+            let past_the_end = page.items.is_empty();
             items.extend(page.items);
             let loaded = u32::try_from(items.len()).unwrap_or(u32::MAX);
-            if loaded >= page.total || page.page_size == 0 || page.page == 0 {
+            if past_the_end || loaded >= page.total || page.page_size == 0 || page.page == 0 {
                 break;
             }
             page_number = page_number.saturating_add(1);
             if page_number > 10_000 {
-                return Err("Dashboard item pagination did not terminate.".into());
+                return Err("Failed to load Ridley items: the item pages do not end.".into());
             }
         }
         Ok((items, collections))
@@ -1036,7 +1045,7 @@ async fn run_tt_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const KEY: &str = "ookc_library-test-key";
@@ -1497,6 +1506,59 @@ mod tests {
         .await;
         assert!(result.contains("Collections: Reading"));
         assert!(result.contains("Highlights: unavailable in remote mode (sealed)"));
+    }
+
+    async fn mount_item_page(mock: &MockServer, asked: &str, answered: u32, ids: &[&str]) {
+        let items = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id}))
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/libraries/lib-lab/items"))
+            .and(query_param("page", asked))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "page": answered,
+                "page_size": 2,
+                "total": 5,
+                "collections": [{"id": "reading", "name": "Reading"}],
+                "items": items
+            })))
+            .expect(1)
+            .mount(mock)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn item_pages_end_at_a_page_that_has_no_items() {
+        let mock = MockServer::start().await;
+        mount_item_page(&mock, "1", 1, &["paper-1", "paper-2"]).await;
+        mount_item_page(&mock, "2", 2, &["paper-3"]).await;
+        mount_item_page(&mock, "3", 3, &[]).await;
+        let server = Server::new();
+        let (items, collections) = authenticated(mock.uri(), server.item_pages("lib-lab"))
+            .await
+            .unwrap();
+        let ids = items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["paper-1", "paper-2", "paper-3"]);
+        assert_eq!(collections.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_item_page_is_an_error() {
+        let mock = MockServer::start().await;
+        mount_item_page(&mock, "1", 1, &["paper-1", "paper-2"]).await;
+        mount_item_page(&mock, "2", 1, &["paper-1", "paper-2"]).await;
+        let server = Server::new();
+        let error = authenticated(mock.uri(), server.item_pages("lib-lab"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Failed to load Ridley items: the dashboard answered page 2 with page 1."
+        );
     }
 
     #[tokio::test]
