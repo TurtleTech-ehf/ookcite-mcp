@@ -56,19 +56,34 @@ pub fn format_name(name: &BibName) -> String {
     if name.literal {
         return format!("{{{}}}", name.last.trim());
     }
-    let mut head = String::new();
-    if !name.von.trim().is_empty() {
-        head.push_str(name.von.trim());
-        head.push(' ');
-    }
-    head.push_str(name.last.trim());
-    let jr = name.jr.trim();
-    let first = name.first.trim();
+    let von = one_part(&name.von);
+    let last = one_part(&name.last);
+    let jr = one_part(&name.jr);
+    let first = one_part(&name.first);
+    let head = if von.is_empty() {
+        last
+    } else {
+        format!("{von} {last}")
+    };
     match (jr.is_empty(), first.is_empty()) {
         (true, true) => head,
         (true, false) => format!("{head}, {first}"),
         (false, true) => format!("{head}, {jr}"),
         (false, false) => format!("{head}, {jr}, {first}"),
+    }
+}
+
+/// `part` in braces when it has the word `and` outside of braces, where
+/// BibTeX reads the start of the next name.
+fn one_part(part: &str) -> String {
+    let part = part.trim();
+    let splits = tokens(part, &mut None)
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("and"));
+    if splits {
+        format!("{{{part}}}")
+    } else {
+        part.to_string()
     }
 }
 
@@ -353,6 +368,28 @@ mod tests {
             format_parts("", "Steele", "Jr.", "Guy L."),
             "Steele, Jr., Guy L."
         );
+    }
+
+    #[test]
+    fn the_word_and_does_not_end_a_name() {
+        assert_eq!(
+            format_parts("", "Lopez and Smith", "", "A."),
+            "{Lopez and Smith}, A."
+        );
+        assert_eq!(
+            format_parts("", "Pell", "", "Ada AND Bo"),
+            "Pell, {Ada AND Bo}"
+        );
+        assert_eq!(
+            format_parts("", "Food and Agriculture Organization", "", ""),
+            "{Food and Agriculture Organization}"
+        );
+        // Already one group, or only a part of a longer word.
+        assert_eq!(
+            format_parts("", "{Lopez and Smith}", "", "A."),
+            "{Lopez and Smith}, A."
+        );
+        assert_eq!(format_parts("", "Anderson", "", "Sandy"), "Anderson, Sandy");
     }
 
     #[test]

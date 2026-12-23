@@ -87,6 +87,8 @@ struct Work {
     title: String,
     authors: Vec<Person>,
     editors: Vec<Person>,
+    /// The record names editors and no author, and `authors` repeats them.
+    edited: bool,
     year: Option<i32>,
     journal: Option<String>,
     booktitle: Option<String>,
@@ -123,6 +125,7 @@ impl Work {
             title: String::new(),
             authors: Vec::new(),
             editors: Vec::new(),
+            edited: false,
             year: None,
             journal: None,
             booktitle: None,
@@ -173,27 +176,8 @@ pub fn render_single_ris(doi: &str, meta: &Value) -> String {
     if let Some(title) = text(meta, "title") {
         push_ris_tag(&mut out, "TI", &title);
     }
-    if let Some(authors) = meta.get("authors").and_then(Value::as_array) {
-        for author in authors {
-            if let Some(family) = author
-                .get("family")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let given = author
-                    .get("given")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let name = if given.is_empty() {
-                    family.to_string()
-                } else {
-                    format!("{family}, {given}")
-                };
-                push_ris_tag(&mut out, "AU", &name);
-            }
-        }
+    for author in people_under(meta, ["authors", "author"]) {
+        push_ris_tag(&mut out, "AU", &ris_name(&author));
     }
     if let Some(year) = meta
         .pointer("/date/year")
@@ -233,6 +217,23 @@ pub fn render_single_ris(doi: &str, meta: &Value) -> String {
     }
     out.push_str("ER  - \n");
     out
+}
+
+/// `Last, First, Suffix`, with a particle in front of the last name.
+fn ris_name(person: &Person) -> String {
+    let mut name = person.family.clone();
+    if !person.prefix.is_empty() {
+        name = format!("{} {name}", person.prefix);
+    }
+    if !person.given.is_empty() || !person.suffix.is_empty() {
+        name.push_str(", ");
+        name.push_str(&person.given);
+    }
+    if !person.suffix.is_empty() {
+        name.push_str(", ");
+        name.push_str(&person.suffix);
+    }
+    name
 }
 
 fn ris_type_tag(meta: &Value) -> &'static str {
@@ -368,19 +369,7 @@ fn project_assembled(stored: &Value, work: Work) -> Value {
         meta.insert("title".into(), Value::String(work.title));
     }
     if !work.authors.is_empty() {
-        let authors = work
-            .authors
-            .iter()
-            .map(|person| {
-                if person.literal {
-                    json_person_literal(&person.family)
-                } else if person.given.is_empty() {
-                    serde_json::json!({ "family": person.family })
-                } else {
-                    serde_json::json!({ "family": person.family, "given": person.given })
-                }
-            })
-            .collect();
+        let authors = work.authors.iter().map(person_json).collect();
         meta.insert("authors".into(), Value::Array(authors));
     }
     let entry_type = work
@@ -420,8 +409,22 @@ fn project_assembled(stored: &Value, work: Work) -> Value {
     Value::Object(meta)
 }
 
-fn json_person_literal(name: &str) -> Value {
-    serde_json::json!({ "family": name, "literal": true })
+fn person_json(person: &Person) -> Value {
+    if person.literal {
+        return serde_json::json!({ "family": person.family, "literal": true });
+    }
+    let mut out = serde_json::Map::new();
+    for (name, value) in [
+        ("family", &person.family),
+        ("given", &person.given),
+        ("prefix", &person.prefix),
+        ("suffix", &person.suffix),
+    ] {
+        if !value.is_empty() {
+            out.insert(name.into(), Value::String(value.clone()));
+        }
+    }
+    Value::Object(out)
 }
 
 /// One collection entry plus an optional provider payload
@@ -447,9 +450,18 @@ fn assemble(stored: &Value, provider: Option<&Value>) -> Work {
     if locked.contains("title") || !stored_work.title.is_empty() {
         work.title = stored_work.title.clone();
     }
-    // A longer Crossref byline must not replace a stored author list.
-    if locked.contains("authors") || !stored_work.authors.is_empty() {
-        work.authors = stored_work.authors.clone();
+    // A longer provider list must not replace stored people, and a list the
+    // caller cleared stays empty.
+    let is_locked = |names: [&str; 2]| names.iter().any(|name| locked.contains(*name));
+    if is_locked(["editor", "editors"]) || !stored_work.editors.is_empty() {
+        work.editors.clone_from(&stored_work.editors);
+        if work.edited && !stored_work.editors.is_empty() {
+            work.authors.clone_from(&stored_work.editors);
+        }
+    }
+    if is_locked(["authors", "author"]) || !stored_work.authors.is_empty() {
+        work.authors.clone_from(&stored_work.authors);
+        work.edited = false;
     }
     if locked.contains("entry_type") {
         work.entry_override = stored_work
@@ -465,9 +477,6 @@ fn assemble(stored: &Value, provider: Option<&Value>) -> Work {
     work.extra.clone_from(&stored_work.extra);
     if stored_work.eprint.is_some() {
         work.eprint.clone_from(&stored_work.eprint);
-    }
-    if locked.contains("editor") {
-        work.editors = stored_work.editors.clone();
     }
     if work.doi.is_empty() {
         work.doi = stored_work.doi;
@@ -725,6 +734,7 @@ fn work_from_crossref(message: &Value) -> Work {
     work.editors = people(message.get("editor"));
     if work.authors.is_empty() && !work.editors.is_empty() {
         work.authors = work.editors.clone();
+        work.edited = true;
     }
     work.year =
         crossref_year(message).or_else(|| year_in_doi(&text(message, "DOI").unwrap_or_default()));
@@ -1054,8 +1064,8 @@ fn work_from_stored(meta: &Value) -> Work {
         work.entry_override = Some(work.source_type.clone());
     }
     work.title = text(meta, "title").unwrap_or_default();
-    work.authors = people(meta.get("authors"));
-    work.editors = people(meta.get("editor"));
+    work.authors = people_under(meta, ["authors", "author"]);
+    work.editors = people_under(meta, ["editor", "editors"]);
     work.year = meta
         .pointer("/date/year")
         .and_then(Value::as_i64)
@@ -1351,33 +1361,19 @@ fn format_people(people: &[Person]) -> Option<String> {
     let names: Vec<String> = people
         .iter()
         .filter_map(|person| {
-            if person.family.trim().is_empty() {
+            let family = clean_name(&person.family);
+            if family.is_empty() {
                 return None;
             }
-            let family = clean_name(&person.family);
-            let given = clean_name(&person.given);
             if person.literal {
-                Some(format!("{{{family}}}"))
-            } else if !person.prefix.trim().is_empty() || !person.suffix.trim().is_empty() {
-                let given = if given.is_empty() {
-                    String::new()
-                } else {
-                    tex_initial_letters(&format_initials(&given))
-                };
-                Some(crate::bib_names::format_parts(
-                    &clean_name(&person.prefix),
-                    &family,
-                    &clean_name(&person.suffix),
-                    &given,
-                ))
-            } else if given.is_empty() {
-                Some(family)
-            } else {
-                Some(format!(
-                    "{family}, {}",
-                    tex_initial_letters(&format_initials(&given))
-                ))
+                return Some(format!("{{{family}}}"));
             }
+            Some(crate::bib_names::format_parts(
+                &clean_name(&person.prefix),
+                &family,
+                &clean_name(&person.suffix),
+                &tex_initial_letters(&format_initials(&clean_name(&person.given))),
+            ))
         })
         .collect();
     if names.is_empty() {
@@ -2002,6 +1998,17 @@ fn url_repeats_doi(url: &str, doi: &str) -> bool {
     markers.iter().any(|marker| url.contains(marker.as_str()))
 }
 
+/// People under the first of two spellings that the record has. An empty list
+/// is an answer too.
+fn people_under(meta: &Value, names: [&str; 2]) -> Vec<Person> {
+    people(
+        names
+            .iter()
+            .filter_map(|name| meta.get(*name))
+            .find(|list| !list.is_null()),
+    )
+}
+
 fn people(value: Option<&Value>) -> Vec<Person> {
     let Some(list) = value.and_then(Value::as_array) else {
         return Vec::new();
@@ -2040,6 +2047,7 @@ fn person_from_json(value: &Value) -> Option<Person> {
             prefix: text(value, "prefix")
                 .or_else(|| text(value, "particle"))
                 .or_else(|| text(value, "von"))
+                .filter(|prefix| !is_honorific(prefix))
                 .unwrap_or_default(),
             suffix: text(value, "suffix")
                 .or_else(|| text(value, "jr"))
@@ -2058,6 +2066,19 @@ fn person_from_json(value: &Value) -> Option<Person> {
         });
     }
     None
+}
+
+/// "Dr." and "Prof. Dr." stand in front of a name and are no part of it.
+fn is_honorific(prefix: &str) -> bool {
+    prefix
+        .split(|ch: char| ch.is_whitespace() || ch == '.' || ch == '-')
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "dr" | "dipl" | "ing" | "mr" | "mrs" | "ms" | "prof" | "professor" | "rev" | "sir"
+            )
+        })
 }
 
 fn datacite_people(value: Option<&Value>) -> Vec<Person> {
@@ -2085,7 +2106,8 @@ fn datacite_people(value: Option<&Value>) -> Vec<Person> {
                 }
                 return person_from_display(&display);
             }
-            if looks_like_login(&family) || looks_like_login(&display) {
+            // Somebody with a given name is a person.
+            if given.is_empty() && (looks_like_login(&family) || looks_like_login(&display)) {
                 return None;
             }
             if family.is_empty() {
@@ -2143,12 +2165,14 @@ fn person_from_display(name: &str) -> Option<Person> {
     })
 }
 
+/// An account name in the place of a person: one word with a digit or an
+/// underscore, or without any capital. `García-López` and `Al-Kindi` are names.
 fn looks_like_login(name: &str) -> bool {
     let name = name.trim();
     if name.is_empty() || name.contains(' ') || name.contains(',') {
         return false;
     }
-    if name.chars().any(|ch| ch.is_ascii_digit()) || name.contains('-') || name.contains('_') {
+    if name.chars().any(|ch| ch.is_ascii_digit() || ch == '_') {
         return true;
     }
     name.chars().all(|ch| !ch.is_uppercase()) && name.chars().any(|ch| ch.is_lowercase())
@@ -2160,8 +2184,18 @@ fn soften_people(people: &mut [Person]) {
             continue;
         }
         person.family = soften_shouting(&person.family);
-        person.given = soften_shouting(&person.given);
+        if !are_bare_initials(&person.given) {
+            person.given = soften_shouting(&person.given);
+        }
     }
+}
+
+/// "JP" or "KC": initials without full stops.
+fn are_bare_initials(given: &str) -> bool {
+    given.len() <= 3
+        && given
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() && !matches!(ch, 'A' | 'E' | 'I' | 'O' | 'U' | 'Y'))
 }
 
 fn soften_shouting(value: &str) -> String {
@@ -2169,7 +2203,30 @@ fn soften_shouting(value: &str) -> String {
     if letters.len() < 2 || letters.iter().any(|ch| ch.is_lowercase()) || is_initials(value) {
         return value.to_string();
     }
-    recase_word(value, true)
+    recase_name(value)
+}
+
+/// A name in capitals, with the first letter of each part kept as one.
+fn recase_name(value: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for ch in value.chars() {
+        if ch.is_alphabetic() {
+            if inside {
+                out.extend(ch.to_lowercase());
+            } else {
+                out.push(ch);
+            }
+            inside = true;
+        } else {
+            out.push(ch);
+            // A combining accent belongs to the letter in front of it.
+            let ends_the_part = ch.is_whitespace()
+                || matches!(ch, '-' | '\u{2010}' | '\u{2011}' | '\'' | '\u{2019}' | '.');
+            inside = inside && !ends_the_part;
+        }
+    }
+    out
 }
 
 /// "S.R.", "S. R.", "K.w." and "J" are initials only.
@@ -2810,6 +2867,166 @@ mod tests {
         assert!(!bib.contains("t-brink"), "{bib}");
         assert!(!bib.contains("satishskamath"), "{bib}");
         assert!(bib.contains("Zenodo concept DOI"), "{bib}");
+    }
+
+    #[test]
+    fn a_hyphenated_or_lowercase_surname_is_not_a_login() {
+        let bib = bib_of(json!({
+            "datacite": {
+                "doi": "10.5281/zenodo.18529496",
+                "types": {"resourceTypeGeneral": "Software"},
+                "titles": [{"title": "eOn"}],
+                "creators": [
+                    {"name": "García-López, María", "givenName": "María", "familyName": "García-López", "nameType": "Personal"},
+                    {"name": "Al-Kindi", "familyName": "Al-Kindi", "nameType": "Personal"},
+                    {"name": "brink, Tobias", "givenName": "Tobias", "familyName": "brink", "nameType": "Personal"},
+                    {"name": "foo-bar", "nameType": "Personal"},
+                    {"name": "user_12", "familyName": "user_12", "nameType": "Personal"},
+                    {"name": "Octo7", "familyName": "Octo7", "nameType": "Personal"}
+                ],
+                "publicationYear": 2026,
+                "publisher": "Zenodo"
+            }
+        }));
+        assert!(
+            bib.contains("author = {García-López, María and Al-Kindi and brink, Tobias}"),
+            "{bib}"
+        );
+    }
+
+    #[test]
+    fn a_person_with_the_word_and_stays_one_author() {
+        let bib = render_stored_entries(&[json!({
+            "title": "Soil map",
+            "authors": [
+                {"family": "Food and Agriculture Organization"},
+                {"family": "Lopez AND Smith", "given": "A."},
+                {"family": "Pell", "given": "Ada and Bo"},
+                {"family": "Anderson", "given": "Sandy"}
+            ]
+        })])
+        .expect("citation keys");
+        assert!(
+            bib.contains(
+                "author = {{Food and Agriculture Organization} and {Lopez AND Smith}, A. \
+                 and Pell, {Ada and Bo} and Anderson, Sandy}"
+            ),
+            "{bib}"
+        );
+    }
+
+    #[test]
+    fn stored_people_are_kept_and_cleared_people_stay_away() {
+        let provider = json!({
+            "crossref": {
+                "type": "book-chapter",
+                "title": ["Quartz"],
+                "container-title": ["Minerals"],
+                "DOI": "10.5555/synth.people",
+                "author": [{"family": "Quinn", "given": "Mira"}],
+                "editor": [{"family": "Løvstad", "given": "Nóra"}]
+            }
+        });
+        let render = |stored: Value| {
+            render_works(
+                &[assemble(&stored, Some(&provider))],
+                &BibOptions::default(),
+            )
+        };
+        let doi = "10.5555/synth.people";
+        let editor = json!([{"family": "Smith", "given": "A."}]);
+        for name in ["editor", "editors"] {
+            let mut stored = json!({"doi": doi});
+            stored[name] = editor.clone();
+            let bib = render(stored);
+            assert!(bib.contains("author = {Quinn, Mira}"), "{name}: {bib}");
+            assert!(bib.contains("editor = {Smith, A.}"), "{name}: {bib}");
+        }
+        let bib = render(json!({"doi": doi, "author": [{"family": "Pell", "given": "Ada"}]}));
+        assert!(bib.contains("author = {Pell, Ada}"), "{bib}");
+        assert!(bib.contains("editor = {Løvstad, Nóra}"), "{bib}");
+        for name in ["author", "authors"] {
+            let bib = render(json!({"doi": doi, "authors": [], "user_fields": [name]}));
+            assert!(!bib.contains("author ="), "{name}: {bib}");
+        }
+        let bib = render(json!({"doi": doi, "user_fields": ["editors"]}));
+        assert!(!bib.contains("editor ="), "{bib}");
+
+        // A volume with editors only: the caller's list is its byline too.
+        let volume = json!({
+            "crossref": {
+                "type": "book",
+                "title": ["Minerals"],
+                "DOI": doi,
+                "editor": [{"family": "Løvstad", "given": "Nóra"}]
+            }
+        });
+        let stored = json!({"doi": doi, "editor": editor});
+        let bib = render_works(&[assemble(&stored, Some(&volume))], &BibOptions::default());
+        assert!(bib.contains("author = {Smith, A.}"), "{bib}");
+        assert!(!bib.contains("Løvstad"), "{bib}");
+    }
+
+    #[test]
+    fn a_merge_keeps_the_parts_of_a_name() {
+        let stored = json!({
+            "doi": "10.5555/synth.parts",
+            "title": "Continuity",
+            "authors": [
+                {"family": "Waals", "given": "Johannes", "prefix": "van der", "suffix": "Jr."},
+                {"family": "Pell", "given": "Ada", "prefix": "Prof. Dr."}
+            ],
+            "editors": [{"family": "Smith", "given": "A."}]
+        });
+        let provider = json!({
+            "crossref": {
+                "type": "journal-article",
+                "title": ["Continuity"],
+                "DOI": "10.5555/synth.parts",
+                "author": [{"family": "Waals", "given": "J."}]
+            }
+        });
+        let merged = merge_corpus_first(&stored, &provider);
+        assert_eq!(merged["authors"][0], stored["authors"][0], "{merged}");
+        assert_eq!(
+            merged["authors"][1],
+            json!({"family": "Pell", "given": "Ada"}),
+            "{merged}"
+        );
+        assert_eq!(merged["editors"], stored["editors"], "{merged}");
+        let bib = render_stored_entries(std::slice::from_ref(&merged)).expect("citation keys");
+        assert!(
+            bib.contains("author = {van der Waals, Jr., Johannes and Pell, Ada}"),
+            "{bib}"
+        );
+        let ris = render_single_ris("10.5555/synth.parts", &merged);
+        assert!(
+            ris.contains("AU  - van der Waals, Johannes, Jr.\nAU  - Pell, Ada\n"),
+            "{ris}"
+        );
+    }
+
+    #[test]
+    fn a_name_in_capitals_keeps_a_capital_in_every_part() {
+        for (shouted, name) in [
+            ("GARCÍA LÓPEZ", "García López"),
+            ("GARCI\u{301}A-LO\u{301}PEZ", "Garci\u{301}a-Lo\u{301}pez"),
+            ("O'BRIEN", "O'Brien"),
+            ("D\u{2019}ANGELO", "D\u{2019}Angelo"),
+            ("LI", "Li"),
+            ("McDONALD", "McDONALD"),
+            ("S.R.", "S.R."),
+        ] {
+            assert_eq!(soften_shouting(shouted), name);
+        }
+        let mut people = vec![Person {
+            family: "PERDEW".into(),
+            given: "JP".into(),
+            ..Default::default()
+        }];
+        soften_people(&mut people);
+        assert_eq!(people[0].family, "Perdew");
+        assert_eq!(people[0].given, "JP");
     }
 
     #[test]
