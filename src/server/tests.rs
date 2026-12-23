@@ -3297,6 +3297,49 @@ async fn export_collection_bib_uses_the_provider_booktitle() {
 }
 
 #[tokio::test]
+async fn an_import_leaves_the_byte_order_mark_behind() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test");
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "c-ris", "name": "ruby"}
+        ])))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/collections/c-ris/import"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "added": 1,
+            "duplicates_skipped": 0
+        })))
+        .mount(&mock)
+        .await;
+
+    let result = test_server(&mock.uri())
+        .import_bibliography(Parameters(ImportBibliographyArgs {
+            locale: "en-US".into(),
+            collection: Some("ruby".into()),
+            content: "\u{feff}TY  - JOUR\nTI  - Stimulated Optical Radiation in Ruby\nER  - \n"
+                .into(),
+            format: "auto".into(),
+            style: None,
+        }))
+        .await;
+
+    assert!(result.contains("1 added"), "{result}");
+    let requests = mock.received_requests().await.unwrap();
+    let upload = requests
+        .iter()
+        .find(|request| request.url.path().ends_with("/import"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .unwrap();
+    assert!(upload.contains("filename=\"import.ris\""), "{upload}");
+    assert!(upload.contains("\r\n\r\nTY  - JOUR"), "{upload}");
+    assert!(!upload.contains('\u{feff}'), "{upload}");
+}
+
+#[tokio::test]
 async fn export_collection_emits_the_updated_software_version() {
     let mock = MockServer::start().await;
     let doi = "10.5281/zenodo.1000";

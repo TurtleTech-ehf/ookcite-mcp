@@ -28,18 +28,45 @@ pub fn detect_bibliography_kind(content: &str, format_hint: &str) -> Bibliograph
     }
 }
 
+/// A line without its indent. Some programs write a byte order mark before the first one.
+fn unindented(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim_start()
+}
+
 pub fn looks_like_bibtex(content: &str) -> bool {
-    content.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with('@') && t.contains('{')
-    })
+    content
+        .lines()
+        .map(unindented)
+        .any(|line| line.starts_with('@') && line.contains('{'))
 }
 
 pub fn looks_like_ris(content: &str) -> bool {
-    content.lines().any(|line| {
-        let t = line.trim_start();
-        t.len() >= 5 && t[..2].eq_ignore_ascii_case("TY") && t[2..].trim_start().starts_with('-')
+    content.lines().map(unindented).any(|line| {
+        line.len() >= 5
+            && line
+                .get(..2)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("TY"))
+            && line
+                .get(2..)
+                .is_some_and(|rest| rest.trim_start().starts_with('-'))
     })
+}
+
+/// `10.1038/187493a0` starts with a registrant, not with number 10 of a list.
+fn starts_with_doi(text: &str) -> bool {
+    let Some((registrant, suffix)) = text
+        .strip_prefix("10.")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = registrant.split('.');
+    parts
+        .next()
+        .is_some_and(|code| code.len() >= 4 && is_number(code))
+        && parts.all(is_number)
+        && suffix.starts_with(|first: char| !first.is_whitespace())
 }
 
 pub fn looks_like_citation_start(line: &str) -> bool {
@@ -54,7 +81,7 @@ pub fn looks_like_citation_start(line: &str) -> bool {
         return false;
     }
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
+    if digits == 0 || starts_with_doi(t) {
         return false;
     }
     let rest = &t[digits..];
@@ -79,7 +106,7 @@ pub fn strip_citation_marker(line: &str) -> &str {
         }
     }
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 {
+    if digits > 0 && !starts_with_doi(t) {
         let rest = &t[digits..];
         if let Some(stripped) = rest.strip_prefix(". ") {
             return stripped.trim();
@@ -283,6 +310,58 @@ mod tests {
         assert_eq!(
             detect_bibliography_kind("@article{a,}", "plaintext"),
             BibliographyKind::Plaintext
+        );
+    }
+
+    #[test]
+    fn detection_reads_any_first_character_and_skips_a_byte_order_mark() {
+        for line in [
+            "\u{00f0}orl\u{00e1}kur 1905",
+            "\u{4e2d}\u{6587} 1960",
+            "\u{201c}Ruby\u{201d} 1960",
+        ] {
+            assert_eq!(
+                detect_bibliography_kind(line, "auto"),
+                BibliographyKind::Plaintext,
+                "{line}"
+            );
+        }
+        assert_eq!(
+            detect_bibliography_kind("\u{feff}TY  - JOUR\nTI  - Hello\nER  -", "auto"),
+            BibliographyKind::Ris
+        );
+        assert_eq!(
+            detect_bibliography_kind("\u{feff}@article{a, title={T}}", "auto"),
+            BibliographyKind::Bibtex
+        );
+    }
+
+    #[test]
+    fn a_bare_doi_keeps_its_registrant() {
+        let units =
+            split_plaintext_citations("10.1038/187493a0\n10.1000.10/123\n10.1063/1.1383586");
+        assert_eq!(
+            units,
+            ["10.1038/187493a0", "10.1000.10/123", "10.1063/1.1383586"]
+        );
+
+        let numbered = "9. 10.1038/187493a0\n10. 10.1063/1.1383586\n11.10.1002/jcc.21224";
+        assert_eq!(
+            split_plaintext_citations(numbered),
+            ["10.1038/187493a0", "10.1063/1.1383586", "10.1002/jcc.21224"]
+        );
+        // Number 10 of a list, once without a space and once before a year.
+        assert_eq!(
+            strip_citation_marker("10.Maiman, Nature 1960"),
+            "Maiman, Nature 1960"
+        );
+        assert_eq!(
+            strip_citation_marker("10.10.1038/187493a0"),
+            "10.1038/187493a0"
+        );
+        assert_eq!(
+            strip_citation_marker("10. 1960/61 in review"),
+            "1960/61 in review"
         );
     }
 

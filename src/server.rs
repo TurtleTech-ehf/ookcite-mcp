@@ -3274,8 +3274,12 @@ impl Server {
     )]
     async fn import_bibliography(
         &self,
-        Parameters(args): Parameters<ImportBibliographyArgs>,
+        Parameters(mut args): Parameters<ImportBibliographyArgs>,
     ) -> String {
+        // Left in, a byte order mark hides the first tag from whoever reads the upload.
+        if let Some(text) = args.content.strip_prefix('\u{feff}') {
+            args.content = text.to_string();
+        }
         let kind = detect_bibliography_kind(&args.content, &args.format);
         let collection = optional_collection_name(&args.collection);
         if kind == BibliographyKind::Plaintext {
