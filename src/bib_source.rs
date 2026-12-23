@@ -955,6 +955,11 @@ pub(crate) fn bare_expr(value: &str) -> Option<&str> {
     value.strip_prefix(BARE_VALUE)
 }
 
+/// A value that was typed as text. It never counts as a BibTeX expression.
+pub(crate) fn text_value(value: &str) -> &str {
+    value.trim_start_matches(BARE_VALUE)
+}
+
 fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
     if let Some(expr) = bare_expr(value) {
         let expr = expr.trim();

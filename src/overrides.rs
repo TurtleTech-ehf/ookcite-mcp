@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bib_export::canonical_doi;
 use crate::bib_names;
-use crate::bib_source::{BibSource, PairedSource};
+use crate::bib_source::{text_value, BibSource, PairedSource};
 use crate::collection_entries::{normalize_doi_token, person_from_name};
 use crate::inbound_auth::HttpAuthMode;
 use crate::tool_args::UpdateEntryMetadataArgs;
@@ -291,27 +291,19 @@ fn names_to_people(names: &[String]) -> Vec<Value> {
 }
 
 /// A later metadata edit wins over the imported source, field by field.
+///
+/// Without a key the export generates one, and without a type it prints `misc`.
 fn overlay_source(source: &mut BibSource, ov: &EntryOverride) {
     for (key, value) in &ov.fields {
-        match key.as_str() {
-            "citation_key" => {
-                if let Some(value) = value {
-                    source.key = value.clone();
-                }
+        match (key.as_str(), value) {
+            ("citation_key", value) => source.key = value.clone().unwrap_or_default(),
+            ("entry_type", value) => {
+                source.entry_type = value.as_deref().unwrap_or("").to_ascii_lowercase();
             }
-            "entry_type" => {
-                if let Some(value) = value {
-                    source.entry_type = value.to_ascii_lowercase();
-                }
-            }
-            "issue" => match value {
-                Some(value) => source.set_field("number", value.clone()),
-                None => source.remove_field("number"),
-            },
-            _ => match value {
-                Some(value) => source.set_field(key, value.clone()),
-                None => source.remove_field(key),
-            },
+            ("issue", Some(value)) => source.set_field("number", text_value(value).into()),
+            ("issue", None) => source.remove_field("number"),
+            (_, Some(value)) => source.set_field(key, text_value(value).into()),
+            (_, None) => source.remove_field(key),
         }
     }
     if let Some(people) = &ov.authors {
@@ -574,7 +566,8 @@ impl CollectionOverrides {
     /// An id or DOI hit is applied first. A source that was stored only under
     /// its citation key is then attached when the server entry's citation key,
     /// URL, or year-compatible title identifies it and that identification is
-    /// unique.
+    /// unique. A citation key that an entry's own source has identifies no
+    /// other entry.
     pub fn apply_to_entries(&self, entries: &mut [Value]) {
         for entry in entries.iter_mut() {
             let entry_id = entry.get("id").and_then(Value::as_str).map(str::to_string);
@@ -615,7 +608,14 @@ impl CollectionOverrides {
             .collect();
         let mut used = vec![false; loose.len()];
         for kind in [LooseMatch::CitationKey, LooseMatch::Url, LooseMatch::Title] {
-            let pairs = unique_loose_pairs(entries, &open, &loose, &used, kind);
+            let closed: Vec<bool> = loose
+                .iter()
+                .zip(&used)
+                .map(|(ov, used)| {
+                    *used || (matches!(kind, LooseMatch::CitationKey) && key_in_use(ov, &attached))
+                })
+                .collect();
+            let pairs = unique_loose_pairs(entries, &open, &loose, &closed, kind);
             let mut taken = Vec::new();
             for (entry_index, loose_index) in pairs {
                 apply_override(&mut entries[entry_index], loose[loose_index]);
@@ -625,6 +625,15 @@ impl CollectionOverrides {
             open.retain(|index| !taken.contains(index));
         }
     }
+}
+
+/// Whether an attached source already has the citation key of this one.
+fn key_in_use(ov: &EntryOverride, attached: &[BibSource]) -> bool {
+    ov.source.as_ref().is_some_and(|source| {
+        attached
+            .iter()
+            .any(|have| have.key.trim().eq_ignore_ascii_case(source.key.trim()))
+    })
 }
 
 fn map_key_is_citation(key: &str) -> bool {
@@ -678,10 +687,10 @@ fn unique_loose_pairs(
     entries: &[Value],
     open: &[usize],
     loose: &[&EntryOverride],
-    used: &[bool],
+    closed: &[bool],
     kind: LooseMatch,
 ) -> Vec<(usize, usize)> {
-    let available: Vec<usize> = used
+    let available: Vec<usize> = closed
         .iter()
         .enumerate()
         .filter_map(|(index, taken)| (!taken).then_some(index))
@@ -843,6 +852,9 @@ pub fn apply(meta: &Value, ov: &EntryOverride) -> Value {
             }
             None => {
                 out.remove(key);
+                if key == "citation_key" {
+                    out.remove("cite_key");
+                }
             }
         }
         locked.push(key.clone());
@@ -850,6 +862,7 @@ pub fn apply(meta: &Value, ov: &EntryOverride) -> Value {
     if let Some(people) = &ov.authors {
         if people.is_empty() {
             out.remove("authors");
+            out.remove("author");
         } else {
             out.insert("authors".into(), Value::Array(people.clone()));
         }
@@ -858,6 +871,7 @@ pub fn apply(meta: &Value, ov: &EntryOverride) -> Value {
     if let Some(people) = &ov.editor {
         if people.is_empty() {
             out.remove("editor");
+            out.remove("editors");
         } else {
             out.insert("editor".into(), Value::Array(people.clone()));
         }
@@ -872,6 +886,9 @@ pub fn apply(meta: &Value, ov: &EntryOverride) -> Value {
         match year {
             Some(year) => {
                 date.insert("year".into(), serde_json::json!(year));
+                if let Some(stored) = out.get_mut("year") {
+                    *stored = serde_json::json!(year);
+                }
             }
             None => {
                 date.remove("year");
@@ -1384,6 +1401,94 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("year")));
+    }
+
+    #[test]
+    fn a_new_year_replaces_every_stored_year() {
+        let ov = EntryOverride {
+            year: Some(Some(2020)),
+            ..Default::default()
+        };
+        let out = apply(&json!({"year": 1999, "date": {"year": 1999}}), &ov);
+        assert_eq!(out["year"], 2020, "{out}");
+        assert_eq!(out["date"]["year"], 2020, "{out}");
+        let out = apply(&json!({"date": {"year": 1999}}), &ov);
+        assert!(out.get("year").is_none(), "{out}");
+        assert_eq!(out["date"]["year"], 2020, "{out}");
+    }
+
+    #[test]
+    fn a_cleared_field_is_removed_under_each_of_its_names() {
+        let mut edit = args("paper", "e1");
+        edit.clear = Some(
+            ["citation_key", "entry_type", "authors", "editor"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let mut ov = EntryOverride {
+            source: Some(BibSource {
+                key: "old2020".into(),
+                entry_type: "techreport".into(),
+                fields: vec![
+                    ("author".into(), "Pell, Ada".into()),
+                    ("editor".into(), "Quinn, Mira".into()),
+                    ("title".into(), "Kept".into()),
+                ],
+                separators: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        ov.record(&edit);
+        let out = apply(
+            &json!({
+                "cite_key": "old2020",
+                "entry_type": "techreport",
+                "author": [{"family": "Pell", "given": "Ada"}],
+                "editors": [{"family": "Quinn", "given": "Mira"}],
+            }),
+            &ov,
+        );
+        for name in ["citation_key", "cite_key", "entry_type"] {
+            assert!(out.get(name).is_none(), "{name}: {out}");
+        }
+        for name in ["authors", "author", "editor", "editors"] {
+            assert!(out.get(name).is_none(), "{name}: {out}");
+        }
+        assert_eq!(
+            out["bib_source"],
+            json!({"key": "", "entry_type": "", "fields": [["title", "Kept"]]}),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_citation_key_in_use_identifies_no_other_entry() {
+        let first = BibSource {
+            key: "smith2020".into(),
+            ..source_with_title("Alpha")
+        };
+        let revised = BibSource {
+            key: "smith2020".into(),
+            ..source_with_title("Alpha revised")
+        };
+        let mut store = CollectionOverrides::new("paper");
+        store.record_sources(&[PairedSource {
+            entry_id: None,
+            doi: None,
+            source: first,
+        }]);
+        store.record_sources(&[PairedSource {
+            entry_id: Some("A".into()),
+            doi: Some("10.1/a".into()),
+            source: revised.clone(),
+        }]);
+        let mut entries = vec![
+            json!({"id": "A", "metadata": {"doi": "10.1/a"}}),
+            json!({"id": "B", "metadata": {"title": "Beta", "citation_key": "Smith2020"}}),
+        ];
+        store.apply_to_entries(&mut entries);
+        assert_eq!(entry_source(&entries[0]), Some(revised));
+        assert_eq!(entry_source(&entries[1]), None);
     }
 
     #[test]
