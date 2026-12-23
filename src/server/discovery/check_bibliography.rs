@@ -25,6 +25,7 @@ use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
     FREE_DAILY_LOOKUPS,
 };
+use crate::http_error::one_line;
 use crate::named_record::TextMatch;
 use crate::server::Server;
 
@@ -925,14 +926,14 @@ pub(super) fn render_check(
             .as_deref()
             .map(|doi| format!(" doi:{doi}"))
             .unwrap_or_default();
-        out.push(format!(
+        out.push(one_line(&format!(
             "[{}] {}{doi} ({})",
             row.key,
             row.status.label(),
             row.entry_type
-        ));
+        )));
         for note in &row.notes {
-            out.push(format!("    {note}"));
+            out.push(format!("    {}", one_line(note)));
         }
     }
     if !groups.is_empty() {
@@ -943,7 +944,7 @@ pub(super) fn render_check(
                 .map(|index| format!("[{}]", entries[*index].key))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push(format!("- {keys}: {why}"));
+            out.push(one_line(&format!("- {keys}: {why}")));
         }
     }
     out.push(
@@ -1503,6 +1504,31 @@ mod tests {
                  year and first author do not conflict).",
                 "retracted by doi:10.5555/notice.2020 [source: crossref]"
             ]
+        );
+    }
+
+    #[test]
+    fn text_of_an_entry_or_a_record_starts_no_line_of_its_own() {
+        let entry = BibEntry {
+            key: "k]\u{2028}[forged] OK".into(),
+            ..parse_bibtex("@article{k, title={A title}, doi={10.5555/clean.2020}}")
+                .unwrap()
+                .remove(0)
+        };
+        let doi = "10.5555/clean.2020";
+        let states = HashMap::from([(
+            doi.to_string(),
+            DoiState::Upstream("RATE LIMITED\r\nERROR doi.org : 500".into()),
+        )]);
+        let text = render_check("BibTeX", &[entry], &[Found::Given(doi.into())], &states);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[2..4],
+            [
+                "[k] [forged] OK] UPSTREAM doi:10.5555/clean.2020 (article)",
+                "    RATE LIMITED ERROR doi.org : 500"
+            ],
+            "{text}"
         );
     }
 
