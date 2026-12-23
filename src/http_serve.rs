@@ -7,7 +7,9 @@
 //! The legacy HTTP+SSE transport is not served. The hosted endpoint requires
 //! a short-lived sign-in token. An API key is only for a copy you run yourself.
 
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::response::IntoResponse;
@@ -24,6 +26,10 @@ use crate::overrides::{OverrideStore, Transport};
 use crate::server::Server;
 
 type McpService = StreamableHttpService<Server, LocalSessionManager>;
+
+/// How long calls that are under way may go on after the signal to stop.
+/// Container engines kill a program ten seconds after it.
+const STOP_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 struct OauthState {
@@ -44,6 +50,24 @@ impl App {
         cancel: CancellationToken,
         oauth: Option<OauthState>,
     ) -> Result<Self, reqwest::Error> {
+        // Decided once per process: a signed-in server may serve many users
+        // and must not share a per-collection override file between them.
+        let overrides = OverrideStore::for_transport(Transport::Http(gate.auth));
+        // Bearer and OAuth both front many accounts, so no request here may
+        // borrow the process key.
+        let shared = matches!(gate.auth, HttpAuthMode::Bearer | HttpAuthMode::Oauth);
+        let server = Server::try_new()?
+            .with_overrides(overrides)
+            .with_shared_http(shared);
+        Ok(Self::with_server(server, gate, cancel, oauth))
+    }
+
+    fn with_server(
+        server: Server,
+        gate: Gate,
+        cancel: CancellationToken,
+        oauth: Option<OauthState>,
+    ) -> Self {
         // The SDK's default host list is loopback only. The gate already
         // decided which public names are this server, and the tool call
         // has to use that same list or a listed name stops at the
@@ -54,25 +78,16 @@ impl App {
             .with_sse_keep_alive(None)
             .with_allowed_hosts(gate.hosts.clone())
             .with_cancellation_token(cancel);
-        // Decided once per process: a signed-in server may serve many users
-        // and must not share a per-collection override file between them.
-        let overrides = OverrideStore::for_transport(Transport::Http(gate.auth));
-        // Bearer and OAuth both front many accounts, so no request here may
-        // borrow the process key.
-        let shared = matches!(gate.auth, HttpAuthMode::Bearer | HttpAuthMode::Oauth);
-        let server = Server::try_new()?
-            .with_overrides(overrides)
-            .with_shared_http(shared);
         let service: McpService = StreamableHttpService::new(
             move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        Ok(Self {
+        Self {
             gate,
             service,
             oauth,
-        })
+        }
     }
 
     fn router(self) -> Router {
@@ -273,13 +288,9 @@ pub async fn serve(bind: &str) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let cancel = CancellationToken::new();
-    let shutdown = cancel.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        shutdown.cancel();
-    });
-    let app = App::new(gate.clone(), cancel.clone(), oauth)?;
+    let stop = stop_signal()?;
+    let cut = CancellationToken::new();
+    let app = App::new(gate.clone(), cut.clone(), oauth)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     eprintln!(
@@ -291,9 +302,64 @@ pub async fn serve(bind: &str) -> anyhow::Result<()> {
             HttpAuthMode::Oauth => "oauth",
         }
     );
-    axum::serve(listener, app.router())
-        .with_graceful_shutdown(async move { cancel.cancelled().await })
-        .await?;
+    run(listener, app, cut, stop, STOP_GRACE).await?;
+    Ok(())
+}
+
+/// Ends with the first signal to stop: SIGTERM, which service managers and
+/// container engines send, or SIGINT from Ctrl-C.
+///
+/// Both are registered by this call, so one that arrives while the server
+/// starts counts as well.
+#[cfg(unix)]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Ends with Ctrl-C.
+#[cfg(not(unix))]
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // A signal that cannot be waited for must not end the server.
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
+/// Serves until `stop` ends. From then on no connection is accepted, and the
+/// calls that are under way have `grace` to finish before `cut` ends them.
+async fn run(
+    listener: tokio::net::TcpListener,
+    app: App,
+    cut: CancellationToken,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let stopping = CancellationToken::new();
+    let server = axum::serve(listener, app.router())
+        .with_graceful_shutdown(stopping.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        ended = &mut server => return ended,
+        () = stop => stopping.cancel(),
+    }
+    if let Ok(ended) = tokio::time::timeout(grace, &mut server).await {
+        return ended;
+    }
+    eprintln!("ookcite-mcp: stopped while calls were still under way");
+    cut.cancel();
+    // The clients of these calls still have to be told.
+    let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
     Ok(())
 }
 
@@ -348,6 +414,139 @@ mod tests {
 
     fn client() -> reqwest::Client {
         reqwest::Client::new()
+    }
+
+    /// A running server and one call to it that waits for the API behind it.
+    struct UnderWay {
+        addr: SocketAddr,
+        stop: CancellationToken,
+        served: tokio::task::JoinHandle<std::io::Result<()>>,
+        /// Status and body of the answer.
+        call: tokio::task::JoinHandle<reqwest::Result<(u16, String)>>,
+        _api: wiremock::MockServer,
+    }
+
+    /// `delay` is how long the API takes for its list of styles.
+    async fn call_under_way(delay: Duration, grace: Duration) -> UnderWay {
+        let api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(delay)
+                    .set_body_json(serde_json::json!([
+                        {"id": "ieee", "title": "IEEE", "category": "Numeric"}
+                    ])),
+            )
+            .mount(&api)
+            .await;
+        let cut = CancellationToken::new();
+        let app = App::with_server(
+            Server::new_with_base(api.uri()),
+            test_gate(HttpAuthMode::None),
+            cut.clone(),
+            None,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let served = tokio::spawn(run(
+            listener,
+            app,
+            cut,
+            stop.clone().cancelled_owned(),
+            grace,
+        ));
+        let call = tokio::spawn(async move {
+            let response = client()
+                .post(format!("http://{addr}/mcp"))
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-06-18")
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "list_styles", "arguments": {}},
+                }))
+                .send()
+                .await?;
+            Ok((response.status().as_u16(), response.text().await?))
+        });
+        while api.received_requests().await.unwrap().is_empty() {
+            assert!(!call.is_finished(), "the call never reached the API");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        UnderWay {
+            addr,
+            stop,
+            served,
+            call,
+            _api: api,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_under_way_at_the_stop_gets_its_answer() {
+        let run = call_under_way(Duration::from_secs(1), Duration::from_secs(20)).await;
+        run.stop.cancel();
+        while tokio::net::TcpStream::connect(run.addr).await.is_ok() {
+            assert!(
+                !run.call.is_finished(),
+                "connections are accepted after the stop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (status, body) = run.call.await.unwrap().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("ID: ieee"), "{body}");
+        tokio::time::timeout(Duration::from_secs(5), run.served)
+            .await
+            .expect("the server goes on without a call")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_call_that_outlasts_the_grace_does_not_keep_the_server() {
+        let run = call_under_way(Duration::from_secs(60), Duration::from_millis(100)).await;
+        run.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(3), run.served)
+            .await
+            .expect("the server waits for the call")
+            .unwrap()
+            .unwrap();
+        let (status, body) = run.call.await.unwrap().unwrap();
+        assert_eq!(status, 500, "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_does_not_delay_the_stop() {
+        let stop = CancellationToken::new();
+        let cut = CancellationToken::new();
+        let app = App::new(test_gate(HttpAuthMode::None), cut.clone(), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(run(
+            listener,
+            app,
+            cut,
+            stop.clone().cancelled_owned(),
+            Duration::from_secs(20),
+        ));
+        let client = client();
+        let health = client
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), 200);
+        health.bytes().await.unwrap();
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the server waits for the idle connection")
+            .unwrap()
+            .unwrap();
+        drop(client);
     }
 
     #[tokio::test]
