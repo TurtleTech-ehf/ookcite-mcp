@@ -554,9 +554,9 @@ where
         }
     };
     let _ = readiness;
-    if configure(&reference).is_err() {
+    if let Err(error) = configure(&reference) {
         let _ = sink.cleanup(&reference);
-        anyhow::bail!("client configuration failed")
+        anyhow::bail!("client configuration failed: {error}")
     }
     dashboard
         .redeem_receipt(&exchange.installation_receipt)
