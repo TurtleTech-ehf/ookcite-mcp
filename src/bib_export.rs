@@ -40,6 +40,15 @@ impl EidPlacement {
             _ => Self::Eid,
         }
     }
+
+    /// The field that carries an article number. Any other field is unchanged.
+    fn place(self, (name, value): (String, String)) -> (String, String) {
+        match self {
+            Self::Pages if name == "eid" => ("pages".into(), value),
+            Self::Note if name == "eid" => ("note".into(), format!("Article {value}")),
+            _ => (name, value),
+        }
+    }
 }
 
 impl BibOptions {
@@ -300,9 +309,12 @@ pub fn render_pairs(
                     // unchanged.
                     if !item_has_a_different_doi(&source, stored, provider) {
                         let locked = user_fields(stored);
-                        let additions = additions_from_provider(provider)
+                        let open = |(name, _): &(String, String)| !clear_blocks(&locked, name);
+                        let additions = additions_from_provider(provider, &source)
                             .into_iter()
-                            .filter(|(name, _)| !clear_blocks(&locked, name))
+                            .filter(open)
+                            .map(|field| options.eid_as.place(field))
+                            .filter(open)
                             .collect::<Vec<_>>();
                         crate::bib_source::fill_empty(&mut source, &additions);
                     }
@@ -636,52 +648,77 @@ fn extra_locked(meta: &Value, locked: &HashSet<String>) -> Vec<(String, String)>
 }
 
 /// Provider values that may fill a field the imported source left empty.
-fn additions_from_provider(record: &Value) -> Vec<(String, String)> {
+///
+/// The entry type of the source decides which of them it can take. A book has
+/// an author or an editor, a part of a volume has the editors of the volume
+/// too, and an article number goes only where there are no pages.
+fn additions_from_provider(
+    record: &Value,
+    source: &crate::bib_source::BibSource,
+) -> Vec<(String, String)> {
     let Some(work) = work_from_provider_record(record) else {
         return Vec::new();
     };
+    let kind = source.entry_type.trim().to_ascii_lowercase();
+    let part = matches!(
+        kind.as_str(),
+        "incollection" | "inproceedings" | "conference"
+    );
+    let volume = matches!(
+        kind.as_str(),
+        "book" | "inbook" | "proceedings" | "collection"
+    );
+    let has = |name: &str| {
+        source
+            .field(name)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
     let mut out = Vec::new();
-    let mut push = |name: &str, value: &str| {
-        let value = value.trim();
+    let mut push = |name: &str, value: Option<String>| {
+        let value = value.unwrap_or_default();
+        let value = crate::bib_source::text_value(value.trim());
         if !value.is_empty() {
             out.push((name.to_string(), value.to_string()));
         }
     };
-    push("title", &work.title);
-    if let Some(author) = format_people(&work.authors) {
-        push("author", &author);
+    let text = |value: &Option<String>| {
+        let value = value.as_deref()?;
+        Some(escape_bib_text(&clean_text(value)))
+    };
+
+    push("title", Some(display_title(&work.title)));
+    // Without an author, `authors` repeats the editors.
+    let only_editors = work.edited && (part || volume);
+    let taken = |other: &str| volume && has(other);
+    if !only_editors && !taken("editor") {
+        push("author", format_people(&work.authors));
     }
-    if let Some(year) = work.year {
-        push("year", &year.to_string());
+    let of_the_volume = part && work.editors != work.authors;
+    if of_the_volume || (only_editors && !taken("author")) {
+        push("editor", format_people(&work.editors));
     }
-    if let Some(journal) = &work.journal {
-        push("journal", journal);
+    push("year", work.year.map(|year| year.to_string()));
+    push("journal", text(&work.journal));
+    push("booktitle", work.booktitle.as_deref().map(display_title));
+    if matches!(kind.as_str(), "incollection" | "inbook") {
+        push("chapter", work.chapter.clone());
     }
-    if let Some(booktitle) = &work.booktitle {
-        push("booktitle", booktitle);
+    push("volume", work.volume.clone());
+    push("number", work.report_number.clone().or(work.issue.clone()));
+    let is_eid = |pages: &str| source.field("eid").map(str::trim) == Some(pages.trim());
+    match work.pages.as_deref() {
+        Some(pages) if !is_eid(pages) => push("pages", Some(normalize_pages(pages))),
+        None if !has("pages") && !has("eid") => push("eid", work.eid.clone()),
+        _ => {}
     }
-    if let Some(volume) = &work.volume {
-        push("volume", volume);
+    push("publisher", text(&work.publisher));
+    if map_type(&kind, false) == "techreport" {
+        push("institution", text(&work.institution));
     }
-    if let Some(issue) = &work.issue {
-        push("number", issue);
-    }
-    if let Some(pages) = &work.pages {
-        push("pages", pages);
-    }
-    if let Some(publisher) = &work.publisher {
-        push("publisher", publisher);
-    }
-    if !work.doi.is_empty() {
-        push("doi", &work.doi);
-    }
-    if let Some(url) = work
-        .url
-        .as_deref()
-        .filter(|url| !url_repeats_doi(url, &work.doi))
-    {
-        push("url", url);
-    }
+    push("version", work.version.clone());
+    push("doi", Some(work.doi.clone()));
+    let url = work.url.filter(|url| !url_repeats_doi(url, &work.doi));
+    push("url", url);
     out
 }
 
@@ -712,13 +749,17 @@ fn user_fields(meta: &Value) -> HashSet<String> {
 }
 
 fn work_from_provider_record(record: &Value) -> Option<Work> {
-    let mut work = if let Some(message) = record.get("crossref").filter(|v| v.is_object()) {
-        work_from_crossref(message)
-    } else {
-        let attrs = record.get("datacite").filter(|value| value.is_object())?;
-        work_from_datacite(attrs)
+    // An empty object is an answer without a record.
+    let filled = |name: &str| {
+        record
+            .get(name)
+            .filter(|value| value.as_object().is_some_and(|fields| !fields.is_empty()))
     };
-    if let Some(zenodo) = record.get("zenodo").filter(|v| v.is_object()) {
+    let mut work = match filled("crossref") {
+        Some(message) => work_from_crossref(message),
+        None => work_from_datacite(filled("datacite")?),
+    };
+    if let Some(zenodo) = filled("zenodo") {
         apply_zenodo_payload(&mut work, zenodo);
     }
     Some(work)
@@ -3963,6 +4004,197 @@ mod tests {
         assert!(!bib.contains("volume ="), "{bib}");
         assert!(!bib.contains("number ="), "{bib}");
         assert!(!bib.contains("example.org/resolver"), "{bib}");
+    }
+
+    /// An imported entry printed with the empty fields filled from `crossref`.
+    fn enriched(
+        entry_type: &str,
+        fields: &[(&str, &str)],
+        crossref: &Value,
+        eid_as: EidPlacement,
+    ) -> String {
+        let stored = json!({
+            "bib_source": {"key": "sample", "entry_type": entry_type, "fields": fields}
+        });
+        let options = BibOptions {
+            enrich: true,
+            eid_as,
+            ..BibOptions::default()
+        };
+        render_pairs(&[(stored, Some(json!({"crossref": crossref})))], &options)
+            .expect("citation keys")
+    }
+
+    #[test]
+    fn enrichment_fills_the_number_of_a_report() {
+        let rfc = json!({
+            "type": "report",
+            "DOI": "10.17487/rfc9110",
+            "title": ["HTTP Semantics"],
+            "editor": [{"given": "R.", "family": "Fielding"}, {"given": "M.", "family": "Nottingham"}],
+            "publisher": "RFC Editor",
+            "issued": {"date-parts": [[2022]]}
+        });
+        let title = [("title", "HTTP Semantics")];
+        let bib = enriched("techreport", &title, &rfc, EidPlacement::Eid);
+        for line in [
+            "author = {Fielding, R. and Nottingham, M.}",
+            "number = {9110}",
+            "institution = {IETF}",
+            "year = {2022}",
+        ] {
+            assert!(bib.contains(line), "{line}: {bib}");
+        }
+        assert!(!bib.contains("editor ="), "{bib}");
+        // Other types have no institution.
+        let bib = enriched("misc", &title, &rfc, EidPlacement::Eid);
+        assert!(bib.contains("number = {9110}"), "{bib}");
+        assert!(!bib.contains("institution ="), "{bib}");
+    }
+
+    #[test]
+    fn enrichment_gives_a_book_an_author_or_an_editor() {
+        let person = json!([{"given": "Ada", "family": "Pell"}]);
+        let edited = json!({"type": "book", "title": ["A handbook"], "editor": person});
+        let written = json!({"type": "book", "title": ["A handbook"], "author": person});
+        let print = |fields: &[(&str, &str)], book: &Value| {
+            enriched("book", fields, book, EidPlacement::Eid)
+        };
+        let bib = print(&[], &edited);
+        assert!(bib.contains("editor = {Pell, Ada}"), "{bib}");
+        assert!(!bib.contains("author ="), "{bib}");
+        let bib = print(&[("author", "Quinn, Mira")], &edited);
+        assert!(bib.contains("author = {Quinn, Mira}"), "{bib}");
+        assert!(!bib.contains("editor ="), "{bib}");
+
+        let bib = print(&[], &written);
+        assert!(bib.contains("author = {Pell, Ada}"), "{bib}");
+        let bib = print(&[("editor", "Quinn, Mira")], &written);
+        assert!(bib.contains("editor = {Quinn, Mira}"), "{bib}");
+        assert!(!bib.contains("author ="), "{bib}");
+    }
+
+    #[test]
+    fn enrichment_fills_a_part_of_a_volume() {
+        let mut chapter = json!({
+            "type": "book-chapter",
+            "DOI": "10.1007/978-3-540-00000-0_7",
+            "title": ["A chapter"],
+            "author": [{"given": "Ada", "family": "Pell"}],
+            "editor": [{"given": "Mira", "family": "Quinn"}],
+            "container-title": ["Handbook of science &amp; testing"],
+            "page": "11-19"
+        });
+        let title = [("title", "A chapter")];
+        let bib = enriched("incollection", &title, &chapter, EidPlacement::Eid);
+        for line in [
+            "author = {Pell, Ada}",
+            "editor = {Quinn, Mira}",
+            r"booktitle = {Handbook of science \& testing}",
+            "chapter = {7}",
+            "pages = {11--19}",
+        ] {
+            assert!(bib.contains(line), "{line}: {bib}");
+        }
+        let bib = enriched("inproceedings", &title, &chapter, EidPlacement::Eid);
+        assert!(bib.contains("editor = {Quinn, Mira}"), "{bib}");
+        assert!(!bib.contains("chapter ="), "{bib}");
+
+        chapter["author"] = json!([]);
+        let bib = enriched("incollection", &title, &chapter, EidPlacement::Eid);
+        assert!(bib.contains("editor = {Quinn, Mira}"), "{bib}");
+        assert!(!bib.contains("author ="), "{bib}");
+    }
+
+    #[test]
+    fn enrichment_gives_an_article_pages_or_an_article_number() {
+        let title = ("title", "An article");
+        let numbered = json!({
+            "type": "journal-article",
+            "title": ["An article"],
+            "container-title": ["Computing in Science &amp; Engineering"],
+            "article-number": "204801"
+        });
+        for (eid_as, line) in [
+            (EidPlacement::Eid, "eid = {204801}"),
+            (EidPlacement::Pages, "pages = {204801}"),
+            (EidPlacement::Note, "note = {Article 204801}"),
+        ] {
+            let bib = enriched("article", &[title], &numbered, eid_as);
+            assert!(bib.contains(line), "{line}: {bib}");
+            assert_eq!(bib.matches("204801").count(), 1, "{bib}");
+            assert!(
+                bib.contains(r"journal = {Computing in Science \& Engineering}"),
+                "{bib}"
+            );
+            let bib = enriched("article", &[title, ("pages", "1--9")], &numbered, eid_as);
+            assert!(!bib.contains("204801"), "{bib}");
+            let bib = enriched("article", &[title, ("eid", "204801")], &numbered, eid_as);
+            assert_eq!(bib.matches("204801").count(), 1, "{bib}");
+        }
+        // Some journals repeat the article number as the page.
+        let repeated = json!({
+            "type": "journal-article",
+            "title": ["An article"],
+            "page": "e453",
+            "article-number": "e453"
+        });
+        let bib = enriched(
+            "article",
+            &[title, ("eid", "e453")],
+            &repeated,
+            EidPlacement::Eid,
+        );
+        assert_eq!(bib.matches("e453").count(), 1, "{bib}");
+
+        let cleared = json!({
+            "user_fields": ["pages"],
+            "bib_source": {"key": "sample", "entry_type": "article", "fields": [title]}
+        });
+        let options = BibOptions {
+            enrich: true,
+            eid_as: EidPlacement::Pages,
+            ..BibOptions::default()
+        };
+        let provider = json!({"crossref": numbered});
+        let bib = render_pairs(&[(cleared, Some(provider))], &options).expect("citation keys");
+        assert!(!bib.contains("204801"), "{bib}");
+    }
+
+    #[test]
+    fn an_empty_answer_does_not_hide_the_other_provider() {
+        let provider = json!({
+            "crossref": {},
+            "datacite": {
+                "doi": "10.5281/zenodo.11",
+                "titles": [{"title": "A tool"}],
+                "creators": [{"familyName": "Pell", "givenName": "Ada"}],
+                "publicationYear": 2024,
+                "types": {"resourceTypeGeneral": "Software"},
+                "version": "2.0",
+                "relatedIdentifiers": [
+                    {"relationType": "IsVersionOf", "relatedIdentifier": "10.5281/zenodo.10"}
+                ]
+            }
+        });
+        let stored = json!({
+            "bib_source": {"key": "tool", "entry_type": "software", "fields": [["title", "A tool"]]}
+        });
+        let options = BibOptions {
+            enrich: true,
+            ..BibOptions::default()
+        };
+        let bib = render_pairs(&[(stored, Some(provider.clone()))], &options).expect("keys");
+        for line in ["author = {Pell, Ada}", "version = {2.0}", "year = {2024}"] {
+            assert!(bib.contains(line), "{line}: {bib}");
+        }
+        assert_eq!(
+            merge_provider_metadata(&json!({}), &provider)["title"],
+            "A tool"
+        );
+        let nothing = json!({"crossref": {}, "datacite": {}});
+        let stored = json!({"title": "Kept"});
+        assert_eq!(merge_provider_metadata(&stored, &nothing), stored);
     }
 
     #[test]
