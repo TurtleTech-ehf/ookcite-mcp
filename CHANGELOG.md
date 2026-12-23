@@ -2,6 +2,38 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.9](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.8..v0.8.9) - 2026-12-23
+Setup configures a client for the server that checked the key. With `OOKCITE_API` set, `setup --key` checked the key
+there and left the address out of the client configuration, so the client sent that key to the public server. Run setup
+again for such a client and renew the key.
+
+- A key that the server refuses is not written, and an OokCite entry that already exists stays.
+- A credential command that runs out of time stops the server. It went on with the key file or the keyring before.
+- `OOKCITE_DASHBOARD_API` has to be an https address, or http on the same machine.
+
+For a server with sign-in (`serve` in `oauth` mode):
+
+- Set `OOKCITE_MCP_RESOURCE` to the public address of the endpoint when the audience is not an address.
+- The account information of the issuer has to name the subject (`sub`), and signing keys are taken from the address
+  of the issuer only.
+- While the issuer does not answer, keys that were fetched before serve for one hour.
+
+#### Bugfixes
+- (**connect**) send sign-in codes and keys to the configured address only - (f0d21d8) - Rohit Goswami
+- (**credentials**) fail closed when a credential command times out - (058ab0d) - Rohit Goswami
+- (**oauth**) name only an address in the sign-in challenge - (9ba66c1) - Rohit Goswami
+- (**oauth**) take signing keys and accounts from the issuer only - (6cb8b98) - Rohit Goswami
+- (**providers**) keep secrets out of the provider status line - (0c3a87a) - Rohit Goswami
+- (**ridley**) stop at an item page that brings nothing new - (eadc43a) - Rohit Goswami
+- (**setup**) configure clients for the server that checked the key - (d0fbec4) - Rohit Goswami
+- (**vangrail**) see through soft hyphens and unusual image addresses - (e99c507) - Rohit Goswami
+#### Buildsystem
+- (**deps**) refresh the lockfile - (f77b69d) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (c1de1ef) - Rohit Goswami
+- (**release**) merge v0.8.8 back into develop - (c6deaee) - Rohit Goswami
+
+- - -
 ## [v0.8.8](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.7..v0.8.8) - 2026-12-23
 A reference that nobody wrote was given the record of another work: a search returns a first row for any text, and the
 tools took it. A citation written as text now gets a record only when title, first author and year fit it.
