@@ -590,15 +590,15 @@ pub(crate) fn folded_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// True when `claimed` matches any author object in `listed` (checking
+/// Whether `claimed` is one of the author objects in `listed` (checking
 /// `family`, `literal`, and `name`, with diacritic and LaTeX accent folding).
-/// Returns `true` if `claimed` has no sortable tokens or `listed` has none.
-pub(crate) fn author_matches_record_list(claimed: &str, listed: &[Value]) -> bool {
+/// `None` when one of the two has no name to compare.
+pub(crate) fn author_matches_record_list(claimed: &str, listed: &[Value]) -> Option<bool> {
     let families: Vec<Family> = listed.iter().filter_map(family_from_author_value).collect();
     if families.is_empty() || (family_of(claimed).is_empty() && norm_token(claimed).is_empty()) {
-        return true;
+        return None;
     }
-    claimed_matches_any_family(claimed, &families)
+    Some(claimed_matches_any_family(claimed, &families))
 }
 
 /// Normalize a surname or bibliographic token for diacritic-insensitive

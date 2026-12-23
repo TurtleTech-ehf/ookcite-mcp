@@ -5,8 +5,9 @@
 //! found from the title when it is missing and the match is strict), a
 //! retraction, withdrawal, or expression of concern read from the publisher
 //! record, and, for a preprint, the published version the publisher
-//! records. Across entries it groups duplicates. Field-by-field comparison
-//! with the record stays with `audit_bibliography`.
+//! records and any such notice about that version. Across entries it groups
+//! duplicates. Field-by-field comparison with the record stays with
+//! `audit_bibliography`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -25,6 +26,7 @@ use crate::constants::{
     ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, AUDIT_BIB_MAX_BYTES, AUDIT_BIB_MAX_ENTRIES,
     FREE_DAILY_LOOKUPS,
 };
+use crate::http_error::one_line;
 use crate::named_record::TextMatch;
 use crate::server::Server;
 
@@ -38,6 +40,11 @@ const MIN_DUPLICATE_TITLE_CHARS: usize = 12;
 /// OokCite calls one title lookup makes: resolve, reverse, and the lookup of
 /// the DOI they find. The quota check counts all three.
 const TITLE_LOOKUP_COST: usize = 3;
+
+/// Published versions read for one paste beyond those it lists itself.
+const MAX_PUBLISHED_READS: usize = 32;
+
+const NO_PROVIDER_RECORD: &str = "no Crossref or DataCite record was read";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -170,20 +177,27 @@ pub(super) fn parse_ris(content: &str) -> Result<Vec<BibEntry>, String> {
     let mut entries = Vec::new();
     let mut current: Option<RisRecord> = None;
     let finish = |record: Option<RisRecord>, entries: &mut Vec<BibEntry>| {
-        if let Some(record) = record {
-            let ordinal = entries.len() + 1;
-            entries.push(record_to_entry(&record, ordinal));
+        let Some(record) = record else {
+            return Ok(());
+        };
+        if entries.len() == AUDIT_BIB_MAX_ENTRIES {
+            return Err(format!(
+                "bibliography has more than {AUDIT_BIB_MAX_ENTRIES} entries"
+            ));
         }
+        let ordinal = entries.len() + 1;
+        entries.push(record_to_entry(&record, ordinal));
+        Ok(())
     };
     for line in content.lines() {
         match ris_tag(line) {
             Some(("TY", value)) => {
-                finish(current.take(), &mut entries);
+                finish(current.take(), &mut entries)?;
                 current = Some(RisRecord {
                     fields: vec![("TY".to_string(), value.to_string())],
                 });
             }
-            Some(("ER", _)) => finish(current.take(), &mut entries),
+            Some(("ER", _)) => finish(current.take(), &mut entries)?,
             Some((tag, value)) => {
                 if let Some(record) = current.as_mut() {
                     record.fields.push((tag.to_string(), value.to_string()));
@@ -199,13 +213,8 @@ pub(super) fn parse_ris(content: &str) -> Result<Vec<BibEntry>, String> {
                 }
             }
         }
-        if entries.len() > AUDIT_BIB_MAX_ENTRIES {
-            return Err(format!(
-                "bibliography has more than {AUDIT_BIB_MAX_ENTRIES} entries"
-            ));
-        }
     }
-    finish(current.take(), &mut entries);
+    finish(current.take(), &mut entries)?;
     Ok(entries)
 }
 
@@ -305,13 +314,28 @@ fn is_preprint_doi(doi: &str) -> bool {
         || doi
             .strip_prefix("10.1101/")
             .is_some_and(is_biorxiv_medrxiv_suffix)
+        // bioRxiv and medRxiv since openRxiv took them over.
+        || doi.starts_with("10.64898/")
         || doi.starts_with("10.26434/")
         || doi.starts_with("10.21203/rs.")
         || doi.starts_with("10.31219/osf.io/")
         || doi.starts_with("10.20944/preprints")
 }
 
+/// `2020.01.01.123456v2` and `2020.01.01.123456.v2` name a version of the
+/// preprint `2020.01.01.123456`.
+fn without_preprint_version(suffix: &str) -> &str {
+    let Some((head, version)) = suffix.rsplit_once('v') else {
+        return suffix;
+    };
+    if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return suffix;
+    }
+    head.strip_suffix('.').unwrap_or(head)
+}
+
 fn is_biorxiv_medrxiv_suffix(suffix: &str) -> bool {
+    let suffix = without_preprint_version(suffix);
     if suffix.len() >= 6 && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
@@ -454,7 +478,7 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
             let unread = match (provider, provider_error, corpus_notices) {
                 (Some(_), None, _) | (_, None, Some(_)) => None,
                 (_, Some(error), _) => Some(first_line(error)),
-                (None, None, None) => Some("no Crossref or DataCite record was read".to_string()),
+                (None, None, None) => Some(NO_PROVIDER_RECORD.to_string()),
             };
             let notices = crate::bib_audit::resolved_notices(
                 metadata,
@@ -479,12 +503,64 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
+/// Published versions that the preprints of a paste name and that are no
+/// entries of it, in the order of the entries.
+fn unread_published_versions(founds: &[Found], states: &HashMap<String, DoiState>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    founds
+        .iter()
+        .filter_map(|found| match states.get(found.doi()?)? {
+            DoiState::Read(facts) => facts.preprint.as_ref(),
+            _ => None,
+        })
+        .flat_map(|preprint| &preprint.published)
+        .filter(|doi| !states.contains_key(*doi) && seen.insert(*doi))
+        .take(MAX_PUBLISHED_READS)
+        .cloned()
+        .collect()
+}
+
+/// What is known about the published version of a preprint.
+enum Version<'a> {
+    Sound,
+    /// The gravest notice about it, and the lines of all of them.
+    Noticed(Status, String),
+    Unread(&'a str),
+}
+
+fn published_version<'a>(doi: &str, states: &'a HashMap<String, DoiState>) -> Version<'a> {
+    let facts = match states.get(doi) {
+        Some(DoiState::Read(facts)) => facts,
+        Some(DoiState::Upstream(reason)) => return Version::Unread(reason),
+        _ => return Version::Unread("its record was not read"),
+    };
+    let serious: Vec<(Status, String)> = facts
+        .notices
+        .iter()
+        .filter_map(|notice| Some((notice_status(notice.kind)?, notice.line())))
+        .collect();
+    let lines: Vec<&str> = serious.iter().map(|(_, line)| line.as_str()).collect();
+    match (
+        serious.iter().map(|(status, _)| *status).min(),
+        &facts.unread,
+    ) {
+        (Some(worst), _) => Version::Noticed(worst, lines.join("; ")),
+        (None, Some(reason)) => Version::Unread(reason),
+        (None, None) => Version::Sound,
+    }
+}
+
 // ----------------------------------------------------- DOI resolution
 
 #[derive(Debug, Clone)]
 pub(super) enum Found {
     Given(String),
-    FromTitle { doi: String, overlap: f64 },
+    FromTitle {
+        doi: String,
+        overlap: f64,
+        /// Which of year and first author stood on both sides.
+        compared: &'static str,
+    },
     Rejected(String),
     Missing(&'static str),
     Failed(String),
@@ -500,8 +576,8 @@ impl Found {
 }
 
 /// Accept a corpus answer for an entry that has no DOI only when it names
-/// the same paper: a close title, a year that does not conflict, and a
-/// first author the answer also lists.
+/// the same paper: a close title, and a year or a first author that both have.
+/// Neither may conflict. A title alone is shared by too many works.
 pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
     let Some(doi) = answer["doi"].as_str().and_then(crate::bib_audit::clean_doi) else {
         return Found::Missing("the lookup answered without a DOI");
@@ -516,22 +592,40 @@ pub(super) fn accept_title_match(entry: &BibEntry, answer: &Value) -> Found {
             overlap * 100.0
         ));
     }
-    if let (Some(year), Some(found_year)) = (entry.year, answer["date"]["year"].as_i64()) {
+    let years = entry.year.zip(answer["date"]["year"].as_i64());
+    if let Some((year, found_year)) = years {
         if i64::from(year) != found_year {
             return Found::Rejected(format!(
                 "closest record doi:{doi} is from {found_year}, the entry says {year}"
             ));
         }
     }
-    if let (Some(first), Some(listed)) = (entry.authors.first(), answer["authors"].as_array()) {
-        let wanted = family_name(first);
-        if !crate::bibliographic::author_matches_record_list(first, listed) {
+    let first = entry.authors.first();
+    let listed = answer["authors"].as_array();
+    let listed = first.zip(listed).and_then(|(first, listed)| {
+        crate::bibliographic::author_matches_record_list(first, listed)
+            .map(|listed| (family_name(first), listed))
+    });
+    if let Some((wanted, false)) = &listed {
+        return Found::Rejected(format!(
+            "closest record doi:{doi} does not list {wanted} among its authors"
+        ));
+    }
+    let compared = match (years.is_some(), listed.is_some()) {
+        (true, true) => "year and first author do not conflict",
+        (true, false) => "the year does not conflict, no first author to compare",
+        (false, true) => "the first author does not conflict, no year to compare",
+        (false, false) => {
             return Found::Rejected(format!(
-                "closest record doi:{doi} does not list {wanted} among its authors"
+                "closest record doi:{doi} has the same title, but no year or first author to compare"
             ));
         }
+    };
+    Found::FromTitle {
+        doi,
+        overlap,
+        compared,
     }
-    Found::FromTitle { doi, overlap }
 }
 
 /// A title can lead to the notice about an article, since many notices repeat
@@ -625,14 +719,9 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
         return row;
     }
     match found {
-        Found::FromTitle { doi, overlap } => row.notes.push(format!(
-            "DOI found from the title: doi:{doi} (title overlap {:.0}%, year and first author do not conflict). Add it to the entry.",
-            overlap * 100.0
-        )),
         Found::Rejected(why) => {
             row.status = Status::NoDoi;
-            row.notes
-                .push(format!("no DOI; not guessed: {why}"));
+            row.notes.push(format!("no DOI; not guessed: {why}"));
             return row;
         }
         Found::Missing(why) => {
@@ -648,7 +737,7 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
             row.notes.push(error.clone());
             return row;
         }
-        Found::Given(_) => {}
+        Found::Given(_) | Found::FromTitle { .. } => {}
     }
     let Some(doi) = found.doi() else {
         return row;
@@ -695,18 +784,39 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
                         }
                     }
                     versions => {
-                        let listed = versions
-                            .iter()
-                            .map(|doi| format!("doi:{doi}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        row.notes.push(format!(
-                            "preprint ({}); published version {listed}. Cite the published version.",
-                            preprint.basis
-                        ));
-                        if row.status == Status::Ok {
-                            row.status = Status::Upgrade;
+                        let mut citable = Vec::new();
+                        let mut remarks = Vec::new();
+                        let mut gravest = Status::Upgrade;
+                        for doi in versions {
+                            let version = format!("published version doi:{doi}");
+                            match published_version(doi, states) {
+                                Version::Sound => citable.push(format!("doi:{doi}")),
+                                Version::Unread(reason) => {
+                                    citable.push(format!("doi:{doi}"));
+                                    remarks.push(format!(
+                                        "{version} was not checked for a retraction: {reason}"
+                                    ));
+                                }
+                                Version::Noticed(status, lines) => {
+                                    gravest = gravest.min(status);
+                                    remarks.push(format!(
+                                        "{version}: {lines}. Do not cite it as sound work."
+                                    ));
+                                }
+                            }
                         }
+                        let basis = preprint.basis;
+                        if citable.is_empty() {
+                            row.notes.push(format!("preprint ({basis})"));
+                            row.status = row.status.min(gravest);
+                        } else {
+                            row.notes.push(format!(
+                                "preprint ({basis}); published version {}. Cite the published version.",
+                                citable.join(", ")
+                            ));
+                            row.status = row.status.min(Status::Upgrade);
+                        }
+                        row.notes.extend(remarks);
                     }
                 }
             }
@@ -717,6 +827,24 @@ fn row_for(entry: &BibEntry, found: &Found, states: &HashMap<String, DoiState>) 
                 }
             }
         }
+    }
+    if let Found::FromTitle {
+        doi,
+        overlap,
+        compared,
+    } = found
+    {
+        let advice = match row.status {
+            Status::Ok | Status::Preprint => " Add it to the entry.",
+            _ => "",
+        };
+        row.notes.insert(
+            0,
+            format!(
+                "DOI found from the title: doi:{doi} (title overlap {:.0}%, {compared}).{advice}",
+                overlap * 100.0
+            ),
+        );
     }
     row
 }
@@ -889,14 +1017,14 @@ pub(super) fn render_check(
             .as_deref()
             .map(|doi| format!(" doi:{doi}"))
             .unwrap_or_default();
-        out.push(format!(
+        out.push(one_line(&format!(
             "[{}] {}{doi} ({})",
             row.key,
             row.status.label(),
             row.entry_type
-        ));
+        )));
         for note in &row.notes {
-            out.push(format!("    {note}"));
+            out.push(format!("    {}", one_line(note)));
         }
     }
     if !groups.is_empty() {
@@ -907,7 +1035,7 @@ pub(super) fn render_check(
                 .map(|index| format!("[{}]", entries[*index].key))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push(format!("- {keys}: {why}"));
+            out.push(one_line(&format!("- {keys}: {why}")));
         }
     }
     out.push(
@@ -935,13 +1063,29 @@ impl Server {
             Err(error) => Found::Failed(first_line(&error)),
         }
     }
+
+    /// The Crossref or DataCite record of a published version. It is no entry
+    /// of the paste, so OokCite is not asked and nothing is metered.
+    async fn published_version_state(&self, doi: &str) -> DoiState {
+        let (provider, unread) = match self.provider_record(doi).await {
+            Ok(Some(record)) => (Some(record), None),
+            Ok(None) => (None, Some(NO_PROVIDER_RECORD.to_string())),
+            Err(error) => (None, Some(first_line(&error))),
+        };
+        DoiState::Read(DoiFacts {
+            notices: crate::bib_audit::notices_from_provider(provider.as_ref()),
+            about: crate::bib_audit::notice_about(provider.as_ref()),
+            preprint: None,
+            unread,
+        })
+    }
 }
 
 #[tool_router(router = check_bibliography_tool_router, vis = "pub(super)")]
 impl Server {
     #[tool(
         name = "check_bibliography",
-        description = "Check a pasted BibTeX or RIS bibliography for what a reference manager hides. For each entry it reports the DOI (the one written, or one found from the title when it is missing and the title, year, and first author agree; a weak match is not guessed), a retraction, withdrawal, or expression of concern read from the Crossref or DataCite record, and, for a preprint, the published version the publisher records. It also groups duplicates: the same DOI, the same title, or a preprint next to its published version. Call this on a bibliography the user pasted, as text, before submission or before merging two lists. For a manuscript .bib compared field by field with the record (title, authors, pages) use audit_bibliography; for a collection use check_duplicates. RIS is read here and not in audit_bibliography. Every DOI looked up counts against the daily quota, and a large paste is refused up front when it cannot fit. A 429 or 402 is reported with its Retry-After and the entry is UPSTREAM, never clean.",
+        description = "Check a pasted BibTeX or RIS bibliography for what a reference manager hides. For each entry it reports the DOI (the one written, or one found from the title when it is missing and the title, year, and first author agree; a weak match is not guessed), a retraction, withdrawal, or expression of concern read from the Crossref or DataCite record, and, for a preprint, the published version the publisher records and whether that version was retracted. It also groups duplicates: the same DOI, the same title, or a preprint next to its published version. Call this on a bibliography the user pasted, as text, before submission or before merging two lists. For a manuscript .bib compared field by field with the record (title, authors, pages) use audit_bibliography; for a collection use check_duplicates. RIS is read here and not in audit_bibliography. Every DOI looked up counts against the daily quota, and a large paste is refused up front when it cannot fit. A 429 or 402 is reported with its Retry-After and the entry is UPSTREAM, never clean.",
         annotations(
             title = "Check bibliography",
             read_only_hint = true,
@@ -1082,7 +1226,7 @@ impl Server {
             .collect();
         let outcomes: Vec<(String, DoiOutcome)> =
             stream::iter(inspections).buffered(conc).collect().await;
-        let states: HashMap<String, DoiState> = outcomes
+        let mut states: HashMap<String, DoiState> = outcomes
             .iter()
             .map(|(doi, outcome)| (doi.clone(), state_from_outcome(doi, outcome)))
             .collect();
@@ -1090,6 +1234,20 @@ impl Server {
             .into_iter()
             .map(|found| unless_a_notice(found, &states))
             .collect();
+
+        let versions: Vec<_> = unread_published_versions(&founds, &states)
+            .into_iter()
+            .map(|doi| {
+                let server = self.clone();
+                async move {
+                    let state = server.published_version_state(&doi).await;
+                    (doi, state)
+                }
+            })
+            .collect();
+        let versions: Vec<(String, DoiState)> =
+            stream::iter(versions).buffered(conc).collect().await;
+        states.extend(versions);
 
         render_check(format_label, &entries, &founds, &states)
     }
@@ -1260,6 +1418,13 @@ mod tests {
         .await;
         mount_doi(
             mock,
+            "10.5555/pub.2022",
+            Some(plain("10.5555/pub.2022")),
+            None,
+        )
+        .await;
+        mount_doi(
+            mock,
             "10.5555/found.2018",
             Some(plain("10.5555/found.2018")),
             None,
@@ -1371,9 +1536,253 @@ mod tests {
         });
         let found = accept_title_match(&entries[0], &answer);
         assert!(
-            matches!(&found, Found::FromTitle { doi, overlap } if doi == "10.5555/article" && *overlap > 0.99),
+            matches!(&found, Found::FromTitle { doi, overlap, .. } if doi == "10.5555/article" && *overlap > 0.99),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_title_match_says_what_it_compared_and_a_title_alone_is_not_enough() {
+        let title = "Fast crystallisation of sheared colloidal suspensions";
+        let entry = |fields: &str| {
+            parse_bibtex(&format!("@article{{k, title={{{title}}}{fields}}}"))
+                .unwrap()
+                .remove(0)
+        };
+        let record = |year: Value, authors: Value| {
+            json!({
+                "doi": "10.5555/found.2018",
+                "title": title,
+                "date": {"year": year},
+                "authors": authors
+            })
+        };
+        let full = record(json!(2018), json!([{"family": "Smith"}]));
+        let compared = |entry: &BibEntry, answer: &Value| match accept_title_match(entry, answer) {
+            Found::FromTitle { compared, .. } => compared,
+            other => panic!("{other:?}"),
+        };
+        let both = entry(", author={Smith, Jo}, year={2018}");
+        assert_eq!(
+            compared(&both, &full),
+            "year and first author do not conflict"
+        );
+        assert_eq!(
+            compared(&both, &record(json!(2018), json!([]))),
+            "the year does not conflict, no first author to compare"
+        );
+        assert_eq!(
+            compared(&entry(", author={Smith, Jo}"), &full),
+            "the first author does not conflict, no year to compare"
+        );
+        for (entry, answer) in [(entry(""), full), (both, record(Value::Null, Value::Null))] {
+            assert!(
+                matches!(
+                    accept_title_match(&entry, &answer),
+                    Found::Rejected(why) if why.contains("doi:10.5555/found.2018 has the same title, but no year")
+                ),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_doi_of_a_retracted_article_is_not_recommended() {
+        let entry = parse_bibtex("@article{k, title={A claim that did not survive}}")
+            .unwrap()
+            .remove(0);
+        let doi = "10.5555/retracted.2019";
+        let found = Found::FromTitle {
+            doi: doi.into(),
+            overlap: 1.0,
+            compared: "year and first author do not conflict",
+        };
+        let state = |notices: Vec<PublisherNotice>| {
+            let facts = DoiFacts {
+                notices,
+                about: Vec::new(),
+                preprint: None,
+                unread: None,
+            };
+            HashMap::from([(doi.to_string(), DoiState::Read(facts))])
+        };
+        let row = row_for(&entry, &found, &state(Vec::new()));
+        assert_eq!(row.status, Status::Ok);
+        assert!(
+            row.notes[0].ends_with("Add it to the entry."),
+            "{:?}",
+            row.notes
+        );
+        let row = row_for(
+            &entry,
+            &found,
+            &state(vec![PublisherNotice {
+                kind: NoticeKind::Retraction,
+                doi: Some("10.5555/notice.2020".into()),
+                date: None,
+                from_title: false,
+                source: "crossref".into(),
+            }]),
+        );
+        assert_eq!(row.status, Status::Retracted);
+        assert_eq!(
+            row.notes,
+            [
+                "DOI found from the title: doi:10.5555/retracted.2019 (title overlap 100%, \
+                 year and first author do not conflict).",
+                "retracted by doi:10.5555/notice.2020 [source: crossref]"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retracted_published_version_is_not_recommended() {
+        let _key = EnvGuard::unset("OOKCITE_API_KEY");
+        let mock = MockServer::start().await;
+        let preprint = |published: &[&str]| {
+            let published: Vec<Value> = published
+                .iter()
+                .map(|doi| json!({"id-type": "doi", "id": doi}))
+                .collect();
+            json!({"type": "posted-content", "relation": {"is-preprint-of": published}})
+        };
+        let retracted = json!({
+            "type": "journal-article",
+            "updated-by": [{"type": "retraction", "DOI": "10.5555/notice.2023", "updated": {"date-parts": [[2023, 4]]}}]
+        });
+        for (doi, record) in [
+            (
+                "10.5555/pre.one",
+                Some(preprint(&["10.5555/pub.retracted"])),
+            ),
+            (
+                "10.5555/pre.two",
+                Some(preprint(&["10.5555/pub.retracted", "10.5555/pub.sound"])),
+            ),
+            (
+                "10.5555/pre.three",
+                Some(preprint(&["10.5555/pub.unknown"])),
+            ),
+            ("10.5555/pub.retracted", Some(retracted)),
+            (
+                "10.5555/pub.sound",
+                Some(json!({"type": "journal-article"})),
+            ),
+        ] {
+            mount_doi(&mock, doi, record, None).await;
+        }
+
+        let bib = "@misc{one, title={One}, doi={10.5555/pre.one}}\n\
+                   @misc{two, title={Two}, doi={10.5555/pre.two}}\n\
+                   @misc{three, title={Three}, doi={10.5555/pre.three}}";
+        let text = server(&mock)
+            .check_bibliography(Parameters(args(bib)))
+            .await;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1..11],
+            [
+                "Summary: 1 RETRACTED, 2 UPGRADE; 0 duplicate group(s)",
+                "[one] RETRACTED doi:10.5555/pre.one (misc)",
+                "    preprint (Crossref type posted-content)",
+                "    published version doi:10.5555/pub.retracted: retracted by doi:10.5555/notice.2023 on 2023-04 [source: crossref]. Do not cite it as sound work.",
+                "[two] UPGRADE doi:10.5555/pre.two (misc)",
+                "    preprint (Crossref type posted-content); published version doi:10.5555/pub.sound. Cite the published version.",
+                "    published version doi:10.5555/pub.retracted: retracted by doi:10.5555/notice.2023 on 2023-04 [source: crossref]. Do not cite it as sound work.",
+                "[three] UPGRADE doi:10.5555/pre.three (misc)",
+                "    preprint (Crossref type posted-content); published version doi:10.5555/pub.unknown. Cite the published version.",
+                "    published version doi:10.5555/pub.unknown was not checked for a retraction: no Crossref or DataCite record was read",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn published_versions_are_read_once_and_in_the_order_of_the_paste() {
+        let read = |published: Vec<String>| {
+            DoiState::Read(DoiFacts {
+                notices: Vec::new(),
+                about: Vec::new(),
+                preprint: Some(PreprintFacts {
+                    published,
+                    basis: "Crossref type posted-content",
+                    publisher_checked: true,
+                }),
+                unread: None,
+            })
+        };
+        let entry = |n: usize| format!("10.5555/pre.{n}");
+        let version = |n: usize| format!("10.5555/pub.{n}");
+        let mut states: HashMap<String, DoiState> = (0..40)
+            .map(|n| (entry(n), read(vec![version(n), version(0)])))
+            .collect();
+        // Listed in the paste as well, so its record was read before.
+        states.insert(version(1), read(Vec::new()));
+        let founds: Vec<Found> = (0..40).map(|n| Found::Given(entry(n))).collect();
+        let expected: Vec<String> = std::iter::once(0)
+            .chain(2..40)
+            .take(MAX_PUBLISHED_READS)
+            .map(version)
+            .collect();
+        assert_eq!(unread_published_versions(&founds, &states), expected);
+        let limit = format!("up to {MAX_PUBLISHED_READS} published versions");
+        assert!(include_str!("../../../README.md").contains(&limit));
+    }
+
+    #[test]
+    fn text_of_an_entry_or_a_record_starts_no_line_of_its_own() {
+        let entry = BibEntry {
+            key: "k]\u{2028}[forged] OK".into(),
+            ..parse_bibtex("@article{k, title={A title}, doi={10.5555/clean.2020}}")
+                .unwrap()
+                .remove(0)
+        };
+        let doi = "10.5555/clean.2020";
+        let states = HashMap::from([(
+            doi.to_string(),
+            DoiState::Upstream("RATE LIMITED\r\nERROR doi.org : 500".into()),
+        )]);
+        let text = render_check("BibTeX", &[entry], &[Found::Given(doi.into())], &states);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[2..4],
+            [
+                "[k] [forged] OK] UPSTREAM doi:10.5555/clean.2020 (article)",
+                "    RATE LIMITED ERROR doi.org : 500"
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_versioned_preprint_doi_is_a_preprint_and_a_journal_article_is_not() {
+        for doi in [
+            "10.1101/2020.01.01.123456",
+            "10.1101/2020.01.01.123456v2",
+            "10.1101/2020.01.01.123456.v2",
+            "10.1101/123456v1",
+            "10.64898/2025.12.01.691234",
+        ] {
+            assert!(is_preprint_doi(doi), "{doi}");
+        }
+        for doi in [
+            "10.1101/gr.123456.111",
+            "10.1101/cshperspect.a123456",
+            "10.1101/2020.01.01.123456v",
+        ] {
+            assert!(!is_preprint_doi(doi), "{doi}");
+        }
+    }
+
+    #[test]
+    fn the_entry_limit_counts_an_ris_record_without_its_end() {
+        let record = "TY  - JOUR\nTI  - A title\nER  - \n";
+        let full = record.repeat(AUDIT_BIB_MAX_ENTRIES);
+        assert_eq!(parse_ris(&full).unwrap().len(), AUDIT_BIB_MAX_ENTRIES);
+        for last in [record, "TY  - JOUR\nTI  - A title\n"] {
+            let error = parse_ris(&format!("{full}{last}")).unwrap_err();
+            assert!(error.contains("more than 2000 entries"), "{error}");
+        }
     }
 
     #[test]
@@ -1402,6 +1811,7 @@ mod tests {
             Found::FromTitle {
                 doi: doi.into(),
                 overlap: 0.9,
+                compared: "year and first author do not conflict",
             },
         ]
         .map(|found| unless_a_notice(found, &states));
@@ -2568,6 +2978,7 @@ mod tests {
                 (None, "nodoi2018") => Found::FromTitle {
                     doi: "10.5555/found.2018".into(),
                     overlap: 1.0,
+                    compared: "year and first author do not conflict",
                 },
                 _ => Found::Missing("no record matches the title"),
             })
@@ -2584,6 +2995,7 @@ mod tests {
         for doi in [
             "10.5555/clean.2020",
             "10.5555/pub.2021",
+            "10.5555/pub.2022",
             "10.5555/found.2018",
         ] {
             states.insert(doi.to_string(), read(vec![], None));
