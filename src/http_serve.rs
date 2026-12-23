@@ -259,6 +259,13 @@ pub async fn serve(bind: &str) -> anyhow::Result<()> {
     let oauth = match gate.auth {
         HttpAuthMode::Oauth => {
             let verifier = Arc::new(OidcVerifier::from_env().map_err(|err| anyhow::anyhow!(err))?);
+            if !verifier.policy().resource_is_address() {
+                eprintln!(
+                    "ookcite-mcp: set OOKCITE_MCP_RESOURCE to the public https address of this \
+                     endpoint. The audience is not an address, so a client cannot look up where \
+                     to sign in."
+                );
+            }
             Some(OauthState {
                 policy: verifier.policy().clone(),
                 verifier: Some(verifier),

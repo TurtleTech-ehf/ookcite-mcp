@@ -146,11 +146,22 @@ impl OidcPolicy {
         url.to_string()
     }
 
+    /// Whether `resource` is an address. It is the audience when no resource is
+    /// configured, and that can be a plain client name.
+    pub fn resource_is_address(&self) -> bool {
+        reqwest::Url::parse(&self.resource).is_ok_and(|url| url.has_host())
+    }
+
     pub fn challenge(&self) -> String {
-        format!(
-            "Bearer realm=\"ookcite\", resource_metadata=\"{}\"",
-            self.metadata_url()
-        )
+        // RFC 9728 makes the parameter optional and its value a URL.
+        if !self.resource_is_address() {
+            return "Bearer realm=\"ookcite\"".into();
+        }
+        let metadata = self
+            .metadata_url()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        format!("Bearer realm=\"ookcite\", resource_metadata=\"{metadata}\"")
     }
 }
 
@@ -674,6 +685,9 @@ fn require_https_url(name: &str, value: &str) -> Result<String, String> {
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
         return Err(format!("{name} must use https"));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{name} must not contain a user name or a password"));
+    }
     if value.chars().any(char::is_control) {
         return Err(format!("{name} contains a control character"));
     }
@@ -929,6 +943,33 @@ mod tests {
         );
         assert_eq!(policy.extra[0].audience, "second-client");
         assert!(OidcPolicy::from_env().is_err());
+    }
+
+    #[test]
+    fn the_challenge_names_an_address_or_nothing() {
+        let mut policy = policy();
+        for name in [
+            "ookcite-mcp",
+            "ookcite\", resource_metadata=\"https://other.example/oauth",
+        ] {
+            policy.resource = name.into();
+            assert_eq!(policy.challenge(), "Bearer realm=\"ookcite\"");
+        }
+        policy.resource = "https://api.example/mcp?a=\\".into();
+        assert!(
+            policy.challenge().ends_with("/mcp?a=\\\\\""),
+            "{}",
+            policy.challenge()
+        );
+    }
+
+    #[test]
+    fn an_address_with_a_password_is_refused() {
+        let name = "OOKCITE_MCP_RESOURCE";
+        assert!(require_https_url(name, "https://api.example/mcp").is_ok());
+        let error = require_https_url(name, "https://ada:secret@api.example/mcp").unwrap_err();
+        assert!(error.contains(name), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     /// One key pair for the tests with a mock issuer. Making a pair takes far

@@ -336,7 +336,11 @@ eduGenAI Chat, after `ookcite-api.turtletech.us` is whitelisted:
 | `OOKCITE_MCP_HTTP_AUTH` | `oauth` for sign-in, `bearer` for your own copy, or `none` |
 | `OOKCITE_MCP_OIDC_ISSUER` | Sign-in issuer. Required when auth is `oauth` |
 | `OOKCITE_MCP_OIDC_AUDIENCE` | Token audience. Required when auth is `oauth`. A token without it is refused |
+| `OOKCITE_MCP_RESOURCE` | Public https address of the endpoint, for example `https://mcp.example.org/mcp`. Clients look up the sign-in there. Defaults to the audience, which has to be an address then |
 | `OOKCITE_MCP_OIDC_SCOPE` | Required scope (default `openid`) |
+| `OOKCITE_MCP_OIDC_EXTRA_ISSUERS` | Further issuers whose tokens are accepted, comma-separated |
+| `OOKCITE_MCP_OIDC_EXTRA_AUDIENCES` | One audience for each of these issuers, in the same order |
+| `OOKCITE_MCP_BIND` | Address and port to listen on (default `127.0.0.1:8080`). `--bind` wins |
 | `OOKCITE_MCP_PATH` | MCP path (default `/mcp`) |
 | `OOKCITE_MCP_ALLOWED_HOSTS` | Extra `Host` names, comma-separated. Loopback is always allowed |
 | `OOKCITE_MCP_ALLOWED_ORIGINS` | Browser `Origin` values that may call the endpoint. A missing Origin is allowed |
