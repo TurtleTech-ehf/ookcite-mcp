@@ -26,17 +26,6 @@ retraction notice was called retracted. Such an entry keeps its status now and g
 - `find_open_access_pdf` leaves out links that lead into a private network. Without a contact address it says
   `OPEN ACCESS` only for a Creative Commons licence that is in force.
 
-Check a bibliography again if an older version called it clean. The tools read which works a record gives
-notice of, and not the notices about it. A retracted article passed unless its title said so, and an entry that cited the
-retraction notice was called retracted. Such an entry keeps its status now and gets a line that names the article.
-
-- Notices that Retraction Watch found count too. Their line ends in `[source: retraction-watch]`.
-- `validate_doi` prints a `Notice:` line for each notice about the work, and the structured record lists them in
-  `retraction.updated_by`. `retraction.update_to` is there only when the record is itself a notice.
-- `cite_while_writing` does not suggest a retraction notice.
-- `find_open_access_pdf` leaves out links that lead into a private network. Without a contact address it says
-  `OPEN ACCESS` only for a Creative Commons licence that is in force.
-
 #### Bugfixes
 - (**discovery**) keep record text on one line - (bbfca4f) - Rohit Goswami
 - (**notices**) read the notices about a work and not those it gives - (d91e1ee) - Rohit Goswami
