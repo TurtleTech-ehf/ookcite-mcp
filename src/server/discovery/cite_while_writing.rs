@@ -256,19 +256,37 @@ pub(super) fn claim_terms(claim: &str) -> Vec<String> {
     terms
 }
 
-/// Two words match when they are equal, differ by a plural "s", or share a
-/// six-letter stem ("nucleation" and "nucleating").
+/// Endings after which a stem still means the same.
+const ENDINGS: &[&str] = &[
+    "", "e", "s", "es", "ed", "er", "ers", "ing", "ings", "or", "ors", "ion", "ions", "ional",
+    "ation", "ations", "ive", "ivity", "al", "ally", "ial", "ly", "ic", "ity", "ar", "line", "sis",
+    "tic", "st", "sts",
+];
+
+fn is_ending(text: &str) -> bool {
+    ENDINGS.contains(&text)
+}
+
+/// Two words match when they are equal, when one is the plural of the other,
+/// or when both are one stem of six letters or more with an ending. That holds
+/// for "nucleation" and "nucleating", but not for "internal" and
+/// "international".
 fn same_word(left: &str, right: &str) -> bool {
-    if left == right {
+    let plural = |one: &str, many: &str| {
+        let singular_y = one.strip_suffix('y');
+        many.strip_suffix('s') == Some(one)
+            || many.strip_suffix("es") == Some(one)
+            || (singular_y.is_some() && many.strip_suffix("ies") == singular_y)
+    };
+    if left == right || plural(left, right) || plural(right, left) {
         return true;
     }
-    for suffix in ["s", "es"] {
-        if left.strip_suffix(suffix) == Some(right) || right.strip_suffix(suffix) == Some(left) {
-            return true;
-        }
-    }
-    let stem = |word: &str| word.chars().take(6).collect::<String>();
-    left.chars().count() >= 6 && right.chars().count() >= 6 && stem(left) == stem(right)
+    left.char_indices()
+        .zip(right.chars())
+        .take_while(|((_, left), right)| left == right)
+        .map(|((at, ch), _)| at + ch.len_utf8())
+        .skip(5)
+        .any(|stem| is_ending(&left[stem..]) && is_ending(&right[stem..]))
 }
 
 fn words_of(text: &str) -> Vec<String> {
@@ -343,7 +361,7 @@ pub(super) fn candidates_from(
         if !seen.insert(doi.clone()) {
             continue;
         }
-        let year = meta["date"]["year"].as_i64();
+        let year = crate::bib_source::server_year(&hit).map(i64::from);
         if let (Some(from), Some(year)) = (year_from, year) {
             if year < i64::from(from) {
                 too_old += 1;
@@ -798,12 +816,62 @@ mod tests {
 
     #[test]
     fn words_match_by_plural_and_a_six_letter_stem_only() {
-        assert!(same_word("glasses", "glass"));
-        assert!(same_word("suspension", "suspensions"));
-        assert!(same_word("nucleate", "nucleation"));
-        assert!(!same_word("graphene", "graphite"));
-        assert!(!same_word("cat", "category"));
-        assert!(!same_word("model", "modular"));
+        for (left, right) in [
+            ("glasses", "glass"),
+            ("suspension", "suspensions"),
+            ("energies", "energy"),
+            ("nucleate", "nucleation"),
+            ("simulations", "simulated"),
+            ("optimization", "optimized"),
+            ("structure", "structural"),
+            ("conductive", "conductivity"),
+            ("crystal", "crystalline"),
+            ("catalysis", "catalytic"),
+        ] {
+            assert!(same_word(left, right), "{left} {right}");
+            assert!(same_word(right, left), "{right} {left}");
+        }
+        for (left, right) in [
+            ("graphene", "graphite"),
+            ("cat", "category"),
+            ("model", "modular"),
+            ("internal", "international"),
+            ("general", "generation"),
+            ("organic", "organism"),
+            ("electron", "electrode"),
+            ("particle", "particular"),
+        ] {
+            assert!(!same_word(left, right), "{left} {right}");
+            assert!(!same_word(right, left), "{right} {left}");
+        }
+    }
+
+    #[test]
+    fn year_from_holds_for_every_form_of_a_stored_year() {
+        let hit = |doi: &str, extra: Value| {
+            let mut metadata = json!({"title": "Sheared glasses", "doi": doi});
+            for (name, value) in extra.as_object().expect("an object") {
+                metadata[name] = value.clone();
+            }
+            json!({"metadata": metadata, "score": 1.0})
+        };
+        let data = json!({"matches": [
+            hit("10.5555/demo.a", json!({"date": {"year": 1990}})),
+            hit("10.5555/demo.b", json!({"date": {"year": "1990"}})),
+            hit("10.5555/demo.c", json!({"year": 1990})),
+            hit("10.5555/demo.d", json!({"year": "2021"})),
+            hit("10.5555/demo.e", json!({})),
+        ]});
+        let (kept, no_doi, too_old) = candidates_from(&data, &claim_terms(CLAIM), Some(2020));
+        assert_eq!((no_doi, too_old), (0, 3));
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|one| (one.doi.as_str(), one.year))
+            .collect();
+        assert_eq!(
+            kept,
+            [("10.5555/demo.d", Some(2021)), ("10.5555/demo.e", None)]
+        );
     }
 
     #[tokio::test]
