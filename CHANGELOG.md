@@ -2,7 +2,30 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.11](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.10..v0.8.11) - 2026-12-23
+#### Bugfixes
+- (**check**) do not recommend a retracted published version - (92ddfdb) - Rohit Goswami
+- (**check**) count the last RIS record against the limit - (666f6c4) - Rohit Goswami
+- (**check**) recognise a preprint with a version in its DOI - (840f3c2) - Rohit Goswami
+- (**check**) keep the text of an entry on its line - (4bbef88) - Rohit Goswami
+- (**check**) accept a DOI from a title only with a year or author - (b398269) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (a0408ea) - Rohit Goswami
+- (**release**) merge v0.8.10 back into develop - (07f4f56) - Rohit Goswami
+
+- - -
 ## [v0.8.10](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.9..v0.8.10) - 2026-12-23
+Check a bibliography again if an older version called it clean. The tools read which works a record gives
+notice of, and not the notices about it. A retracted article passed unless its title said so, and an entry that cited the
+retraction notice was called retracted. Such an entry keeps its status now and gets a line that names the article.
+
+- Notices that Retraction Watch found count too. Their line ends in `[source: retraction-watch]`.
+- `validate_doi` prints a `Notice:` line for each notice about the work, and the structured record lists them in
+  `retraction.updated_by`. `retraction.update_to` is there only when the record is itself a notice.
+- `cite_while_writing` does not suggest a retraction notice.
+- `find_open_access_pdf` leaves out links that lead into a private network. Without a contact address it says
+  `OPEN ACCESS` only for a Creative Commons licence that is in force.
+
 Check a bibliography again if an older version called it clean. The tools read which works a record gives
 notice of, and not the notices about it. A retracted article passed unless its title said so, and an entry that cited the
 retraction notice was called retracted. Such an entry keeps its status now and gets a line that names the article.
