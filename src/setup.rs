@@ -134,11 +134,11 @@ fn manual_entry(environment: &[(String, String)]) -> String {
 }
 
 /// Print a portable configuration snippet when automatic setup is unavailable.
-fn print_manual_config(api_key: Option<&str>) {
+fn print_manual_config(key_placeholder: Option<&str>) {
     let own_servers = Servers::configured()
         .map(|servers| servers.client_env())
         .unwrap_or_default();
-    let environment = client_env(api_key.or(Some("your_key_here")), &own_servers);
+    let environment = client_env(key_placeholder, &own_servers);
 
     println!("\n--- Manual MCP configuration ---");
     println!("  Locate the MCP configuration in your client's documentation.");
@@ -454,7 +454,21 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
     .await
 }
 
-async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
+fn resolve_destination(options: &mut ConnectOptions) -> anyhow::Result<()> {
+    if let CredentialDestination::File(path) = &mut options.destination {
+        // The client starts in its own working directory. The file does not
+        // have to exist when the user selects it.
+        let absolute = std::path::absolute(&*path)?;
+        if absolute.to_str().is_none() {
+            anyhow::bail!("the credential file path must be valid UTF-8")
+        }
+        *path = absolute;
+    }
+    Ok(())
+}
+
+async fn run_connect(mut options: ConnectOptions) -> anyhow::Result<()> {
+    resolve_destination(&mut options)?;
     let servers = Servers::configured()?;
     if options.measure_activation && (servers.api != API || servers.dashboard != DASHBOARD_API) {
         anyhow::bail!(
@@ -546,12 +560,12 @@ Usage: ookcite-mcp setup [options]
     .to_string()
 }
 
-pub async fn run(args: &[String]) {
+pub async fn run(args: &[String]) -> bool {
     // Help has to win before key checks and add-mcp. Those write client
     // configuration, and a request for usage is not a request to do that.
     if requests_help(args) {
         println!("{}", setup_usage());
-        return;
+        return true;
     }
     println!("{}", setup_banner());
 
@@ -559,13 +573,14 @@ pub async fn run(args: &[String]) {
         Ok(Some(options)) => {
             if let Err(error) = run_connect(options).await {
                 eprintln!("OokCite connection failed: {error}");
+                return false;
             }
-            return;
+            return true;
         }
         Ok(None) => {}
         Err(error) => {
             eprintln!("OokCite setup options are invalid: {error}");
-            return;
+            return false;
         }
     }
 
@@ -574,11 +589,11 @@ pub async fn run(args: &[String]) {
         Ok(requested) => requested,
         Err(error) => {
             eprintln!("OokCite setup options are invalid: {error}");
-            return;
+            return false;
         }
     };
 
-    // Validate key if provided
+    let mut refused = false;
     if let Some(ref key) = api_key {
         print!("Validating API key... ");
         let check = validate_key(&servers.api, key).await;
@@ -605,6 +620,7 @@ pub async fn run(args: &[String]) {
                 println!("  The key is written as it is.\n");
             }
             KeyCheck::Refused => {
+                refused = true;
                 println!("FAILED");
                 // The entry a client has may hold a key that works.
                 let kept = match existing_ookcite_configuration().await {
@@ -614,7 +630,7 @@ pub async fn run(args: &[String]) {
                 };
                 if let Some(reason) = kept {
                     println!("  Key not recognized. Nothing was written: {reason}.");
-                    return;
+                    return false;
                 }
                 println!("  Key not recognized. Continuing with keyless config.\n");
                 api_key = None;
@@ -630,7 +646,8 @@ pub async fn run(args: &[String]) {
 
     // Use add-mcp to configure all detected clients.
     let own_servers = servers.client_env();
-    if run_add_mcp(api_key.as_deref(), &own_servers).await {
+    let installed = run_add_mcp(api_key.as_deref(), &own_servers).await;
+    if installed {
         println!("\nSetup complete for clients detected by add-mcp.");
     } else {
         println!("\nadd-mcp failed. You can configure manually:");
@@ -642,13 +659,16 @@ pub async fn run(args: &[String]) {
         println!("  npx add-mcp {target} --name ookcite{settings}");
     }
 
-    print_manual_config(api_key.as_deref());
+    print_manual_config(Some("your_key_here"));
 
     if api_key.is_none() {
         println!("\nTo add an API key later, re-run:");
         println!("  ookcite-mcp setup --key YOUR_KEY");
     }
-    println!("\nRestart your MCP clients (or reload MCP servers) to activate OokCite.");
+    if installed {
+        println!("\nRestart your MCP clients (or reload MCP servers) to activate OokCite.");
+    }
+    installed && !refused
 }
 
 #[cfg(test)]
@@ -888,6 +908,23 @@ mod tests {
             file.destination,
             CredentialDestination::File("/tmp/ookcite-key".into())
         );
+    }
+
+    #[test]
+    fn a_client_keeps_the_credential_path_outside_the_setup_directory() {
+        let mut options = parse_connect_options(&[
+            "ookcite-mcp".into(), "setup".into(), "--connect".into(),
+            "--credential-file".into(), "local keys/ookcite".into(),
+        ]).unwrap().unwrap();
+        resolve_destination(&mut options).unwrap();
+        let CredentialDestination::File(path) = options.destination else {
+            panic!("unexpected credential destination");
+        };
+        assert!(path.is_absolute());
+        assert_eq!(path, std::env::current_dir().unwrap().join("local keys").join("ookcite"));
+        let configured = connected_add_mcp_arguments(
+            "ookcite-mcp", &CredentialReference::File { path: path.clone() }, "", &[]);
+        assert!(configured.contains(&format!("OOKCITE_API_KEY_FILE={}", path.display())));
     }
 
     #[test]

@@ -51,6 +51,12 @@ written, and an OokCite entry that already exists stays as it is. For a server
 of your own, set `OOKCITE_API` when you run setup: the key is checked there, and
 the address goes into the client configuration next to the key.
 
+Setup exits with a nonzero status if it rejects an option or a key, cannot
+connect, or cannot install the entry. A new anonymous entry can still work
+after a key was refused. Manual instructions use a placeholder for the key.
+A relative credential path is resolved from the directory where you run setup.
+On Windows, put the Node.js installation with npm on PATH before running setup.
+
 No API key required for basic usage (20 lookups/day): `format_citation` and a
 small plaintext `import_bibliography` (omit `collection`, up to 20 items).
 [Sign up](https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp) for more.

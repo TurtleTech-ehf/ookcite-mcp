@@ -66,7 +66,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "setup") {
-        setup::run(&args).await;
+        if !setup::run(&args).await {
+            std::process::exit(1);
+        }
         return Ok(());
     }
     if args.iter().any(|a| a == "serve") {
