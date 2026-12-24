@@ -913,17 +913,32 @@ mod tests {
     #[test]
     fn a_client_keeps_the_credential_path_outside_the_setup_directory() {
         let mut options = parse_connect_options(&[
-            "ookcite-mcp".into(), "setup".into(), "--connect".into(),
-            "--credential-file".into(), "local keys/ookcite".into(),
-        ]).unwrap().unwrap();
+            "ookcite-mcp".into(),
+            "setup".into(),
+            "--connect".into(),
+            "--credential-file".into(),
+            "local keys/ookcite".into(),
+        ])
+        .unwrap()
+        .unwrap();
         resolve_destination(&mut options).unwrap();
         let CredentialDestination::File(path) = options.destination else {
             panic!("unexpected credential destination");
         };
         assert!(path.is_absolute());
-        assert_eq!(path, std::env::current_dir().unwrap().join("local keys").join("ookcite"));
+        assert_eq!(
+            path,
+            std::env::current_dir()
+                .unwrap()
+                .join("local keys")
+                .join("ookcite")
+        );
         let configured = connected_add_mcp_arguments(
-            "ookcite-mcp", &CredentialReference::File { path: path.clone() }, "", &[]);
+            "ookcite-mcp",
+            &CredentialReference::File { path: path.clone() },
+            "",
+            &[],
+        );
         assert!(configured.contains(&format!("OOKCITE_API_KEY_FILE={}", path.display())));
     }
 
