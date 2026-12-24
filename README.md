@@ -32,6 +32,14 @@ stores the issued key in the platform credential store, and writes only a
 credential reference to detected clients. Use `setup --connect --device` on a
 headless machine.
 
+Optional usage measurement is off by default. Add `--measure-activation` to
+`setup --connect` to let the hosted service count the first signed-in lookup
+and a return on another day. A local lookup then includes the random ID
+from that installation. The measurement record contains the account name,
+ID, time, lookup type and a replay key. It contains no citation or search text.
+Remove the flag from the client command and restart the client to stop sharing.
+A shared HTTP server, a custom API endpoint and anonymous calls omit the ID.
+
 An existing API key remains supported:
 
 ```bash

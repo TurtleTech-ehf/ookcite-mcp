@@ -105,6 +105,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if args.iter().any(|arg| arg == "--measure-activation") {
+        inbound_auth::enable_device_measurement();
+    }
     // One person on this machine: keep the local override store.
     let server = Server::try_new()?.with_overrides(overrides::OverrideStore::for_transport(
         overrides::Transport::Stdio,

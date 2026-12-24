@@ -242,6 +242,7 @@ enum CredentialDestination {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectOptions {
+    measure_activation: bool,
     destination: CredentialDestination,
     device_only: bool,
     replace_credential: bool,
@@ -271,6 +272,9 @@ fn requested_key(args: &[String]) -> anyhow::Result<Option<String>> {
 
 fn parse_connect_options(args: &[String]) -> anyhow::Result<Option<ConnectOptions>> {
     if !args.iter().any(|argument| argument == "--connect") {
+        if args.iter().any(|arg| arg == "--measure-activation") {
+            anyhow::bail!("--measure-activation requires --connect")
+        }
         return Ok(None);
     }
     if args.iter().any(|argument| argument == "--key") {
@@ -289,6 +293,7 @@ fn parse_connect_options(args: &[String]) -> anyhow::Result<Option<ConnectOption
         _ => anyhow::bail!("select only one credential destination"),
     };
     Ok(Some(ConnectOptions {
+        measure_activation: args.iter().any(|arg| arg == "--measure-activation"),
         destination,
         device_only: args.iter().any(|argument| argument == "--device"),
         replace_credential: args
@@ -330,12 +335,21 @@ async fn existing_ookcite_configuration() -> anyhow::Result<bool> {
     }
 }
 
+fn installation_target(mut target: String, measure_activation: bool) -> String {
+    if measure_activation {
+        target.push_str(" --measure-activation");
+    }
+    target
+}
+
 fn run_connected_add_mcp(
     reference: &CredentialReference,
     journey_id: &str,
     own_servers: &[(String, String)],
+    measure_activation: bool,
 ) -> anyhow::Result<()> {
     let target = find_binary().unwrap_or_else(|| "npx -y @turtletech/ookcite-mcp".into());
+    let target = installation_target(target, measure_activation);
     let arguments = connected_add_mcp_arguments(&target, reference, journey_id, own_servers);
     let status = std::process::Command::new("npx")
         .args(arguments)
@@ -431,16 +445,20 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
     exchange: &ookcite_mcp::connect::ExchangeResult,
     journey_id: &str,
     servers: &Servers,
+    measure_activation: bool,
     sink: &S,
 ) -> anyhow::Result<CredentialReference> {
     finalize_installation(dashboard, &servers.api, exchange, sink, |reference| {
-        run_connected_add_mcp(reference, journey_id, &servers.client_env())
+        run_connected_add_mcp(reference, journey_id, &servers.client_env(), measure_activation)
     })
     .await
 }
 
 async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
     let servers = Servers::configured()?;
+    if options.measure_activation && (servers.api != API || servers.dashboard != DASHBOARD_API) {
+        anyhow::bail!("Optional usage measurement requires the hosted account and citation services")
+    }
     // Before the sign-in, which creates a key.
     if !options.replace_config && existing_ookcite_configuration().await? {
         anyhow::bail!("OokCite is already configured; use --replace-config to replace it")
@@ -457,18 +475,18 @@ async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
             let backend = SystemKeyring;
             let sink = PlatformCredentialSink::new(&backend, "ookcite-mcp", "default")
                 .allow_replace(options.replace_credential);
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, &sink).await?
+            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
         }
         CredentialDestination::Command { store, retrieve } => {
             let sink = StoreCommandSink {
                 command: store_command(store.clone()),
                 retrieve_command: retrieve.clone(),
             };
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, &sink).await?
+            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
         }
         CredentialDestination::File(path) => {
             let sink = ProtectedFileSink::new(path);
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, &sink).await?
+            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
         }
     };
     println!(
@@ -490,6 +508,7 @@ Usage: ookcite-mcp setup [options]
 
   --key KEY                 Configure detected clients with this API key
   --connect                 Sign in and store a credential reference
+  --measure-activation      Share signed-in lookup milestones for this installation (off by default)
   --device                  Use a device code instead of a browser callback
   --store-command CMD       Save the credential with this command
   --retrieve-command CMD    Read the credential with this command
@@ -867,6 +886,22 @@ mod tests {
             "store".into(),
         ];
         assert!(parse_connect_options(&missing_retrieval).is_err());
+    }
+
+    #[test]
+    fn connected_setup_requires_an_explicit_measurement_choice() {
+        let mut args = vec!["ookcite-mcp".into(), "setup".into(), "--connect".into()];
+        let flag = "--measure-activation";
+        let off = parse_connect_options(&args).unwrap().unwrap();
+        assert!(!off.measure_activation);
+        args.push(flag.into());
+        let on = parse_connect_options(&args).unwrap().unwrap();
+        assert!(on.measure_activation);
+        let target = "ookcite-mcp";
+        assert_eq!(installation_target(target.into(), off.measure_activation), target);
+        assert_eq!(installation_target(target.into(), on.measure_activation), format!("{target} {flag}"));
+        assert!(parse_connect_options(&["setup".into(), flag.into()]).is_err());
+        assert!(parse_connect_options(&["setup".into(), "--connect".into(), "--credential-file".into(), flag.into()]).is_err());
     }
 
     #[test]
