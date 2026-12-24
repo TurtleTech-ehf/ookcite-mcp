@@ -32,6 +32,14 @@ stores the issued key in the platform credential store, and writes only a
 credential reference to detected clients. Use `setup --connect --device` on a
 headless machine.
 
+Optional usage measurement is off by default. Add `--measure-activation` to
+`setup --connect` to let the hosted service count the first signed-in lookup
+and a return on another day. A local lookup then includes the random ID
+from that installation. The measurement record contains the account name,
+ID, time, lookup type and a replay key. It contains no citation or search text.
+Remove the flag from the client command and restart the client to stop sharing.
+A shared HTTP server, a custom API endpoint and anonymous calls omit the ID.
+
 An existing API key remains supported:
 
 ```bash
@@ -42,6 +50,12 @@ Setup asks the server about the key first. A key the server refuses is not
 written, and an OokCite entry that already exists stays as it is. For a server
 of your own, set `OOKCITE_API` when you run setup: the key is checked there, and
 the address goes into the client configuration next to the key.
+
+Setup exits with a nonzero status if it rejects an option or a key, cannot
+connect, or cannot install the entry. A new anonymous entry can still work
+after a key was refused. Manual instructions use a placeholder for the key.
+A relative credential path is resolved from the directory where you run setup.
+On Windows, put the Node.js installation with npm on PATH before running setup.
 
 No API key required for basic usage (20 lookups/day): `format_citation` and a
 small plaintext `import_bibliography` (omit `collection`, up to 20 items).
