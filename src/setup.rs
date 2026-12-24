@@ -449,7 +449,12 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
     sink: &S,
 ) -> anyhow::Result<CredentialReference> {
     finalize_installation(dashboard, &servers.api, exchange, sink, |reference| {
-        run_connected_add_mcp(reference, journey_id, &servers.client_env(), measure_activation)
+        run_connected_add_mcp(
+            reference,
+            journey_id,
+            &servers.client_env(),
+            measure_activation,
+        )
     })
     .await
 }
@@ -457,7 +462,9 @@ async fn install_connected_with_sink<S: CredentialSink + ?Sized>(
 async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
     let servers = Servers::configured()?;
     if options.measure_activation && (servers.api != API || servers.dashboard != DASHBOARD_API) {
-        anyhow::bail!("Optional usage measurement requires the hosted account and citation services")
+        anyhow::bail!(
+            "Optional usage measurement requires the hosted account and citation services"
+        )
     }
     // Before the sign-in, which creates a key.
     if !options.replace_config && existing_ookcite_configuration().await? {
@@ -475,18 +482,42 @@ async fn run_connect(options: ConnectOptions) -> anyhow::Result<()> {
             let backend = SystemKeyring;
             let sink = PlatformCredentialSink::new(&backend, "ookcite-mcp", "default")
                 .allow_replace(options.replace_credential);
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
+            install_connected_with_sink(
+                &dashboard,
+                &exchange,
+                &journey_id,
+                &servers,
+                options.measure_activation,
+                &sink,
+            )
+            .await?
         }
         CredentialDestination::Command { store, retrieve } => {
             let sink = StoreCommandSink {
                 command: store_command(store.clone()),
                 retrieve_command: retrieve.clone(),
             };
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
+            install_connected_with_sink(
+                &dashboard,
+                &exchange,
+                &journey_id,
+                &servers,
+                options.measure_activation,
+                &sink,
+            )
+            .await?
         }
         CredentialDestination::File(path) => {
             let sink = ProtectedFileSink::new(path);
-            install_connected_with_sink(&dashboard, &exchange, &journey_id, &servers, options.measure_activation, &sink).await?
+            install_connected_with_sink(
+                &dashboard,
+                &exchange,
+                &journey_id,
+                &servers,
+                options.measure_activation,
+                &sink,
+            )
+            .await?
         }
     };
     println!(
@@ -898,10 +929,22 @@ mod tests {
         let on = parse_connect_options(&args).unwrap().unwrap();
         assert!(on.measure_activation);
         let target = "ookcite-mcp";
-        assert_eq!(installation_target(target.into(), off.measure_activation), target);
-        assert_eq!(installation_target(target.into(), on.measure_activation), format!("{target} {flag}"));
+        assert_eq!(
+            installation_target(target.into(), off.measure_activation),
+            target
+        );
+        assert_eq!(
+            installation_target(target.into(), on.measure_activation),
+            format!("{target} {flag}")
+        );
         assert!(parse_connect_options(&["setup".into(), flag.into()]).is_err());
-        assert!(parse_connect_options(&["setup".into(), "--connect".into(), "--credential-file".into(), flag.into()]).is_err());
+        assert!(parse_connect_options(&[
+            "setup".into(),
+            "--connect".into(),
+            "--credential-file".into(),
+            flag.into()
+        ])
+        .is_err());
     }
 
     #[test]

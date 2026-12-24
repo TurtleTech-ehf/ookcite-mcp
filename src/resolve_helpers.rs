@@ -542,9 +542,13 @@ pub async fn send_reverse_with_one_retry(
         first.headers().get(reqwest::header::RETRY_AFTER),
     ))
     .await;
-    crate::inbound_auth::apply_api_bearer(http.post(endpoints::REVERSE.url(api_base, &[])).json(body), api_base, endpoints::REVERSE)
-        .send()
-        .await
+    crate::inbound_auth::apply_api_bearer(
+        http.post(endpoints::REVERSE.url(api_base, &[])).json(body),
+        api_base,
+        endpoints::REVERSE,
+    )
+    .send()
+    .await
 }
 
 /// Attempts a repeatable request gets before its 502/503/504 is reported.
