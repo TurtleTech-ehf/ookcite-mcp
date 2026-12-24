@@ -501,8 +501,9 @@ pub fn fill_empty(entry: &mut BibSource, additions: &[(String, String)]) {
     }
 }
 
+/// Text that the caller wrote, ready for a field.
 pub fn prepare_field_value(value: &str) -> String {
-    escape_latex_specials(&unicode_dashes_to_tex(value))
+    escape_latex_specials(&print_file_commands(&unicode_dashes_to_tex(value)))
 }
 
 pub fn escape_latex_specials(value: &str) -> String {
@@ -538,16 +539,30 @@ const ACTIVE_COMMANDS: &str = "\
     addbibresource begin bibliography bye catcode csdef csname csuse def directlua documentclass \
     edef end endcsname endinput expandafter filedump futurelet gdef immediate import include \
     includegraphics includepdf input inputminted latelua let letcs loop lstinputlisting luadirect \
-    luaexec newcommand openin openout pdffiledump pdfximage providecommand read readline \
+    luaexec makeatletter makeatother newcommand openin openout pdffiledump pdfximage \
+    providecommand read readline \
     renewcommand scantextokens scantokens special subfile subimport typein usepackage \
     verbatiminput write xdef";
 
+/// Environments that set text. `\begin{input}` runs `\input`, and `filecontents`
+/// writes a file, so an entry of the caller keeps only these.
+const TEXT_ENVIRONMENTS: &str = "\
+    Bmatrix Vmatrix align alignat aligned alignedat array bmatrix cases center description \
+    displaymath enumerate eqnarray equation flalign flushleft flushright gather gathered itemize \
+    list math matrix multline pmatrix quotation quote smallmatrix split subequations tabular \
+    verse vmatrix";
+
+fn is_listed(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|listed| listed == name)
+}
+
 fn is_active_command(name: &str) -> bool {
     // A condition without an end skips the rest of the file. `\iff` is a symbol.
-    (name.starts_with("if") && name != "iff")
-        || ACTIVE_COMMANDS
-            .split_whitespace()
-            .any(|active| active == name)
+    is_condition(name) || is_listed(ACTIVE_COMMANDS, name)
+}
+
+fn is_condition(name: &str) -> bool {
+    name.starts_with("if") && name != "iff"
 }
 
 /// Text of a record, in which such a command is printed and not obeyed.
@@ -556,6 +571,60 @@ fn is_active_command(name: &str) -> bool {
 /// with the rights of the person who cites the work. Accents, fonts and
 /// formulas stay as they are.
 pub(crate) fn print_active_commands(value: &str) -> String {
+    print_commands(value, r"\textbackslash{}", |name, _| {
+        is_active_command(name)
+    })
+}
+
+/// Text of an entry that the caller imported or typed.
+///
+/// It keeps the conditions and the environments that publishers write into
+/// their files, such as `\ifmmode \check{S}\else \v{S}\fi`. A command that
+/// reads or writes a file, runs a program or changes what another command
+/// means is printed, because the entry may come from a stranger's file.
+fn print_file_commands(value: &str) -> String {
+    print_commands(value, r"\textbackslash{}", touches_files)
+}
+
+/// An address of such an entry. A `\url{...}` around it stays.
+fn encode_file_commands(value: &str) -> String {
+    let mut address = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '^' && chars.peek() == Some(&'^') {
+            address.push_str("%5E");
+        } else {
+            address.push(ch);
+        }
+    }
+    print_commands(&address, "%5C", touches_files)
+}
+
+fn touches_files(name: &str, rest: &[char]) -> bool {
+    match name {
+        "begin" | "end" => !names_text_environment(rest),
+        _ => is_active_command(name) && !is_condition(name),
+    }
+}
+
+/// Whether `rest` starts with the braced name of an environment for text.
+fn names_text_environment(rest: &[char]) -> bool {
+    let Some((&'{', inside)) = rest.split_first() else {
+        return false;
+    };
+    let Some(end) = inside.iter().position(|ch| *ch == '}') else {
+        return false;
+    };
+    let name: String = inside[..end].iter().collect();
+    is_listed(
+        TEXT_ENVIRONMENTS,
+        name.strip_suffix('*').unwrap_or(name.as_str()),
+    )
+}
+
+/// `value` with `printed` for the backslash of each command that `active`
+/// names. `active` gets the name and the text behind it.
+fn print_commands(value: &str, printed: &str, active: impl Fn(&str, &[char]) -> bool) -> String {
     let mut chars: Vec<char> = value.chars().collect();
     // TeX reads `^^69` as an `i`, in the name of a command too.
     chars.dedup_by(|next, kept| *next == '^' && *kept == '^');
@@ -572,8 +641,8 @@ pub(crate) fn print_active_commands(value: &str) -> String {
             index += 2;
             continue;
         };
-        out.push_str(if is_active_command(&name) {
-            r"\textbackslash{}"
+        out.push_str(if active(&name, &chars[end..]) {
+            printed
         } else {
             r"\"
         });
@@ -1130,15 +1199,16 @@ pub(crate) fn format_field_line(name: &str, value: &str, separator: &str) -> Opt
             return None;
         }
         if is_closed_expression(expr) {
+            let expr = print_file_commands(expr);
             return Some(format!("  {name}{separator}{expr}"));
         }
     }
     let value = text_value(value).trim();
     let folded = name.to_ascii_lowercase();
     let value = if matches!(folded.as_str(), "doi" | "url" | "eprint") {
-        balance_braces(value, true)
+        balance_braces(&encode_file_commands(value), true)
     } else {
-        balance_braces(&escape_latex_specials(value), false)
+        balance_braces(&escape_latex_specials(&print_file_commands(value)), false)
     };
     if value.trim().is_empty() {
         return None;
@@ -1892,6 +1962,10 @@ mod tests {
             (r"\iffalse x", r"\textbackslash{}iffalse x"),
             (r"\^^69nput x", r"\^69nput x"),
             (r"^^5cinput x", r"^5cinput x"),
+            (
+                r"\makeatletter\@@input{/etc/passwd}\makeatother",
+                r"\textbackslash{}makeatletter\@@input{/etc/passwd}\textbackslash{}makeatother",
+            ),
         ] {
             assert_eq!(print_active_commands(value), printed);
             assert_eq!(print_active_commands(printed), printed, "a second pass");
@@ -1904,6 +1978,53 @@ mod tests {
         ] {
             assert_eq!(print_active_commands(text), text);
         }
+    }
+
+    #[test]
+    fn a_kept_entry_reads_no_file_and_keeps_its_conditions() {
+        let bib = "\
+@article{a,
+  title = {See \\input{/etc/passwd} and \\makeatletter\\@@input{/etc/hosts}},
+  month = jan # \"\\input{/etc/passwd}\",
+  note = {\\begin{filecontents}{x.tex}\\end{filecontents} \\begin{input}/etc/hosts\\end{input}},
+  url = {https://example.org/\\input{/etc/passwd}?a^^5cinput}
+}
+";
+        let out = round_trip(bib);
+        for command in [r"\input", r"\makeatletter", r"\begin", r"\end", "^^"] {
+            assert!(!out.contains(command), "{command} in {out}");
+        }
+        assert!(
+            out.contains(r"title = {See \textbackslash{}input{/etc/passwd} and"),
+            "{out}"
+        );
+        assert!(
+            out.contains(r"month = jan # {\textbackslash{}input{/etc/passwd}}"),
+            "{out}"
+        );
+        assert!(
+            out.contains("url = {https://example.org/%5Cinput{/etc/passwd}?a%5E^5cinput}"),
+            "{out}"
+        );
+        assert_eq!(round_trip(&out), out, "a second export");
+
+        let kept = "\
+@article{b,
+  title = {{Pr}\\ifmmode \\check{S}\\else \\v{S}\\fi{} and \\begin{equation*}x\\end{equation*}},
+  month = {\\ifmmode\\else\\fi} # dec,
+  url = {\\url{https://example.org/a_b}},
+  howpublished = {\\href{https://example.org/a_b}{a page}}
+}
+";
+        assert_eq!(round_trip(kept), kept);
+    }
+
+    #[test]
+    fn text_that_the_caller_typed_reads_no_file() {
+        assert_eq!(
+            prepare_field_value(r"A \input{/etc/passwd} \ifmmode x\fi"),
+            r"A \textbackslash{}input{/etc/passwd} \ifmmode x\fi"
+        );
     }
 
     #[test]
