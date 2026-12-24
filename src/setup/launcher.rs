@@ -5,7 +5,11 @@ use std::process::Command;
 
 fn search_path() -> Vec<PathBuf> {
     std::env::var_os("PATH")
-        .map(|value| std::env::split_paths(&value).filter(|p| p.is_absolute()).collect())
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|p| p.is_absolute())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -24,8 +28,13 @@ fn executable(path: &Path) -> bool {
 }
 
 fn installed_binary(paths: &[PathBuf], windows: bool) -> Option<String> {
-    let name = if windows { "ookcite-mcp.exe" } else { "ookcite-mcp" };
-    paths.iter()
+    let name = if windows {
+        "ookcite-mcp.exe"
+    } else {
+        "ookcite-mcp"
+    };
+    paths
+        .iter()
         .map(|dir| dir.join(name))
         .filter(|file| file.is_absolute() && executable(file))
         .find_map(|file| file.into_os_string().into_string().ok())
@@ -60,8 +69,10 @@ fn installer(paths: &[PathBuf], windows: bool) -> Option<Command> {
         if !windows || !dir.join("npx.cmd").is_file() {
             continue;
         }
-        let node = std::iter::once(dir).chain(dirs())
-            .map(|p| p.join("node.exe")).find(|p| executable(p))?;
+        let node = std::iter::once(dir)
+            .chain(dirs())
+            .map(|p| p.join("node.exe"))
+            .find(|p| executable(p))?;
         let npm = dir.join("node_modules/npm/bin");
         let shim = npm.join("npm-shim.js");
         let legacy = npm.join("npx-cli.js");
@@ -106,7 +117,10 @@ mod tests {
         fs::write(npm.join("npx-cli.js"), b"").unwrap();
         let old = installer(&path, true).unwrap();
         assert_eq!(old.get_program(), node.as_os_str());
-        assert_eq!(old.get_args().next(), Some(npm.join("npx-cli.js").as_os_str()));
+        assert_eq!(
+            old.get_args().next(),
+            Some(npm.join("npx-cli.js").as_os_str())
+        );
         fs::write(npm.join("npm-shim.js"), b"").unwrap();
         let mut cmd = installer(&path, true).unwrap();
         let value = "LOOKUP=a & b %name%";
