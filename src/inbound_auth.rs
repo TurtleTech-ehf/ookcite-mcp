@@ -131,10 +131,9 @@ fn authorize(
     let Some(journey) = journey else {
         return request;
     };
-    let mut id = journey
-        .to_string()
-        .parse::<HeaderValue>()
-        .expect("canonical UUID");
+    let Ok(mut id) = journey.to_string().parse::<HeaderValue>() else {
+        return request;
+    };
     id.set_sensitive(true);
     request
         .header("x-ookcite-client", "mcp")
