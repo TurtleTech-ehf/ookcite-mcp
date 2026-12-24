@@ -25,7 +25,7 @@ use crate::http_error::{
     classify_collection_create_failure, classify_lookup_doi_failure, error_detail, failure_text,
     is_promoted_status, prefixed_failure, severe_lookup_message, upstream_failure_report,
 };
-use crate::inbound_auth::{self, apply_bearer};
+use crate::inbound_auth;
 use crate::named_record::{self, TextMatch};
 use crate::overrides;
 use crate::plaintext::{
@@ -1258,7 +1258,7 @@ impl Server {
                 ep.path
             ),
         };
-        apply_bearer(builder)
+        inbound_auth::apply_api_bearer(builder, &self.api_base, ep)
     }
 
     /// A read, or a write the collection store treats as a duplicate.
