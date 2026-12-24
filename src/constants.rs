@@ -142,6 +142,7 @@ pub fn build_api_client(
     default_headers: reqwest::header::HeaderMap,
 ) -> Result<reqwest::Client, reqwest::Error> {
     client_builder(timeout_secs)
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(default_headers)
         .build()
 }

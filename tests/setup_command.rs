@@ -11,10 +11,11 @@ const KEY: &str = "ookc_setup-test-key";
 const NPX: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 printf '%s\n' "$*" >>"$here/calls"
-if [ "$3" = list ]; then cat "$here/listing"; fi
+if [ "$3" = list ]; then cat "$here/listing"; else exit "${MOCK_ADD_EXIT:-0}"; fi
 "#;
 
 struct Run {
+    success: bool,
     /// The arguments of `npx`, one line per call.
     calls: Vec<String>,
     /// Standard output and standard error.
@@ -48,6 +49,7 @@ async fn setup(arguments: &[&str], settings: &[(&str, String)], listing: &str) -
         .unwrap();
     let calls = std::fs::read_to_string(here.join("calls")).unwrap_or_default();
     Run {
+        success: output.status.success(),
         calls: calls.lines().map(String::from).collect(),
         said: [output.stdout, output.stderr]
             .map(|bytes| String::from_utf8(bytes).unwrap())
@@ -91,6 +93,8 @@ async fn a_key_is_configured_together_with_the_server_that_knows_it() {
         call.contains(&format!(" --env OOKCITE_API={}", api.uri())),
         "{call}"
     );
+    assert!(run.success);
+    assert!(!run.said.contains(KEY));
     let setting = format!("\"OOKCITE_API\": \"{}\"", api.uri());
     assert!(run.said.contains(&setting), "{}", run.said);
 }
@@ -108,6 +112,7 @@ async fn a_refused_key_is_not_written() {
             add.contains(&format!(" --env OOKCITE_API={}", api.uri())),
             "{add}"
         );
+        assert!(!run.success);
         assert!(!add.contains("OOKCITE_API_KEY"), "{add}");
         assert!(!run.said.contains(KEY), "{}", run.said);
         assert!(
@@ -128,6 +133,7 @@ async fn a_refused_key_leaves_an_existing_entry_alone() {
     )
     .await;
     assert_eq!(run.calls, ["-y add-mcp list"]);
+    assert!(!run.success);
     assert!(run.said.contains("Nothing was written"), "{}", run.said);
 }
 
@@ -142,6 +148,8 @@ async fn a_key_nobody_could_check_is_written_and_named_as_such() {
         call.contains(&format!(" --env OOKCITE_API_KEY={KEY}")),
         "{call}"
     );
+    assert!(run.success);
+    assert!(!run.said.contains(KEY));
     assert!(run.said.contains("NOT CHECKED"), "{}", run.said);
     assert!(run.said.contains("503 Service Unavailable"), "{}", run.said);
 }
@@ -150,6 +158,7 @@ async fn a_key_nobody_could_check_is_written_and_named_as_such() {
 async fn an_option_without_its_value_writes_nothing() {
     let run = setup(&["--key"], &[("OOKCITE_API_KEY", KEY.into())], "").await;
     assert!(run.calls.is_empty(), "{:?}", run.calls);
+    assert!(!run.success);
     assert!(run.said.contains("--key requires a value"), "{}", run.said);
 }
 
@@ -173,6 +182,23 @@ async fn connect_looks_for_an_existing_entry_before_the_sign_in() {
     )
     .await;
     assert_eq!(run.calls, ["-y add-mcp list"]);
+    assert!(!run.success);
     assert!(run.said.contains("use --replace-config"), "{}", run.said);
     assert!(dashboard.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn setup_reports_actual_completion_to_the_calling_process() {
+    let failed = setup(&[], &[("MOCK_ADD_EXIT", "17".into())], "").await;
+    assert!(!failed.success);
+    assert!(failed.said.contains("add-mcp failed"));
+    assert!(!failed.said.contains("Restart your MCP clients"));
+    let invalid = setup(&["--connect", "--key", KEY], &[], "").await;
+    assert!(!invalid.success);
+    assert!(invalid.calls.is_empty());
+    assert!(!invalid.said.contains(KEY));
+    let help = setup(&["--help"], &[], "").await;
+    assert!(help.success);
+    assert!(help.calls.is_empty());
+    assert!(setup(&[], &[], "").await.success);
 }

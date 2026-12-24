@@ -67,15 +67,77 @@ pub async fn with_http_bearer<T>(key: Option<String>, fut: impl Future<Output = 
     HTTP_BEARER.scope(key, fut).await
 }
 
+/// Only a local, explicitly opted-in installation can supply this binding.
+/// HTTP workers and administrative commands never initialize it.
+static DEVICE_JOURNEY: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+
+fn installation_id(raw: &str) -> Option<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(raw).ok()?;
+    (id.get_version_num() == 4
+        && id.get_variant() == uuid::Variant::RFC4122
+        && id.to_string() == raw)
+        .then_some(id)
+}
+
+pub fn enable_device_measurement() {
+    if let Some(id) = std::env::var("OOKCITE_JOURNEY_ID")
+        .ok()
+        .as_deref()
+        .and_then(installation_id)
+    {
+        let _ = DEVICE_JOURNEY.set(id);
+    }
+}
+
+pub fn apply_api_bearer(
+    builder: reqwest::RequestBuilder,
+    base: &str,
+    endpoint: ookcite_mcp::endpoints::Endpoint,
+) -> reqwest::RequestBuilder {
+    let journey = DEVICE_JOURNEY
+        .get()
+        .copied()
+        .filter(|_| measures_lookup(base, endpoint));
+    authorize(builder, api_key(), journey)
+}
+
+fn measures_lookup(base: &str, endpoint: ookcite_mcp::endpoints::Endpoint) -> bool {
+    use ookcite_mcp::endpoints::{LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE};
+    !in_http_scope()
+        && base == crate::constants::API
+        && endpoint.method == "POST"
+        && [LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE]
+            .iter()
+            .any(|allowed| allowed.path == endpoint.path)
+}
+
 pub fn apply_bearer(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let Some(key) = api_key() else {
+    authorize(builder, api_key(), None)
+}
+
+fn authorize(
+    builder: reqwest::RequestBuilder,
+    key: Option<String>,
+    journey: Option<uuid::Uuid>,
+) -> reqwest::RequestBuilder {
+    let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
         return builder;
     };
     let Ok(mut value) = format!("Bearer {key}").parse::<HeaderValue>() else {
         return builder;
     };
     value.set_sensitive(true);
-    builder.header(AUTHORIZATION, value)
+    let request = builder.header(AUTHORIZATION, value);
+    let Some(journey) = journey else {
+        return request;
+    };
+    let Ok(mut id) = journey.to_string().parse::<HeaderValue>() else {
+        return request;
+    };
+    id.set_sensitive(true);
+    request
+        .header("x-ookcite-client", "mcp")
+        .header("x-ookcite-journey", id)
 }
 
 pub fn auth_required_text() -> &'static str {
@@ -324,6 +386,109 @@ pub fn bind_from_args(args: &[String]) -> String {
         .or_else(|| std::env::var("OOKCITE_MCP_BIND").ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:8080".into())
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use crate::constants::{build_api_client, API};
+    use ookcite_mcp::endpoints::{
+        Endpoint, LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, RESOLVE_DEBUG, REVERSE, SEARCH_ENHANCED,
+    };
+
+    #[test]
+    fn only_a_canonical_installation_id_can_be_shared() {
+        let raw = ookcite_mcp::connect::random_journey_id();
+        assert_eq!(installation_id(&raw).unwrap().to_string(), raw);
+        for other in [
+            "",
+            "00000000-0000-0000-0000-000000000000",
+            "018f47e2-19c3-7b8a-8f62-62fe39151ec4",
+            "12345678-90AB-4CDE-8FAB-123456789ABC",
+            "12345678-90ab-4cde-0fab-123456789abc",
+            &format!("{raw}\r\n"),
+            &raw.replace('-', ""),
+        ] {
+            assert_eq!(installation_id(other), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn measurement_only_applies_to_hosted_stdio_lookups() {
+        for endpoint in [LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE] {
+            assert!(measures_lookup(API, endpoint));
+            for base in [
+                "https://example.org",
+                "https://ookcite-api.turtletech.us.attacker.invalid",
+                "http://ookcite-api.turtletech.us",
+            ] {
+                assert!(!measures_lookup(base, endpoint));
+            }
+            assert!(!measures_lookup(API, Endpoint::new("GET", endpoint.path)));
+            for key in [Some("example".into()), None] {
+                with_http_bearer(key, async {
+                    assert!(!measures_lookup(API, endpoint));
+                })
+                .await;
+            }
+        }
+        assert!(!measures_lookup(API, SEARCH_ENHANCED));
+        assert!(!measures_lookup(API, RESOLVE_DEBUG));
+    }
+
+    #[test]
+    fn sharing_requires_a_key_and_consent_and_keeps_the_id_sensitive() {
+        let client = build_api_client(5, HeaderMap::new()).unwrap();
+        let request = |key, id| {
+            authorize(client.post(LOOKUP_DOI.url(API, &[])), key, id)
+                .build()
+                .unwrap()
+        };
+        let id = uuid::Uuid::new_v4();
+        for key in [
+            None,
+            Some("".into()),
+            Some("bad\nkey".into()),
+            Some("  ".into()),
+        ] {
+            let anonymous = request(key, Some(id));
+            for name in ["authorization", "x-ookcite-journey", "x-ookcite-client"] {
+                assert!(!anonymous.headers().contains_key(name));
+            }
+        }
+        let unmeasured = request(Some("example".into()), None);
+        assert!(unmeasured.headers()[AUTHORIZATION].is_sensitive());
+        assert!(!unmeasured.headers().contains_key("x-ookcite-client"));
+        assert!(!unmeasured.headers().contains_key("x-ookcite-journey"));
+        let measured = request(Some("example".into()), Some(id));
+        assert_eq!(measured.headers()["x-ookcite-client"], "mcp");
+        assert_eq!(measured.headers()["x-ookcite-journey"], id.to_string());
+        assert!(measured.headers()["x-ookcite-journey"].is_sensitive());
+        assert!(measured.headers()[AUTHORIZATION].is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn redirection_does_not_forward_an_installation_identifier() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let first = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", other.uri()))
+            .expect(1)
+            .mount(&first)
+            .await;
+        let client = build_api_client(5, HeaderMap::new()).unwrap();
+        let response = authorize(
+            client.post(first.uri()),
+            Some("example".into()),
+            Some(uuid::Uuid::new_v4()),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 307);
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

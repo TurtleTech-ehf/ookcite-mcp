@@ -528,8 +528,10 @@ pub async fn send_reverse_with_one_retry(
     api_base: &str,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let first = crate::inbound_auth::apply_bearer(
+    let first = crate::inbound_auth::apply_api_bearer(
         http.post(endpoints::REVERSE.url(api_base, &[])).json(body),
+        api_base,
+        endpoints::REVERSE,
     )
     .send()
     .await?;
@@ -540,9 +542,13 @@ pub async fn send_reverse_with_one_retry(
         first.headers().get(reqwest::header::RETRY_AFTER),
     ))
     .await;
-    crate::inbound_auth::apply_bearer(http.post(endpoints::REVERSE.url(api_base, &[])).json(body))
-        .send()
-        .await
+    crate::inbound_auth::apply_api_bearer(
+        http.post(endpoints::REVERSE.url(api_base, &[])).json(body),
+        api_base,
+        endpoints::REVERSE,
+    )
+    .send()
+    .await
 }
 
 /// Attempts a repeatable request gets before its 502/503/504 is reported.
@@ -586,9 +592,11 @@ pub async fn lookup_doi_with_retry(
     doi: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
     send_idempotent_with_retry(|| {
-        crate::inbound_auth::apply_bearer(
+        crate::inbound_auth::apply_api_bearer(
             http.post(endpoints::LOOKUP_DOI.url(api_base, &[]))
                 .json(&serde_json::json!({ "doi": doi })),
+            api_base,
+            endpoints::LOOKUP_DOI,
         )
     })
     .await
