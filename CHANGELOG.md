@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.13](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.12..v0.8.13) - 2026-12-23
+#### Bugfixes
+- (**export**) print a command that touches files in an imported entry too - (0496dd8) - Rohit Goswami
+- (**overrides**) keep the edits of an entry whose new DOI has some - (ccd17d6) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (0cf35cc) - Rohit Goswami
+- (**release**) merge v0.8.12 back into develop - (c84bdf3) - Rohit Goswami
+
+- - -
 ## [v0.8.12](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.11..v0.8.12) - 2026-12-23
 Export a bibliography again if one of these concerns it. Older versions wrote
 
