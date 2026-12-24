@@ -54,19 +54,8 @@ impl Servers {
     }
 }
 
-fn find_binary() -> Option<String> {
-    let output = std::process::Command::new("which")
-        .arg("ookcite-mcp")
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(path);
-        }
-    }
-    None
-}
+mod launcher;
+use launcher::{find_binary, npx};
 
 /// Wall-clock limit for one `npx add-mcp` invocation before it is killed.
 const ADD_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -217,7 +206,13 @@ async fn run_add_mcp(api_key: Option<&str>, own_servers: &[(String, String)]) ->
         "npx -y @turtletech/ookcite-mcp".to_string()
     };
 
-    let mut cmd = tokio::process::Command::new("npx");
+    let mut cmd = match npx() {
+        Ok(cmd) => tokio::process::Command::from(cmd),
+        Err(error) => {
+            eprintln!("Failed to locate npx: {error}");
+            return false;
+        }
+    };
     cmd.args(add_mcp_arguments(&target, client_env(api_key, own_servers)));
 
     println!("Running: npx add-mcp {} --name ookcite --all", target);
@@ -322,7 +317,7 @@ fn listing_contains_ookcite(listing: &str) -> bool {
 }
 
 async fn existing_ookcite_configuration() -> anyhow::Result<bool> {
-    let mut command = tokio::process::Command::new("npx");
+    let mut command = tokio::process::Command::from(npx()?);
     command
         .args(["-y", "add-mcp", "list"])
         .stdin(std::process::Stdio::null())
@@ -351,7 +346,7 @@ fn run_connected_add_mcp(
     let target = find_binary().unwrap_or_else(|| "npx -y @turtletech/ookcite-mcp".into());
     let target = installation_target(target, measure_activation);
     let arguments = connected_add_mcp_arguments(&target, reference, journey_id, own_servers);
-    let status = std::process::Command::new("npx")
+    let status = npx()?
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .status()
