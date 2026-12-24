@@ -2,6 +2,26 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.9.0 - 2026-12-24
+#### Features
+- (**connect**) publish private setup and consent-aware client measurement - (f6abe7b) - Rohit Goswami
+- (**connect**) bind opted-in local lookups to an installation - (4aad3da) - Rohit Goswami
+#### Bugfixes
+- (**connect**) keep private lookup working without a valid journey header - (bc667cd) - Rohit Goswami
+- (**setup**) report failed installs and keep the credential reference portable - (95089ef) - Rohit Goswami
+- (**setup**) find the native client and the Windows npm launcher on PATH - (6cc446c) - Rohit Goswami
+#### Documentation
+- (**setup**) include consent and client instructions with the package - (7f5bec2) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (9d3f489) - Rohit Goswami
+- (**release**) merge v0.8.13 back into develop - (4c5f7d7) - Rohit Goswami
+#### Style
+- (**connect**) format the measurement boundary and tests - (b3c1b78) - Rohit Goswami
+- (**setup**) format the cross-directory setup check - (f2b73ff) - Rohit Goswami
+- (**setup**) format native installer discovery - (dc23bf0) - Rohit Goswami
+
+- - -
+
 ## [v0.8.13](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.8.12..v0.8.13) - 2026-12-23
 #### Bugfixes
 - (**export**) print a command that touches files in an imported entry too - (0496dd8) - Rohit Goswami
