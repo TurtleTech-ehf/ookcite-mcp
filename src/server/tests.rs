@@ -5378,6 +5378,141 @@ async fn audit_bibliography_keeps_the_cap_when_me_fails() {
     assert!(!result.contains("doi.org"), "{result}");
 }
 
+/// The API as it answers a key it does not know: status 200, and the quota
+/// of an anonymous caller.
+async fn mount_me_for_an_unknown_key(mock: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "authenticated": false,
+            "plan": "Anonymous",
+            "lookups_remaining": 19,
+            "lookups_limit": 20
+        })))
+        .expect(1)
+        .mount(mock)
+        .await;
+}
+
+#[tokio::test]
+async fn audit_bibliography_rejects_an_unknown_key_before_doi_org() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_ended");
+    let mock = MockServer::start().await;
+    mount_me_for_an_unknown_key(&mock).await;
+    mount_no_provider_calls(&mock).await;
+    let result = test_server(&mock.uri())
+        .with_providers(mock.uri())
+        .audit_bibliography(Parameters(AuditBibliographyArgs {
+            content: "@article{one, doi={10.1038/187493a0}}".into(),
+        }))
+        .await;
+    assert!(result.starts_with("ACCESS DENIED"), "{result}");
+    assert!(result.contains("did not call doi.org"), "{result}");
+}
+
+#[tokio::test]
+async fn doctor_names_a_key_that_the_api_does_not_know() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_ended");
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "ok",
+            "version": "0.1.1"
+        })))
+        .mount(&mock)
+        .await;
+    mount_me_for_an_unknown_key(&mock).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let report = test_server(&mock.uri()).doctor_report().await;
+    assert!(report.contains("Auth /me: key refused."), "{report}");
+    assert!(report.contains(&refused_key_notice()), "{report}");
+    assert!(report.contains("mutate tools: refused"), "{report}");
+    assert!(!report.contains("Auth /me: ok"), "{report}");
+    assert!(!report.contains("ookc_ended"), "{report}");
+}
+
+#[tokio::test]
+async fn usage_names_a_key_that_the_api_does_not_know() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/me/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan": "Anonymous",
+            "authenticated": false,
+            "daily": {"limit": 20, "remaining": 19}
+        })))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let server = test_server(&mock.uri());
+    {
+        let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_ended");
+        let report = server.usage(Parameters(UsageArgs {})).await;
+        assert!(report.contains("Plan: Anonymous"), "{report}");
+        assert!(report.contains(&refused_key_notice()), "{report}");
+    }
+    let _key = EnvGuard::unset("OOKCITE_API_KEY");
+    let report = server.usage(Parameters(UsageArgs {})).await;
+    assert!(!report.contains(&refused_key_notice()), "{report}");
+}
+
+#[tokio::test]
+async fn health_check_names_a_key_that_opens_no_collections() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_ended");
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "ok",
+            "version": "0.1.0"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+
+    let result = test_server(&mock.uri())
+        .health_check(Parameters(HealthCheckArgs {}))
+        .await;
+    assert!(result.contains("Status: ok"), "{result}");
+    assert!(result.contains(&refused_key_notice()), "{result}");
+}
+
+#[tokio::test]
+async fn a_batch_makes_no_lookup_with_a_key_that_the_api_does_not_know() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_ended");
+    let mock = MockServer::start().await;
+    mount_me_for_an_unknown_key(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/collections"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let result = test_server(&mock.uri())
+        .verify_references(Parameters(VerifyArgs {
+            dois: vec!["10.1/a".into(), "10.1/b".into()],
+            ..Default::default()
+        }))
+        .await;
+    assert!(result.contains("REFUSED: no lookup was made"), "{result}");
+    assert!(result.contains(&refused_key_notice()), "{result}");
+}
+
 #[tokio::test]
 async fn audit_bibliography_rejects_a_bad_key_before_doi_org() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_rejected");

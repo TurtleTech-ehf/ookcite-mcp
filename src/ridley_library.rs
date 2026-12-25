@@ -4,7 +4,9 @@
 //! integration and can therefore open sealed objects. It is the default and
 //! primary read path. Remote mode is an explicit metadata-only fallback.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -224,6 +226,21 @@ struct LibraryItem {
 struct ExportFile {
     #[serde(default)]
     body: String,
+}
+
+/// Whether a tool works on a Ridley library. Such a tool reads local files or
+/// asks the library service, and names a key that is not accepted there.
+pub(crate) fn is_ridley_tool(name: &str) -> bool {
+    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            Server::ridley_tool_router()
+                .list_all()
+                .into_iter()
+                .map(|tool| tool.name.into_owned())
+                .collect()
+        })
+        .contains(name)
 }
 
 #[tool_router(router = ridley_tool_router, vis = "pub(crate)")]
