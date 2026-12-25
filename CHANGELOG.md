@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.9.1](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.0..v0.9.1) - 2026-12-24
+- A client that finds no value for `${OOKCITE_API_KEY}` hands over that text itself. The server stops and names the missing key. It took the text for a key, and the API answered as for a wrong or a missing one.
+- The shipped configuration names an empty default for the key, with which the server starts without one.
+
+#### Bugfixes
+- (**credentials**) refuse a key reference that the client did not fill in - (4eab0e5) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (5032804) - Rohit Goswami
+- (**release**) merge v0.9.0 back into develop - (233430d) - Rohit Goswami
+
+- - -
 ## v0.9.0 - 2026-12-24
 #### Features
 - (**connect**) publish private setup and consent-aware client measurement - (f6abe7b) - Rohit Goswami
