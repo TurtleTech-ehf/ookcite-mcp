@@ -181,6 +181,11 @@ reference. With none of them the server starts anonymous. `setup --key` remains
 available for existing deployments that intentionally keep the key in client
 configuration.
 
+A client that finds no value for a reference such as `${OOKCITE_API_KEY}` hands
+over that text. The server then stops and says so. If a shared configuration
+should also work without a key, and the client supports defaults, write
+`${OOKCITE_API_KEY:-}`.
+
 Credential retrieval obeys three constraints:
 
 - Retrieval receives closed standard input, so it cannot consume MCP JSON-RPC.

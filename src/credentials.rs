@@ -404,6 +404,13 @@ where
         .as_ref()
         .filter(|value| !value.expose_secret().trim().is_empty())
     {
+        if is_unfilled(value.expose_secret()) {
+            anyhow::bail!(
+                "OOKCITE_API_KEY holds the text of the client configuration, not a key, because \
+                 the variable it names is not set where the client runs. Set that variable, or \
+                 remove OOKCITE_API_KEY from the configuration to use OokCite without a key"
+            )
+        }
         return Ok(Some(value.clone()));
     }
     if let Some(command) = config
@@ -434,6 +441,13 @@ where
         }
     }
     Ok(None)
+}
+
+/// A client passes a reference such as `${OOKCITE_API_KEY}` on as it is when
+/// the variable is not set.
+fn is_unfilled(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with("${") && value.ends_with('}')
 }
 
 async fn load_command_credential(
