@@ -1497,7 +1497,7 @@ mod tests {
     fn braces_dashes_and_names_are_copied() {
         let bib = r#"@article{sample,
   title = {{IRA}: A Shape Matching Approach -- with {Monte} {Carlo}},
-  author = {van der Spoel, David and de Buyl, Pierre and in 't Veld, Pieter J. and Steele, Jr., Guy L. and De Souza, Roger A. and Le Bris, Claude and S{\o}rensen, M. R. and B{\'e}land, Laurent Karim and Pober{\v{z}}nik, Matic and {Joint Committee for Guides in Metrology}},
+  author = {van der Spoel, David and de Buyl, Pierre and in 't Veld, Pieter J. and Steele, Jr., Guy L. and De Souza, Roger A. and Le Roux, Nicolas and S{\o}rensen, M. R. and B{\'e}land, Laurent Karim and Pober{\v{z}}nik, Matic and {Joint Committee for Guides in Metrology}},
   editor = {{Zarr Developers} and van der Walt, St{\'e}fan J.},
   pages = {5446--5457},
   number = {5--6},
@@ -1514,9 +1514,9 @@ mod tests {
         assert!(out.contains("in 't Veld, Pieter J."), "{out}");
         assert!(out.contains("Steele, Jr., Guy L."), "{out}");
         assert!(out.contains("De Souza, Roger A."), "{out}");
-        assert!(out.contains("Le Bris, Claude"), "{out}");
+        assert!(out.contains("Le Roux, Nicolas"), "{out}");
         assert!(!out.contains("Souza, Roger A. De"), "{out}");
-        assert!(!out.contains("Bris, Claude Le"), "{out}");
+        assert!(!out.contains("Roux, Nicolas Le"), "{out}");
         assert!(out.contains("S{\\o}rensen, M. R."), "{out}");
         assert!(!out.contains("So/rensen"), "{out}");
         assert!(!out.contains('ø'), "{out}");

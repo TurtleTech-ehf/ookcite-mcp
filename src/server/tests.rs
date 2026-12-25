@@ -1372,32 +1372,73 @@ async fn doctor_report_redacts_userinfo_and_query_from_the_api_override() {
     assert!(!report.contains("api_key"), "{report}");
 }
 
-#[tokio::test]
-async fn doctor_reports_collection_writes_refused_when_the_server_refuses() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
+/// The request of the write probe: the removal of an entry, with fresh ids.
+const WRITE_PROBE_PATH: &str =
+    r"^/api/v1/collections/ookcite-doctor-[0-9a-f]{32}/entries/ookcite-doctor-entry-[0-9a-f]{32}$";
+
+/// What the API answers when the caller has no such collection.
+fn absent_collection() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(serde_json::json!({
+        "type": "about:blank",
+        "title": "Not Found",
+        "status": 404,
+        "detail": "not found",
+        "error": "not found",
+        "message": "not found"
+    }))
+}
+
+async fn mount_doctor_reads(mock: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/health"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "status": "ok",
             "version": "0.1.1"
         })))
-        .mount(&mock)
+        .mount(mock)
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "username": "ada",
-            "plan": "Operator",
-            "lookups_remaining": 10,
-            "lookups_limit": 10
+            "plan": "Operator"
         })))
+        .mount(mock)
+        .await;
+}
+
+/// The doctor report of a server that answers the write probe with `answer`.
+/// The probe is sent once, and nothing else asks the API to change anything.
+async fn doctor_report_for_write_probe(answer: ResponseTemplate) -> String {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
+    let mock = MockServer::start().await;
+    mount_doctor_reads(&mock).await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(WRITE_PROBE_PATH))
+        .respond_with(answer)
+        .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path_regex(
-            r"^/api/v1/collections/ookcite-doctor-[0-9a-f]{32}/import$",
-        ))
+
+    let report = test_server(&mock.uri()).doctor_report().await;
+    let requests = mock.received_requests().await.expect("recorded");
+    let changing: Vec<String> = requests
+        .iter()
+        .filter(|request| request.method.as_str() != "GET")
+        .map(|request| format!("{} {}", request.method, request.url.path()))
+        .collect();
+    assert_eq!(changing.len(), 1, "{changing:?}");
+    assert!(!report.contains("ookc_doctor_probe"), "{report}");
+    report
+}
+
+#[tokio::test]
+async fn doctor_reports_collection_writes_refused_when_the_server_refuses() {
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
+    let mock = MockServer::start().await;
+    mount_doctor_reads(&mock).await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(WRITE_PROBE_PATH))
         .and(|request: &wiremock::Request| {
             request.headers.get("if-match").is_none()
                 && request.headers.get("if-none-match").is_none()
@@ -1424,196 +1465,120 @@ async fn doctor_reports_collection_writes_refused_when_the_server_refuses() {
 }
 
 #[tokio::test]
-async fn doctor_reports_collection_writes_allowed_only_after_a_write_probe() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/health"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": "ok",
-            "version": "0.1.1"
-        })))
-        .mount(&mock)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/me"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "username": "ada",
-            "plan": "Operator"
-        })))
-        .mount(&mock)
-        .await;
-    Mock::given(method("POST"))
-        .and(path_regex(
-            r"^/api/v1/collections/ookcite-doctor-[0-9a-f]{32}/import$",
-        ))
-        .respond_with(ResponseTemplate::new(404).set_body_string("Collection not found"))
-        .expect(1)
-        .mount(&mock)
-        .await;
+async fn doctor_reports_collection_writes_refused_while_the_server_checks_its_store() {
+    let held = "collection preconditions have not been checked; refusing this write";
+    let report = doctor_report_for_write_probe(ResponseTemplate::new(503).set_body_json(
+        serde_json::json!({
+            "type": "about:blank",
+            "title": "Service Unavailable",
+            "status": 503,
+            "detail": held,
+            "error": held,
+            "message": held
+        }),
+    ))
+    .await;
+    assert!(report.contains("collection writes: refused"), "{report}");
+    assert!(report.contains("503"), "{report}");
+    assert!(
+        report.contains("mutate tools: refused (server refused collection writes)"),
+        "{report}"
+    );
+    assert!(!report.contains("collection writes: allowed"), "{report}");
+}
 
-    let report = test_server(&mock.uri()).doctor_report().await;
+#[tokio::test]
+async fn doctor_reports_collection_writes_refused_when_the_server_cannot_reach_its_store() {
+    let unchecked = "collection preconditions could not be checked, refusing this write";
+    for status in [400u16, 503] {
+        let report = doctor_report_for_write_probe(ResponseTemplate::new(status).set_body_json(
+            serde_json::json!({
+                "type": "about:blank",
+                "status": status,
+                "detail": unchecked
+            }),
+        ))
+        .await;
+        assert!(report.contains("collection writes: refused"), "{report}");
+        assert!(report.contains(&status.to_string()), "{report}");
+        assert!(!report.contains("collection writes: allowed"), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn doctor_reports_collection_writes_allowed_only_after_a_write_probe() {
+    let report = doctor_report_for_write_probe(absent_collection()).await;
     assert!(report.contains("collection writes: allowed"), "{report}");
     assert!(report.contains("mutate tools: allowed"), "{report}");
     assert!(!report.contains("refused"), "{report}");
 }
 
-async fn mount_doctor_reads(mock: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/api/health"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": "ok",
-            "version": "0.1.1"
-        })))
-        .mount(mock)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/me"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "username": "ada",
-            "plan": "Operator"
-        })))
-        .mount(mock)
-        .await;
-}
-
-fn ids_for(requests: &[wiremock::Request], verb: &str, suffix: &str) -> Vec<String> {
-    requests
-        .iter()
-        .filter(|request| request.method.as_str() == verb)
-        .filter_map(|request| {
-            let rest = request.url.path().strip_prefix("/api/v1/collections/")?;
-            if suffix.is_empty() {
-                (!rest.contains('/')).then(|| rest.to_string())
-            } else {
-                rest.strip_suffix(suffix).map(str::to_string)
-            }
-        })
-        .collect()
-}
-
-fn assert_probe_was_deleted(requests: &[wiremock::Request]) {
-    let imports = ids_for(requests, "POST", "/import");
-    let deletes = ids_for(requests, "DELETE", "");
-    assert_eq!(imports.len(), 1, "import count {}", imports.len());
-    assert_eq!(deletes, imports, "probe collection was not deleted");
-    assert!(
-        imports[0].starts_with("ookcite-doctor-"),
-        "probe id {}",
-        imports[0]
-    );
-    assert_ne!(imports[0], "doctor-write-probe");
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request.url.path().contains("doctor-write-probe")),
-        "fixed probe collection was used"
-    );
+#[tokio::test]
+async fn doctor_reads_a_missing_collection_that_the_server_names() {
+    for body in [
+        "Collection not found",
+        "Collection not found: cite/ada/ookcite-doctor-0.json",
+        r#"{"error":"Collection not found"}"#,
+    ] {
+        let report =
+            doctor_report_for_write_probe(ResponseTemplate::new(404).set_body_string(body)).await;
+        assert!(
+            report.contains("collection writes: allowed"),
+            "{body}: {report}"
+        );
+        assert!(report.contains("mutate tools: allowed"), "{body}: {report}");
+    }
 }
 
 #[tokio::test]
-async fn doctor_probe_deletes_the_collection_after_a_successful_write() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
-    mount_doctor_reads(&mock).await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+/import$"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"added": 1})))
-        .expect(1)
-        .mount(&mock)
-        .await;
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&mock)
-        .await;
-
-    let report = test_server(&mock.uri()).doctor_report().await;
-    assert!(
-        report.contains("collection writes: allowed"),
-        "missing allowed"
-    );
-    assert!(report.contains("201"), "missing status");
-    assert!(
-        !report.contains("cleanup failed"),
-        "cleanup reported failed"
-    );
-    let requests = mock.received_requests().await.expect("recorded");
-    assert_probe_was_deleted(&requests);
+async fn doctor_does_not_take_a_404_of_another_origin_for_the_answer_of_the_api() {
+    for body in [
+        "",
+        "not found",
+        "404 page not found",
+        "<html><body><h1>404 Not Found</h1></body></html>",
+        r#"{"detail":"no route for this path"}"#,
+    ] {
+        let report =
+            doctor_report_for_write_probe(ResponseTemplate::new(404).set_body_string(body)).await;
+        assert!(
+            report.contains("collection writes: unchecked"),
+            "{body}: {report}"
+        );
+        assert!(report.contains("404"), "{body}: {report}");
+        assert!(
+            !report.contains("collection writes: allowed"),
+            "{body}: {report}"
+        );
+        assert!(report.contains("mutate tools: allowed"), "{body}: {report}");
+    }
 }
 
 #[tokio::test]
-async fn doctor_probe_deletes_the_collection_after_a_failed_write() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
-    mount_doctor_reads(&mock).await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+/import$"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("store unavailable"))
-        .expect(1)
-        .mount(&mock)
-        .await;
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&mock)
-        .await;
-
-    let report = test_server(&mock.uri()).doctor_report().await;
-    assert!(
-        report.contains("collection writes: unchecked"),
-        "missing unchecked"
-    );
-    assert!(report.contains("500"), "missing status");
-    assert!(
-        !report.contains("cleanup failed"),
-        "cleanup reported failed"
-    );
-    let requests = mock.received_requests().await.expect("recorded");
-    assert_probe_was_deleted(&requests);
+async fn doctor_reports_a_fault_of_the_server_as_unchecked() {
+    let report = doctor_report_for_write_probe(
+        ResponseTemplate::new(500).set_body_string("store unavailable"),
+    )
+    .await;
+    assert!(report.contains("collection writes: unchecked"), "{report}");
+    assert!(report.contains("500"), "{report}");
+    assert!(report.contains("store unavailable"), "{report}");
+    assert!(!report.contains("cleanup"), "{report}");
 }
 
 #[tokio::test]
-async fn doctor_probe_deletes_the_collection_after_a_mid_probe_error() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
-    mount_doctor_reads(&mock).await;
+async fn doctor_reports_an_answer_that_is_not_text_without_its_bytes() {
     let mut body = b"Bearer ookc_midprobeleak ".to_vec();
     body.push(0xff);
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+/import$"))
-        .respond_with(ResponseTemplate::new(201).set_body_bytes(body))
-        .expect(1)
-        .mount(&mock)
-        .await;
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&mock)
-        .await;
-
-    let report = test_server(&mock.uri()).doctor_report().await;
-    assert!(report.contains("not utf-8"), "missing mid-probe error");
-    assert!(
-        !report.contains("ookc_midprobeleak"),
-        "mid-probe body leaked"
-    );
-    assert!(
-        !report.contains("cleanup failed"),
-        "cleanup reported failed"
-    );
-    let requests = mock.received_requests().await.expect("recorded");
-    assert_probe_was_deleted(&requests);
+    let report =
+        doctor_report_for_write_probe(ResponseTemplate::new(404).set_body_bytes(body)).await;
+    assert!(report.contains("collection writes: unchecked"), "{report}");
+    assert!(report.contains("not utf-8"), "{report}");
+    assert!(!report.contains("ookc_midprobeleak"), "{report}");
 }
 
 #[tokio::test]
 async fn doctor_probe_redacts_secrets_in_the_response_summary() {
-    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
-    let mock = MockServer::start().await;
-    mount_doctor_reads(&mock).await;
     let hex = "0123456789abcdef".repeat(2);
     let b64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
     let bearer = "ookc_supersecretvalue";
@@ -1622,20 +1587,8 @@ async fn doctor_probe_redacts_secrets_in_the_response_summary() {
     let body = format!(
         "{refusal} {hex} Bearer {bearer} http://alice:{userinfo}@127.0.0.1/x?api_key={bearer} {b64}"
     );
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+/import$"))
-        .respond_with(ResponseTemplate::new(400).set_body_string(body))
-        .expect(1)
-        .mount(&mock)
-        .await;
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&mock)
-        .await;
-
-    let report = test_server(&mock.uri()).doctor_report().await;
+    let report =
+        doctor_report_for_write_probe(ResponseTemplate::new(400).set_body_string(body)).await;
     assert!(
         report.contains("collection writes: refused"),
         "missing refused"
@@ -1651,37 +1604,31 @@ async fn doctor_probe_redacts_secrets_in_the_response_summary() {
     assert!(!report.contains("api_key"), "query key leaked");
     assert!(!report.contains(b64), "base64 leaked");
     assert!(!report.contains("alice:"), "userinfo leaked");
-    let requests = mock.received_requests().await.expect("recorded");
-    assert_probe_was_deleted(&requests);
 }
 
 #[tokio::test]
-async fn doctor_probe_reports_a_failed_cleanup() {
+async fn doctor_asks_with_fresh_ids_every_time() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_doctor_probe");
     let mock = MockServer::start().await;
     mount_doctor_reads(&mock).await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+/import$"))
-        .respond_with(ResponseTemplate::new(201).set_body_string("{\"added\":1}"))
-        .expect(1)
-        .mount(&mock)
-        .await;
     Mock::given(method("DELETE"))
-        .and(path_regex(r"^/api/v1/collections/[^/]+$"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("Bearer ookc_cleanupsecret"))
-        .expect(1)
+        .and(path_regex(WRITE_PROBE_PATH))
+        .respond_with(absent_collection())
+        .expect(2)
         .mount(&mock)
         .await;
 
-    let report = test_server(&mock.uri()).doctor_report().await;
-    assert!(report.contains("cleanup failed"), "missing cleanup failure");
-    assert!(report.contains("500"), "missing cleanup status");
-    assert!(
-        !report.contains("ookc_cleanupsecret"),
-        "cleanup body leaked"
-    );
+    let server = test_server(&mock.uri());
+    server.doctor_report().await;
+    server.doctor_report().await;
     let requests = mock.received_requests().await.expect("recorded");
-    assert_probe_was_deleted(&requests);
+    let asked: Vec<&str> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "DELETE")
+        .map(|request| request.url.path())
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_ne!(asked[0], asked[1]);
 }
 
 #[tokio::test]
@@ -8968,7 +8915,7 @@ async fn import_then_export_keeps_the_source_bibliography() {
     assert!(exported.contains("@misc{ieee754,"), "{exported}");
     assert!(exported.contains("@software{chemfiles2023,"), "{exported}");
     assert!(exported.contains("De Souza, Roger A."), "{exported}");
-    assert!(exported.contains("Le Bris, Claude"), "{exported}");
+    assert!(exported.contains("Le Roux, Nicolas"), "{exported}");
     assert!(exported.contains("S{\\o}rensen, M. R."), "{exported}");
     assert!(exported.contains("pages = {23-32}"), "{exported}");
     assert!(exported.contains("pages = {134106}"), "{exported}");

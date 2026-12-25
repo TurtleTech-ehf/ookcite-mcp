@@ -344,15 +344,15 @@ mod tests {
     #[test]
     fn capitalised_de_and_le_stay_in_the_last_name() {
         round_trip("De Souza, Roger A.");
-        round_trip("Le Bris, Claude");
+        round_trip("Le Roux, Nicolas");
         let parsed = parse_list("De Souza, Roger A.");
         assert_eq!(parsed[0].von, "");
         assert_eq!(parsed[0].last, "De Souza");
         assert_eq!(parsed[0].first, "Roger A.");
         assert_ne!(format_list(&parsed), "Souza, Roger A. De");
-        let bris = parse_list("Le Bris, Claude");
-        assert_eq!(bris[0].last, "Le Bris");
-        assert_ne!(format_list(&bris), "Bris, Claude Le");
+        let roux = parse_list("Le Roux, Nicolas");
+        assert_eq!(roux[0].last, "Le Roux");
+        assert_ne!(format_list(&roux), "Roux, Nicolas Le");
     }
 
     #[test]

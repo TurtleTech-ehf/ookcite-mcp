@@ -7,25 +7,57 @@ const PROBE_SUMMARY_CHARS: usize = 120;
 const KNOWN_WRITE_REFUSAL: &str =
     "collection preconditions cannot be used; refusing collection writes";
 
-pub(super) fn response_refuses_collection_writes(status: reqwest::StatusCode, body: &str) -> bool {
+/// The server refuses a write for its own state: its preconditions cannot be
+/// used, its check of them has not ended, or the check could not reach the
+/// store. It says so with either status.
+fn response_refuses_collection_writes(status: reqwest::StatusCode, body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    (status.as_u16() == 400
-        && (lower.contains("collection preconditions cannot be used")
-            || lower.contains("refusing collection writes")))
-        || (status.as_u16() == 503 && lower.contains("have not been checked"))
+    matches!(status.as_u16(), 400 | 503)
+        && [
+            "collection preconditions cannot be used",
+            "refusing collection writes",
+            "have not been checked",
+            "collection preconditions could not be checked",
+        ]
+        .iter()
+        .any(|sentence| lower.contains(sentence))
 }
 
-pub(super) fn classify_write_probe(status: reqwest::StatusCode, body: &str) -> (String, bool) {
-    let lower = body.to_ascii_lowercase();
+/// The answer of the API for a collection that the caller does not have: a
+/// problem document that says `not found`, or a text that names the
+/// collection as missing. A gateway, or a server without the route, answers
+/// 404 with another body, and that says nothing about the collections.
+fn reports_absent_collection(status: reqwest::StatusCode, body: &str) -> bool {
+    if status.as_u16() != 404 {
+        return false;
+    }
+    let names_the_collection = |text: &str| {
+        text.trim()
+            .to_ascii_lowercase()
+            .starts_with("collection not found")
+    };
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(problem) => ["detail", "error", "message"].iter().any(|field| {
+            problem[*field].as_str().is_some_and(|text| {
+                text.eq_ignore_ascii_case("not found") || names_the_collection(text)
+            })
+        }),
+        Err(_) => names_the_collection(body),
+    }
+}
+
+/// What the removal of an entry from a collection that is not there tells
+/// about writes. The server asks its write lock before it looks for the
+/// collection, so a report of the missing collection means that the lock let
+/// the request pass.
+pub(super) fn classify_write_probe(status: reqwest::StatusCode, body: &str) -> String {
     let summary = redact_probe_summary(body);
     if response_refuses_collection_writes(status, body) {
-        (probe_status_line("refused", status, &summary), false)
-    } else if status.as_u16() == 404 && lower.contains("collection not found") {
-        (probe_status_line("allowed", status, ""), false)
-    } else if status.is_success() {
-        (probe_status_line("allowed", status, &summary), true)
+        probe_status_line("refused", status, &summary)
+    } else if reports_absent_collection(status, body) {
+        probe_status_line("allowed", status, "")
     } else {
-        (probe_status_line("unchecked", status, &summary), true)
+        probe_status_line("unchecked", status, &summary)
     }
 }
 
@@ -232,13 +264,12 @@ fn is_token_run_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '-' | '_' | '=')
 }
 
-pub(super) struct ProbeAttempt {
-    pub(super) report: String,
-    pub(super) may_have_stored: bool,
-}
-
 pub(super) fn probe_collection_id() -> String {
     format!("ookcite-doctor-{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(super) fn probe_entry_id() -> String {
+    format!("ookcite-doctor-entry-{}", uuid::Uuid::new_v4().simple())
 }
 
 const PROBE_BODY_CAP: usize = 4096;

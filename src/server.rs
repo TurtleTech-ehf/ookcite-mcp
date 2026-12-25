@@ -61,8 +61,8 @@ mod probes;
 mod providers_io;
 
 use probes::{
-    classify_write_probe, probe_collection_id, read_probe_body, redact_probe_summary,
-    response_refuses_collection_writes, ProbeAttempt,
+    classify_write_probe, probe_collection_id, probe_entry_id, read_probe_body,
+    redact_probe_summary,
 };
 use providers_io::{
     corpus_response_is_a_miss, handle_verdict, member_failure_is_degraded, provider_client,
@@ -1185,96 +1185,38 @@ impl Server {
         out.join("\n")
     }
 
-    /// Import into a fresh collection id. A missing id is checked inside the
-    /// write lock and then rejected, so a 404 stores nothing. The id is not
-    /// `doctor-write-probe`: a fixed id is a real collection once someone
-    /// creates it, and the next doctor run would import into it. The id is
-    /// deleted on every return, including a transport error after the server
-    /// may have committed the import. A failed delete is part of the report.
+    /// Ask the API to remove an entry from a collection, both under fresh
+    /// ids. The server asks its write lock first and then finds no such
+    /// collection, so the answer tells whether writes pass, and nothing is
+    /// stored or changed. An import into a missing id cannot tell: the server
+    /// reports the collection absent before it asks the lock. The ids are not
+    /// fixed: a fixed id is a real collection once someone creates it, and
+    /// the doctor would then remove an entry of it.
     async fn probe_collection_writes(&self) -> String {
-        let id = probe_collection_id();
-        let attempt = self.import_write_probe(&id).await;
-        match self
-            .delete_probe_collection(&id, attempt.may_have_stored)
-            .await
-        {
-            Ok(()) => attempt.report,
-            Err(reason) => format!("{} cleanup failed: {reason}", attempt.report),
-        }
-    }
-
-    async fn import_write_probe(&self, id: &str) -> ProbeAttempt {
-        let probe = "@misc{doctorwriteprobe,\n  title = {write probe}\n}\n";
-        let part = match reqwest::multipart::Part::text(probe)
-            .file_name("import.bib")
-            .mime_str("text/plain")
-        {
-            Ok(part) => part,
-            Err(error) => {
-                return ProbeAttempt {
-                    report: format!(
-                        "collection writes: unchecked ({})",
-                        redact_probe_summary(&policy::scrub_error(&error))
-                    ),
-                    may_have_stored: false,
-                };
-            }
-        };
-        let form = reqwest::multipart::Form::new().part("file", part);
+        let collection = probe_collection_id();
+        let entry = probe_entry_id();
         let response = self
-            .request(endpoints::COLLECTION_IMPORT, &[("id", id)])
-            .multipart(form)
+            .request(
+                endpoints::COLLECTION_ENTRY_REMOVE,
+                &[("id", &collection), ("eid", &entry)],
+            )
             .send()
             .await;
         match response {
-            Err(error) => ProbeAttempt {
-                report: format!(
-                    "collection writes: unchecked ({})",
-                    redact_probe_summary(&policy::scrub_error(&error))
-                ),
-                may_have_stored: true,
-            },
-            Ok(resp) => {
-                let status = resp.status();
-                match read_probe_body(resp).await {
-                    Ok(body) => {
-                        let (report, may_have_stored) = classify_write_probe(status, &body);
-                        ProbeAttempt {
-                            report,
-                            may_have_stored,
-                        }
-                    }
-                    Err(()) => ProbeAttempt {
-                        report: format!(
-                            "collection writes: unchecked ({status} response body was not utf-8)"
-                        ),
-                        may_have_stored: status.is_success() || status.is_server_error(),
-                    },
+            Err(error) => format!(
+                "collection writes: unchecked ({})",
+                redact_probe_summary(&policy::scrub_error(&error))
+            ),
+            Ok(response) => {
+                let status = response.status();
+                match read_probe_body(response).await {
+                    Ok(body) => classify_write_probe(status, &body),
+                    Err(()) => format!(
+                        "collection writes: unchecked ({status} response body was not utf-8)"
+                    ),
                 }
             }
         }
-    }
-
-    async fn delete_probe_collection(&self, id: &str, may_have_stored: bool) -> Result<(), String> {
-        let response = match self
-            .request(endpoints::COLLECTION_DELETE, &[("id", id)])
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(redact_probe_summary(&policy::scrub_error(&error)));
-            }
-        };
-        let status = response.status();
-        if status.is_success() || status.as_u16() == 404 {
-            return Ok(());
-        }
-        let body = read_probe_body(response).await.unwrap_or_default();
-        if !may_have_stored && response_refuses_collection_writes(status, &body) {
-            return Ok(());
-        }
-        Err(format!("{status} {}", redact_probe_summary(&body)))
     }
 
     /// Build a request to a registered endpoint, substituting any path
