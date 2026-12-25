@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.9.2](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.1..v0.9.2) - 2026-12-25
+- The API answers a key that has ended or was withdrawn with the quota of an anonymous caller, 20 lookups a day, and no error. The server now names such a key: `doctor`, `usage` and `health_check` say that it is not accepted, batches and audits stop before the first lookup, and every other answer carries a line about it. `doctor` called such a key "ok".
+- Make a new key at https://ookcite.turtletech.us and run `ookcite-mcp setup --key YOUR_KEY`, or unset the key to go on without an account.
+
+#### Bugfixes
+- (**credentials**) say when the API does not accept the key - (0a9c680) - Rohit Goswami
+#### Continuous Integration
+- build for both Mac targets on one runner - (f4dbf06) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (766f3bb) - Rohit Goswami
+- (**release**) merge v0.9.1 back into develop - (1c38550) - Rohit Goswami
+
+- - -
 ## [v0.9.1](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.0..v0.9.1) - 2026-12-24
 - A client that finds no value for `${OOKCITE_API_KEY}` hands over that text itself. The server stops and names the missing key. It took the text for a key, and the API answered as for a wrong or a missing one.
 - The shipped configuration names an empty default for the key, with which the server starts without one.
