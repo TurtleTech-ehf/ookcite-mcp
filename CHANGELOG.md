@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.9.3](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.2..v0.9.3) - 2026-12-25
+- `doctor` said "collection writes: unchecked" for every working key: the API answered its question before it looked at the write lock. It now asks the API to remove an entry from a collection that does not exist. That request reaches the lock, changes nothing, and the report says `allowed`, `refused` with the reason of the API, or `unchecked`.
+- `doctor` no longer imports a file and deletes a collection to find out.
+
+#### Bugfixes
+- (**doctor**) ask about writes with a request that reaches the write lock - (5173f60) - Rohit Goswami
+#### Tests
+- (**bib**) name another author with a capital particle - (6ed618b) - Rohit Goswami
+#### Maintenance
+- (**release**) merge develop into main - (af57b53) - Rohit Goswami
+- (**release**) merge v0.9.2 back into develop - (11c112e) - Rohit Goswami
+
+- - -
 ## [v0.9.2](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.1..v0.9.2) - 2026-12-25
 - The API answers a key that has ended or was withdrawn with the quota of an anonymous caller, 20 lookups a day, and no error. The server now names such a key: `doctor`, `usage` and `health_check` say that it is not accepted, batches and audits stop before the first lookup, and every other answer carries a line about it. `doctor` called such a key "ok".
 - Make a new key at https://ookcite.turtletech.us and run `ookcite-mcp setup --key YOUR_KEY`, or unset the key to go on without an account.
