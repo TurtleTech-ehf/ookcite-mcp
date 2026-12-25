@@ -85,16 +85,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
+          # One runner builds for both. GitHub has few of them, and a run can
+          # lose one.
+          - targets: x86_64-apple-darwin,aarch64-apple-darwin
             os: macos-26-intel
-          - target: aarch64-apple-darwin
-            os: macos-26-intel
-          - target: x86_64-pc-windows-msvc
+          - targets: x86_64-pc-windows-msvc
             os: windows-latest
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -102,7 +103,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Install D-Bus headers (Linux)
         if: runner.os == 'Linux'
@@ -111,4 +112,9 @@ jobs:
           sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Build
-        run: cargo build --locked --target ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          IFS=, read -ra targets <<< "$TARGETS"
+          cargo build --locked "${targets[@]/#/--target=}"
