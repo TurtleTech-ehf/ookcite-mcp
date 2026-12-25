@@ -8915,7 +8915,7 @@ async fn import_then_export_keeps_the_source_bibliography() {
     assert!(exported.contains("@misc{ieee754,"), "{exported}");
     assert!(exported.contains("@software{chemfiles2023,"), "{exported}");
     assert!(exported.contains("De Souza, Roger A."), "{exported}");
-    assert!(exported.contains("Le Bris, Claude"), "{exported}");
+    assert!(exported.contains("Le Roux, Nicolas"), "{exported}");
     assert!(exported.contains("S{\\o}rensen, M. R."), "{exported}");
     assert!(exported.contains("pages = {23-32}"), "{exported}");
     assert!(exported.contains("pages = {134106}"), "{exported}");
