@@ -186,6 +186,10 @@ over that text. The server then stops and says so. If a shared configuration
 should also work without a key, and the client supports defaults, write
 `${OOKCITE_API_KEY:-}`.
 
+The API answers a key that it does not know, because it has ended or was
+withdrawn, as it answers no key. The server then says so with every answer,
+`doctor` and `usage` name it too, and batches and audits make no lookup.
+
 Credential retrieval obeys three constraints:
 
 - Retrieval receives closed standard input, so it cannot consume MCP JSON-RPC.

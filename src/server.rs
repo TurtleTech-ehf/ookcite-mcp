@@ -2,8 +2,8 @@
 
 use crate::batch_limits::{
     batch_add_shortfall_line, collect_dois_from_collection_body, format_member_valid_line,
-    format_member_valid_lines, format_usage_report, plan_metered_batch, read_only_concurrency,
-    BatchLookupItem, DoiResponseCache, MeQuota,
+    format_member_valid_lines, format_usage_report, is_anonymous_answer, plan_metered_batch,
+    read_only_concurrency, BatchLookupItem, DoiResponseCache, MeQuota,
 };
 use crate::bib_audit::{audit_quota_refusal, parse_bibtex, render_audit, AuditQuota, DoiOutcome};
 use crate::bib_export::{self, BibOptions};
@@ -16,9 +16,9 @@ use crate::collection_entries::{
     normalize_doi_token, resolve_entry_id_in_collection,
 };
 use crate::constants::{
-    api_base_url, build_api_client, rate_limit_hint, setup_help_block, ANON_BATCH_SOFT_CAP,
-    ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MIN_CONFIDENT_REVERSE_LOOKUP_SCORE,
-    MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
+    api_base_url, build_api_client, rate_limit_hint, refused_key_notice, setup_help_block,
+    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS,
+    MIN_CONFIDENT_REVERSE_LOOKUP_SCORE, MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
 use crate::entry_type::{wire_entries, wire_entry};
 use crate::http_error::{
@@ -53,8 +53,8 @@ use rmcp::{
 };
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 mod discovery;
 mod probes;
@@ -79,6 +79,9 @@ fn shared_doi_cache() -> &'static DoiResponseCache {
 
 /// Largest 2xx OokCite API JSON response body read into memory (16 MiB).
 const API_JSON_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// How long a tool call waits for the API to say whose key it was sent.
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Read and deserialize a 2xx OokCite API JSON response up to `max_bytes`.
 ///
@@ -226,6 +229,9 @@ pub struct Server {
     /// Whether this process serves many accounts over HTTP, decided once by
     /// the entry point. Off unless set.
     shared_http: bool,
+    /// Whether the API takes the key of this process for no key at all.
+    /// Empty until an answer of the API has said so.
+    process_key_refused: Arc<tokio::sync::OnceCell<bool>>,
 }
 
 #[tool_router]
@@ -248,6 +254,7 @@ impl Server {
             providers,
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
+            process_key_refused: Arc::default(),
         })
     }
 
@@ -287,6 +294,24 @@ impl Server {
             None if self.shared_http => inbound_auth::with_http_bearer(None, call).await,
             None => call.await,
         }
+    }
+
+    /// Whether the API takes the key of this process for no key at all.
+    ///
+    /// Its answers to an unknown key are those to an anonymous caller, so a
+    /// lookup alone does not show it. One answer decides for the life of the
+    /// process. Without an answer the next call asks again.
+    async fn process_key_is_refused(&self) -> bool {
+        if inbound_auth::process_api_key().is_none() {
+            return false;
+        }
+        let answer = self.process_key_refused.get_or_try_init(|| async {
+            match tokio::time::timeout(KEY_CHECK_TIMEOUT, self.fetch_me_quota()).await {
+                Ok(Some(quota)) => Ok(quota.anonymous),
+                Ok(None) | Err(_) => Err(()),
+            }
+        });
+        answer.await.copied().unwrap_or(false)
     }
 
     async fn fetch_me_quota(&self) -> Option<MeQuota> {
@@ -1098,11 +1123,17 @@ impl Server {
             }
         }
 
+        let mut key_refused = false;
         if inbound_auth::has_api_key() {
             match self.send_read(|| self.request(endpoints::ME, &[])).await {
                 Ok(resp) if resp.status().is_success() => {
                     match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
                     {
+                        Ok(data) if is_anonymous_answer(&data) => {
+                            key_refused = true;
+                            out.push(format!("Auth /me: key refused. {}", refused_key_notice()));
+                            out.push(setup_help_block());
+                        }
                         Ok(data) => {
                             let plan = data["plan"].as_str().unwrap_or("?");
                             let user = data["username"].as_str().unwrap_or("?");
@@ -1132,7 +1163,11 @@ impl Server {
         }
 
         if inbound_auth::has_api_key() && policy::mutate_allowed() {
-            let probe = self.probe_collection_writes().await;
+            let probe = if key_refused {
+                "collection writes: refused (the API does not accept the key)".to_string()
+            } else {
+                self.probe_collection_writes().await
+            };
             if probe.starts_with("collection writes: refused") {
                 if let Some(line) = out
                     .iter_mut()
@@ -2027,27 +2062,29 @@ impl Server {
 
     /// Confirm a presented key with `/me` before any provider call.
     ///
-    /// No key is the anonymous path. A 401 or 403 closes the audit. A
-    /// successful `/me` that omits `lookups_remaining` leaves the quota
-    /// unconfirmed, so the anonymous cap still applies. Any other failure
-    /// refuses the audit before doi.org is called.
+    /// No key is the anonymous path. A 401 or 403 closes the audit, and so
+    /// does the answer for an anonymous caller, which the API gives to a key
+    /// it does not know. A successful `/me` that omits `lookups_remaining`
+    /// leaves the quota unconfirmed, so the anonymous cap still applies. Any
+    /// other failure refuses the audit before doi.org is called.
     async fn audit_access(&self) -> AuditAccess {
         if !inbound_auth::has_api_key() {
             return AuditAccess::anonymous();
         }
+        let denied = || AuditAccess {
+            rejected: Some(
+                "ACCESS DENIED: the API key was rejected, so this audit did not call doi.org."
+                    .into(),
+            ),
+            ..AuditAccess::unchecked()
+        };
         let resp = match self.send_read(|| self.request(endpoints::ME, &[])).await {
             Ok(resp) => resp,
             Err(_) => return AuditAccess::unchecked(),
         };
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            return AuditAccess {
-                rejected: Some(
-                    "ACCESS DENIED: the API key was rejected, so this audit did not call doi.org."
-                        .into(),
-                ),
-                ..AuditAccess::unchecked()
-            };
+            return denied();
         }
         if !resp.status().is_success() {
             return AuditAccess::unchecked();
@@ -2057,6 +2094,9 @@ impl Server {
             return AuditAccess::unchecked();
         };
         let quota = MeQuota::from_json(&body);
+        if quota.anonymous {
+            return denied();
+        }
         AuditAccess {
             has_key: true,
             remaining: quota.lookups_remaining,
@@ -3248,7 +3288,12 @@ impl Server {
                         Ok(collections) if collections.status().is_success() => {
                             out.push_str("\nCollections: reachable");
                         }
-                        Ok(collections) if collections.status().as_u16() == 401 => {}
+                        Ok(collections) if collections.status().as_u16() == 401 => {
+                            out.push_str(&format!(
+                                "\nCollections: closed. {}",
+                                refused_key_notice()
+                            ));
+                        }
                         Ok(collections) => {
                             let status = collections.status();
                             out.push_str(&format!("\nCollections: HTTP {status}"));
@@ -4228,7 +4273,12 @@ impl Server {
                         Ok(data) => data,
                         Err(error) => return format!("Failed to read usage: {error}"),
                     };
-                format_usage_report(&data)
+                let mut report = format_usage_report(&data);
+                if inbound_auth::has_api_key() && is_anonymous_answer(&data) {
+                    report.push('\n');
+                    report.push_str(&refused_key_notice());
+                }
+                report
             }
             Ok(r) => failure_text(r, "Failed to read usage").await,
             Err(e) => format!("Failed to read usage: {}", policy::scrub_error(&e)),
@@ -6062,6 +6112,15 @@ pub(crate) fn finish_tool_result(result: &mut CallToolResult) {
     promote_upstream_failure(result);
 }
 
+/// Say in an answer that the key was not accepted, unless the tool itself
+/// says so.
+fn add_refused_key_notice(result: &mut CallToolResult) {
+    let notice = refused_key_notice();
+    if !tool_result_text(result).contains(&notice) {
+        result.content.push(ContentBlock::text(notice));
+    }
+}
+
 /// The answer to a call whose tool panicked. Every call runs in a task of
 /// its own, so a panic ends that task and nothing else: the server stays up
 /// and the client waits for a result nobody is going to send.
@@ -6094,15 +6153,23 @@ impl ServerHandler for Server {
             .get::<http::request::Parts>()
             .map(|parts| inbound_auth::inbound_api_key(&parts.headers));
         let tool = request.name.clone();
+        let sends_process_key = http_key.is_none()
+            && !self.shared_http
+            && !crate::ridley_library::is_ridley_tool(&tool);
         let tcc = ToolCallContext::new(self, request, context);
-        let called = answer_a_panic(
-            &tool,
-            self.in_credential_scope(http_key, self.tool_router.call(tcc)),
-        )
-        .await;
+        let (called, key_refused) = tokio::join!(
+            answer_a_panic(
+                &tool,
+                self.in_credential_scope(http_key, self.tool_router.call(tcc)),
+            ),
+            async { sends_process_key && self.process_key_is_refused().await },
+        );
         called.map(|response| match response {
             CallToolResponse::Complete(mut result) => {
                 finish_tool_result(&mut result);
+                if key_refused {
+                    add_refused_key_notice(&mut result);
+                }
                 CallToolResponse::Complete(result)
             }
             other => other,
@@ -6187,6 +6254,7 @@ impl Server {
             providers: Some(crate::providers::ProviderBases::shared(base)),
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
+            process_key_refused: Arc::default(),
         })
     }
 }
@@ -6214,6 +6282,7 @@ impl Server {
             providers: None,
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
+            process_key_refused: Arc::default(),
         }
     }
 

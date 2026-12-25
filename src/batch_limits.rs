@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::collection_entries::{entry_doi, looks_like_doi_token, normalize_doi_token};
 use crate::constants::{
-    is_unlimited_limit, ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, DOI_CACHE_TTL_SECS,
-    FREE_DAILY_LOOKUPS, READ_ONLY_BATCH_CONCURRENCY,
+    is_unlimited_limit, refused_key_notice, ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS,
+    DOI_CACHE_TTL_SECS, FREE_DAILY_LOOKUPS, READ_ONLY_BATCH_CONCURRENCY,
 };
 
 /// Snapshot from `GET /api/v1/me` (subset used for preflight).
@@ -19,6 +19,9 @@ pub struct MeQuota {
     pub plan: String,
     pub lookups_remaining: Option<u32>,
     pub lookups_limit: Option<u32>,
+    /// The answer says that it is for nobody. For a request that carried a
+    /// key, the API did not accept that key.
+    pub anonymous: bool,
 }
 
 impl MeQuota {
@@ -27,6 +30,7 @@ impl MeQuota {
             plan: v["plan"].as_str().unwrap_or("?").to_string(),
             lookups_remaining: quota_count(&v["lookups_remaining"]),
             lookups_limit: quota_count(&v["lookups_limit"]),
+            anonymous: is_anonymous_answer(v),
         }
     }
 
@@ -34,6 +38,12 @@ impl MeQuota {
     pub fn is_unlimited(&self) -> bool {
         self.lookups_limit.is_some_and(is_unlimited_limit)
     }
+}
+
+/// Whether an answer of `/me` or `/me/usage` says that it is for nobody. An
+/// answer that does not name `authenticated` says nothing about it.
+pub fn is_anonymous_answer(v: &serde_json::Value) -> bool {
+    v["authenticated"] == false
 }
 
 /// A count from `/me`, clamped into `u32`: above the range is `u32::MAX`
@@ -198,6 +208,17 @@ pub fn plan_metered_batch(
             need_lookup,
             members,
             refuse_message: None,
+        };
+    }
+
+    if metered > 0 && quota.is_some_and(|q| q.anonymous) {
+        return BatchPreflight {
+            need_lookup: Vec::new(),
+            members,
+            refuse_message: Some(format!(
+                "REFUSED: no lookup was made for this batch of {metered}. {}",
+                refused_key_notice()
+            )),
         };
     }
 
@@ -615,6 +636,7 @@ mod tests {
             plan: "free".into(),
             lookups_remaining: Some(2),
             lookups_limit: Some(60),
+            ..Default::default()
         };
         let pf = plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&q), true);
         assert!(pf.refuse_message.is_some());
@@ -629,6 +651,7 @@ mod tests {
             plan: "academic".into(),
             lookups_remaining: Some(100),
             lookups_limit: Some(20_000),
+            ..Default::default()
         };
         let pf = plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&q), true);
         assert!(pf.refuse_message.is_none());
@@ -649,6 +672,7 @@ mod tests {
             plan: "free".into(),
             lookups_remaining: Some(1),
             lookups_limit: Some(60),
+            ..Default::default()
         };
         // 1 member + 1 need_lookup; remaining 1 → proceed
         let pf = plan_metered_batch(&items, &members, &titles, Some(&q), true);
@@ -660,6 +684,7 @@ mod tests {
             plan: "free".into(),
             lookups_remaining: Some(0),
             lookups_limit: Some(60),
+            ..Default::default()
         };
         let pf0 = plan_metered_batch(&items, &members, &titles, Some(&q0), true);
         assert!(pf0.refuse_message.is_some());
@@ -984,6 +1009,7 @@ mod unlimited_plan_tests {
                 plan: "operator".into(),
                 lookups_remaining: Some(remaining),
                 lookups_limit: Some(u32::MAX),
+                ..Default::default()
             };
             let plan =
                 plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&quota), true);
@@ -999,6 +1025,7 @@ mod unlimited_plan_tests {
             plan: "free".into(),
             lookups_remaining: Some(4),
             lookups_limit: Some(60),
+            ..Default::default()
         };
         let plan = plan_metered_batch(&items, &HashSet::new(), &HashMap::new(), Some(&quota), true);
         assert!(plan.refuse_message.unwrap().contains("only 4 remaining"));

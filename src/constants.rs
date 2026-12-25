@@ -129,6 +129,19 @@ pub fn quota_soft_hint(remaining: u32, limit: u32) -> Option<String> {
     }
 }
 
+/// What a caller hears when the API answers the presented key like no key.
+///
+/// The API sends status 200 for a key it does not know, and the answer of an
+/// anonymous caller. Without these words nothing says why the quota is small.
+pub fn refused_key_notice() -> String {
+    format!(
+        "The OokCite API does not accept the key it was sent, so lookups count against the \
+         anonymous limit of {ANON_DAILY_LOOKUPS} a day and collections stay closed. The key has \
+         ended, was withdrawn, or is incomplete. Make a new one at https://ookcite.turtletech.us \
+         and run `ookcite-mcp setup --key YOUR_KEY`, or unset the key to go on without an account."
+    )
+}
+
 /// Install and authentication guidance appended to client-facing errors.
 pub fn setup_help_block() -> String {
     format!(
