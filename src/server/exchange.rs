@@ -3,7 +3,7 @@
 use super::{endpoints, inbound_auth, policy, Server};
 use crate::bib_audit::{clean_doi, NoticeKind, PublisherNotice};
 use crate::constants::rate_limit_hint;
-use crate::http_error::{error_detail, one_line};
+use crate::http_error::{citation_label, error_detail, one_line, retry_after_header};
 use crate::named_record::{decide, TextMatch};
 use crate::resolve_helpers::{is_reverse_pressure_status, reverse_retry_delay};
 use ookcite_mcp::citation_capnp::{Intent, Match};
@@ -31,7 +31,7 @@ impl Use<'_> {
 
     fn error(self, status: u16, detail: &str) -> String {
         let scope = match self {
-            Self::Lookup(id) => format!(" {} ", one_line(id)),
+            Self::Lookup(id) => format!(" {} ", citation_label(id)),
             _ => String::new(),
         };
         let why = match status {
@@ -52,7 +52,12 @@ impl Use<'_> {
         } else {
             ""
         };
-        format!("{why}{scope}: HTTP {status}. {detail}{hint}{advice}")
+        if let Self::Read(label) = self {
+            if matches!(status, 400 | 404 | 409 | 413 | 415 | 422) {
+                return format!("{label} failed: {detail}");
+            }
+        }
+        format!("{why}{scope}: {detail}{hint}{advice}")
     }
 }
 
@@ -96,6 +101,7 @@ pub(super) fn notices(record: &Value) -> Option<Vec<PublisherNotice>> {
             Some("concern") => NoticeKind::Concern,
             Some("correction") => NoticeKind::Correction,
             Some("reinstatement") => continue,
+            Some("unknown") => continue,
             _ => return None,
         };
         let source = n["source"]
@@ -104,11 +110,12 @@ pub(super) fn notices(record: &Value) -> Option<Vec<PublisherNotice>> {
             .unwrap_or("ookcite-corpus");
         found.push(PublisherNotice {
             kind,
-            doi: n["id"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("doi:"))
-                .and_then(clean_doi),
-            date: None,
+            doi: n["doi"].as_str().and_then(clean_doi),
+            date: n["effective"]
+                .as_i64()
+                .filter(|&seconds| seconds > 0)
+                .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+                .map(|instant| instant.date_naive().to_string()),
             from_title: false,
             source: source.to_string(),
         });
@@ -190,10 +197,15 @@ impl Server {
                 .and_then(|s| s.split(';').next())
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case(MIME));
             let message = if binary {
-                Call::receive(response)
+                let status = response.status();
+                let wait = retry_after_header(response.headers())
+                    .map(|wait| format!(" (Retry-After: {wait})"))
+                    .unwrap_or_default();
+                let detail = Call::receive(response)
                     .await
                     .and_then(|b| call.refusal(&b))
-                    .unwrap_or_else(|_| format!("HTTP {code} (unreadable refusal)"))
+                    .unwrap_or_else(|_| "unreadable refusal".into());
+                format!("{status}: {detail}{wait}")
             } else {
                 error_detail(response).await
             };

@@ -379,7 +379,7 @@ pub(crate) fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-fn citation_label(raw: &str) -> String {
+pub(crate) fn citation_label(raw: &str) -> String {
     let shown: String = one_line(raw).chars().take(80).collect();
     if shown.is_empty() {
         "invalid".into()
@@ -388,7 +388,7 @@ fn citation_label(raw: &str) -> String {
     }
 }
 
-fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())

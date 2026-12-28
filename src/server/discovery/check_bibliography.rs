@@ -37,9 +37,8 @@ const TITLE_MATCH_THRESHOLD: f64 = 0.85;
 /// two entries duplicates on.
 const MIN_DUPLICATE_TITLE_CHARS: usize = 12;
 
-/// OokCite calls one title lookup makes: resolve, reverse, and the lookup of
-/// the DOI they find. The quota check counts all three.
-const TITLE_LOOKUP_COST: usize = 3;
+/// Reserve one resolution and one record check for a title with no DOI.
+const TITLE_LOOKUP_COST: usize = 2;
 
 /// Published versions read for one paste beyond those it lists itself.
 const MAX_PUBLISHED_READS: usize = 32;
@@ -1056,9 +1055,13 @@ impl Server {
             return Found::Missing("the title is too short to search with");
         }
         match self.match_text(&resolution_query(entry), false).await {
-            Ok(TextMatch::Named(answer) | TextMatch::Closest(answer)) => {
-                accept_title_match(entry, &answer)
-            }
+            Ok(TextMatch::Named(answer)) => accept_title_match(entry, &answer),
+            Ok(TextMatch::Closest(answer)) => match accept_title_match(entry, &answer) {
+                Found::FromTitle { doi, .. } => {
+                    Found::Rejected(format!("closest record doi:{doi} is not verified"))
+                }
+                other => other,
+            },
             Ok(TextMatch::Missing) => Found::Missing("no record matches the title"),
             Err(error) => Found::Failed(first_line(&error)),
         }
@@ -1246,11 +1249,12 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::test_peer::{self as peer, Action};
     use crate::server::tests::EnvGuard;
     use rmcp::model::{CallToolResult, ContentBlock};
     use rmcp::ServerHandler;
     use serde_json::json;
-    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn server(mock: &MockServer) -> Server {
@@ -1281,15 +1285,15 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .and(body_string_contains(doi))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        Mock::given(peer::is(Action::Doi))
+            .and(peer::has(doi))
+            .respond_with(peer::reply(json!({
                 "doi": doi,
                 "title": "A mock record"
             })))
             .mount(mock)
             .await;
+
         let crossref_response = match crossref {
             Some(message) => ResponseTemplate::new(200)
                 .set_body_json(json!({"status": "ok", "message": message})),
@@ -1420,20 +1424,21 @@ mod tests {
             None,
         )
         .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/resolve"))
-            .and(body_string_contains("Fast crystallisation"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"paper": {
-                "doi": "10.5555/found.2018",
-                "title": "Fast crystallisation of sheared colloidal suspensions",
-                "date": {"year": 2018},
-                "authors": [{"family": "Smith"}, {"family": "Jones"}]
-            }})))
+        Mock::given(peer::is(Action::Words))
+            .and(peer::has("Fast crystallisation"))
+            .respond_with(peer::reply(
+                json!({"verification":{"status":"verified"},"paper": {
+                    "doi": "10.5555/found.2018",
+                    "title": "Fast crystallisation of sheared colloidal suspensions",
+                    "date": {"year": 2018},
+                    "authors": [{"family": "Smith"}, {"family": "Jones"}]
+                }}),
+            ))
             .mount(mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/reverse"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+
+        Mock::given(peer::is(Action::Ranking))
+            .respond_with(peer::reply(json!([])))
             .mount(mock)
             .await;
     }
@@ -1896,20 +1901,20 @@ mod tests {
     async fn a_different_title_is_not_accepted_as_the_missing_doi() {
         let _key = EnvGuard::unset("OOKCITE_API_KEY");
         let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/resolve"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"paper": {
+        Mock::given(peer::is(Action::Words))
+            .respond_with(peer::reply(json!({"paper": {
                 "doi": "10.5555/other.1999",
                 "title": "Completely unrelated work on weather",
                 "date": {"year": 1999}
             }})))
             .mount(&mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/reverse"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+
+        Mock::given(peer::is(Action::Ranking))
+            .respond_with(peer::reply(json!([])))
             .mount(&mock)
             .await;
+
         let bib = "@article{x, title={Fast crystallisation of sheared colloidal suspensions}, year={2018}}";
 
         let text = server(&mock)
@@ -1956,8 +1961,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(&mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
+        Mock::given(peer::is(Action::Doi))
             .respond_with(
                 ResponseTemplate::new(429)
                     .insert_header("retry-after", "30")
@@ -1965,6 +1969,7 @@ mod tests {
             )
             .mount(&mock)
             .await;
+
         let bib = "@article{slow, title={Slow}, doi={10.5555/slow.1}}";
 
         let text = server(&mock)
@@ -1999,8 +2004,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(&mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
+        Mock::given(peer::is(Action::Doi))
             .respond_with(
                 ResponseTemplate::new(402)
                     .insert_header("retry-after", "86400")
@@ -2008,6 +2012,7 @@ mod tests {
             )
             .mount(&mock)
             .await;
+
         let bib = "@article{paid, title={Paid}, doi={10.5555/paid.1}}";
 
         let text = server(&mock)
@@ -2032,12 +2037,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"doi": doi, "title": "A mock record"})),
-            )
+        Mock::given(peer::is(Action::Doi))
+            .respond_with(peer::reply(json!({"doi": doi, "title": "A mock record"})))
             .mount(mock)
             .await;
     }
@@ -2514,8 +2515,7 @@ mod tests {
     async fn a_402_on_a_title_lookup_makes_the_result_an_error() {
         let _key = EnvGuard::unset("OOKCITE_API_KEY");
         let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/resolve"))
+        Mock::given(peer::is(Action::Words))
             .respond_with(
                 ResponseTemplate::new(402)
                     .insert_header("retry-after", "3600")
@@ -2523,11 +2523,12 @@ mod tests {
             )
             .mount(&mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/reverse"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+
+        Mock::given(peer::is(Action::Ranking))
+            .respond_with(peer::reply(json!([])))
             .mount(&mock)
             .await;
+
         let bib = "@article{t402, title={Fast crystallisation of sheared colloidal suspensions}}";
 
         let text = server(&mock)
@@ -2617,17 +2618,13 @@ mod tests {
     #[tokio::test]
     async fn a_provider_stop_on_a_title_lookup_keeps_its_status_and_retry_after() {
         let _key = EnvGuard::unset("OOKCITE_API_KEY");
-        // A plain title goes to /resolve. A title that compacts to a DOI goes
-        // to /lookup/doi, whose failure line is `<MARKER> <doi> : <status>`.
+        // Each query is a single resolution with an explicit intent.
         let titles = [
             (
-                "/api/v1/resolve",
+                Action::Words,
                 "Fast crystallisation of sheared colloidal suspensions",
             ),
-            (
-                "/api/v1/lookup/doi",
-                "10.5555/queue.study of sheared colloids",
-            ),
+            (Action::Words, "10.5555/queue.study of sheared colloids"),
         ];
         for (status, retry_after, marker, kind) in [
             (429, "30", "RATE LIMITED", "rate_limited"),
@@ -2636,8 +2633,7 @@ mod tests {
         ] {
             for (route, title) in titles {
                 let mock = MockServer::start().await;
-                Mock::given(method("POST"))
-                    .and(path(route))
+                Mock::given(peer::is(route))
                     .respond_with(
                         ResponseTemplate::new(status)
                             .insert_header("retry-after", retry_after)
@@ -2645,11 +2641,11 @@ mod tests {
                     )
                     .mount(&mock)
                     .await;
-                Mock::given(method("POST"))
-                    .and(path("/api/v1/reverse"))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                Mock::given(peer::is(Action::Ranking))
+                    .respond_with(peer::reply(json!([])))
                     .mount(&mock)
                     .await;
+
                 let bib = format!("@article{{k, title={{{title}}}}}");
 
                 let text = server(&mock)
@@ -2691,7 +2687,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter(|request| request.url.path().starts_with("/api/v1/"))
+            .filter(|request| request.url.path() == "/api/citations")
             .count();
         assert_eq!(ookcite_calls, TITLE_LOOKUP_COST);
     }
@@ -2712,19 +2708,14 @@ mod tests {
         };
         let preprint = version("10.5555/preprint.2017", 2017);
         let article = version("10.5555/found.2018", 2018);
-        for (route, answer) in [
-            ("/api/v1/resolve", json!({"paper": preprint})),
-            (
-                "/api/v1/reverse",
-                json!([{"metadata": preprint}, {"metadata": article}]),
-            ),
-        ] {
-            Mock::given(method("POST"))
-                .and(path(route))
-                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
-                .mount(&mock)
-                .await;
-        }
+        Mock::given(peer::is(Action::Words))
+            .respond_with(peer::reply(
+                json!({"verification":{"status":"verified"},"paper":article,
+                "candidates":[{"metadata":preprint},{"metadata":article}]}),
+            ))
+            .expect(1)
+            .mount(&mock)
+            .await;
         mount_doi(
             &mock,
             "10.5555/found.2018",
@@ -3033,8 +3024,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_bibliography_uses_local_library_flags_first_without_calling_external_providers()
-    {
+    async fn check_bibliography_uses_local_notice_batch_first_without_calling_external_providers() {
         let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_check_local_first");
         let mock = MockServer::start().await;
         let clean = "10.5555/clean.local";
@@ -3056,35 +3046,6 @@ mod tests {
                 "plan": "academic",
                 "lookups_remaining": 500,
                 "lookups_limit": 500
-            })))
-            .expect(1)
-            .mount(&mock)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/api/v1/library/flags"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "items": [{
-                    "id": format!("doi:{retracted}"),
-                    "title": "A locally retracted paper",
-                    "notices": [{
-                        "kind": "retraction",
-                        "doi": "10.5555/ret-notice",
-                        "date": "2025-01-10"
-                    }]
-                }],
-                "clean": [
-                    format!("doi:{clean}"),
-                    format!("doi:{published}"),
-                    format!("doi:{title_retracted}"),
-                    format!("doi:{title_withdrawn}"),
-                    format!("doi:{arxiv}"),
-                    format!("doi:{upgraded}"),
-                    format!("doi:{biorxiv}"),
-                    format!("doi:{csh_journal}"),
-                    format!("doi:{other_preprint}")
-                ],
-                "unchecked": [format!("doi:{unchecked}")]
             })))
             .expect(1)
             .mount(&mock)
@@ -3179,14 +3140,30 @@ mod tests {
             ),
         ];
 
-        for (doi, body) in local_records {
-            Mock::given(method("POST"))
-                .and(path("/api/v1/lookup/doi"))
-                .and(body_string_contains(doi))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&mock)
-                .await;
+        let records:Vec<_>=local_records.iter().map(|(doi,record)|{
+            let mut m=record.clone();
+            m["id"]=format!("doi:{doi}").into();
+            if *doi==retracted{
+                m["notices"]=json!([{"kind":"retraction","doi":"10.5555/ret-notice","date":"2025-01-10"}]);
+            }
+            m
+        }).collect();
+        Mock::given(peer::is(Action::Batch))
+            .and(peer::checks(|data| {
+                data["inputs"].as_array().unwrap().len() == 11
+            }))
+            .respond_with(peer::reply(
+                json!({"items":records,"unchecked":[format!("doi:{unchecked}")]}),
+            ))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(peer::is(Action::Doi))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        for (doi, _) in local_records {
             Mock::given(method("GET"))
                 .and(path(format!("/handles/{}", enc(doi))))
                 .respond_with(ResponseTemplate::new(200))
@@ -3297,7 +3274,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_bibliography_falls_back_externally_when_library_flags_fails() {
+    async fn check_bibliography_falls_back_externally_when_the_local_service_is_unavailable() {
         let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_check_flags_503");
         let mock = MockServer::start().await;
         let doi = "10.5555/fallback.paper";
@@ -3314,27 +3291,20 @@ mod tests {
             .mount(&mock)
             .await;
 
-        Mock::given(method("GET"))
-            .and(path("/api/v1/library/flags"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("service unavailable"))
-            .expect(1)
+        Mock::given(peer::is(Action::Doi))
+            .and(peer::has(doi))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("retry-after", "0")
+                    .set_body_string("service unavailable"),
+            )
+            .expect(3)
             .mount(&mock)
             .await;
 
         Mock::given(method("GET"))
             .and(path(format!("/handles/{}", enc(doi))))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
-            .expect(1)
-            .mount(&mock)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .and(body_string_contains(doi))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "doi": doi,
-                "title": "Fallback Paper"
-            })))
             .expect(1)
             .mount(&mock)
             .await;
@@ -3364,7 +3334,7 @@ mod tests {
 
         assert!(
             text.contains("[fb] RETRACTED doi:10.5555/fallback.paper"),
-            "503 on library/flags must fall back to Crossref and catch retraction:\n{text}"
+            "503 on the local record read must fall back to Crossref and catch retraction:\n{text}"
         );
         assert!(!text.contains("UNCHECKED"), "{text}");
     }
