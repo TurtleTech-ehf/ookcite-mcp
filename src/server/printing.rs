@@ -26,7 +26,12 @@ impl Server {
         grouped: bool,
     ) -> Result<Printing, String> {
         self.document(
-            Call::compose(records, style, locale, grouped),
+            Call::compose(
+                &crate::entry_type::wire_entries(records),
+                style,
+                locale,
+                grouped,
+            ),
             "Format",
             Call::printing,
         )
