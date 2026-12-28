@@ -36,6 +36,11 @@
 //! `endpoints` is exported so contract tests and helpers (e.g. `setup`) can
 //! depend on the registry without pulling in `rmcp` tool macros.
 
+/// Generated public message types for the citation service.
+pub mod citation_capnp {
+    include!(concat!(env!("OUT_DIR"), "/citation_capnp.rs"));
+}
+
 pub mod connect;
 pub mod credentials;
 pub mod endpoints;

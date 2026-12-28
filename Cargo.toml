@@ -10,7 +10,11 @@ readme = "README.md"
 keywords = ["mcp", "citations", "doi", "bibtex", "academic"]
 categories = ["command-line-utilities", "science"]
 
+[build-dependencies]
+capnpc = "0.21"
+
 [dependencies]
+capnp = "0.21"
 rmcp = { version = "3.16", features = ["server", "transport-io", "macros", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 http = "1"
