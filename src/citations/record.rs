@@ -146,15 +146,19 @@ pub(super) fn dictionary(p: wire::reply::Reader<'_>) -> Result<Dictionary> {
     }
     let mut seen = HashSet::new();
     let mut warnings = HashMap::<&str, Vec<Value>>::new();
+    let mut understood = true;
     for n in notices.iter() {
         let key = n.get_target()?.to_str()?;
-        let kind = match n.get_kind()? {
+        let kind = match n.get_kind().unwrap_or(NoticeKind::Unset) {
             NoticeKind::Correction => "correction",
             NoticeKind::Retraction => "retraction",
             NoticeKind::Withdrawal => "withdrawal",
             NoticeKind::Concern => "concern",
             NoticeKind::Reinstatement => "reinstatement",
-            NoticeKind::Unset => bail!("missing notice kind"),
+            NoticeKind::Unset => {
+                understood = false;
+                "unknown"
+            }
         };
         let id = n.get_id()?.to_str()?;
         ensure!(
@@ -166,15 +170,24 @@ pub(super) fn dictionary(p: wire::reply::Reader<'_>) -> Result<Dictionary> {
         );
         let supersedes = n.get_supersedes()?.to_str()?;
         ensure!(id != supersedes, "self-replacing notice");
-        warnings.entry(key).or_default().push(json!({"id":id,"kind":kind,"source":n.get_source()?.to_str()?,
+        warnings.entry(key).or_default().push(json!({"id":id,"doi":n.get_doi()?.to_str()?,"kind":kind,"source":n.get_source()?.to_str()?,
             "effective":n.get_effective(),"observed":n.get_observed(),"supersedes":supersedes,"sequence":n.get_sequence()}));
+    }
+    // An unfamiliar event may carry an active warning. It cannot clear one.
+    if !understood {
+        for (_, record) in result.values_mut() {
+            record["notice_current"] = false.into();
+        }
     }
     for (id, mut history) in warnings {
         let Some((_, record)) = result.get_mut(id) else {
             bail!("unknown notice subject")
         };
         let mut replaced = HashSet::new();
-        if p.get_outcome()? == wire::Outcome::Ok && p.get_notice_state()? == NoticeState::Current {
+        if understood
+            && p.get_outcome()? == wire::Outcome::Ok
+            && p.get_notice_state()? == NoticeState::Current
+        {
             for n in &history {
                 if let Some(key) = n["supersedes"].as_str().filter(|s| !s.is_empty()) {
                     replaced.insert(key.to_owned());

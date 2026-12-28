@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+use super::test_peer::{self as peer, Action};
 use super::*;
 use crate::collection_entries::{
     format_collection_entry_line, person_from_name, resolve_entry_id_in_collection,
@@ -134,7 +135,7 @@ fn doctor_prelude_has_version_not_raw_key() {
     assert!(mutate_block_message().contains("BLOCKED"));
 }
 
-/// Quota preflight must refuse before any LOOKUP_DOI POST (wiremock count 0).
+/// Quota preflight must refuse before any the DOI operation POST (wiremock count 0).
 #[tokio::test]
 async fn verify_references_refuses_when_quota_insufficient_without_lookup_posts() {
     let mock = MockServer::start().await;
@@ -157,9 +158,8 @@ async fn verify_references_refuses_when_quota_insufficient_without_lookup_posts(
         .mount(&mock)
         .await;
     // Any lookup would fail the test via expect(0) — use a separate mock that must not be hit.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1/x",
             "title": "should not be fetched"
         })))
@@ -185,7 +185,7 @@ async fn verify_references_refuses_when_quota_insufficient_without_lookup_posts(
     );
 }
 
-/// Collection members are labeled without requiring LOOKUP_DOI when quota is tight
+/// Collection members are labeled without requiring the DOI operation when quota is tight
 /// but membership covers part of the batch (remaining 0 → refuse, members still listed).
 #[tokio::test]
 async fn verify_references_lists_collection_members_without_lookup_when_refused() {
@@ -219,8 +219,7 @@ async fn verify_references_lists_collection_members_without_lookup_when_refused(
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
@@ -278,10 +277,9 @@ async fn mount_mixed_member_batch(mock: &MockServer) {
         ("10.5555/first", "First Lookup"),
         ("10.5555/last", "Last Lookup"),
     ] {
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .and(body_string_contains(doi))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        Mock::given(peer::is(Action::Doi))
+            .and(peer::has(doi))
+            .respond_with(peer::reply(serde_json::json!({
                 "doi": doi,
                 "title": title
             })))
@@ -340,9 +338,8 @@ async fn verify_references_keeps_mixed_member_lines_in_input_order() {
 #[tokio::test]
 async fn lookup_doi_cache_avoids_second_api_post() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Stimulated Optical Radiation in Ruby",
             "authors": [{"family": "Maiman"}],
@@ -509,8 +506,7 @@ async fn doi_tools_reject_an_overlong_doi_without_a_request() {
 #[tokio::test]
 async fn validate_doi_retries_gateway_timeout_before_reporting_timeout() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(504)
                 .insert_header("retry-after", "0")
@@ -538,8 +534,7 @@ async fn validate_doi_retries_gateway_timeout_before_reporting_timeout() {
 #[tokio::test]
 async fn validate_doi_reports_request_timeout_as_timeout() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(408)
                 .insert_header("retry-after", "0")
@@ -668,9 +663,8 @@ async fn a_shared_http_call_without_headers_does_not_use_the_process_key() {
 #[tokio::test]
 async fn an_http_request_is_not_served_from_another_requests_lookup() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Stimulated Optical Radiation in Ruby",
             "authors": [{"family": "Maiman"}],
@@ -762,9 +756,8 @@ async fn batch_format_collection_members_read_ookcite_first() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Stimulated Optical Radiation in Ruby",
             "authors": [{"family": "Maiman"}]
@@ -772,9 +765,8 @@ async fn batch_format_collection_members_read_ookcite_first() {
         .expect(2)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Compose))
+        .respond_with(peer::reply(serde_json::json!({
             "entries": [
                 {"intext_plain": "(Maiman, 1960)", "bib_plain": "Ruby."},
                 {"intext_plain": "(Other, 2020)", "bib_plain": "Other."}
@@ -842,9 +834,8 @@ async fn verify_references_formats_collection_members_from_publisher_record() {
         .mount(&mock)
         .await;
     // Corpus miss: the publisher record is the fall-through, not the first read.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .expect(1)
         .mount(&mock)
         .await;
@@ -940,9 +931,8 @@ async fn verify_references_prints_degraded_on_a_publisher_failure_for_a_member()
         .await;
     // Corpus miss, then the publisher throttles. DataCite is not tried
     // after a 429, since 429 is not a 404.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .expect(1)
         .mount(&mock)
         .await;
@@ -1013,9 +1003,8 @@ async fn a_member_miss_stays_a_valid_stub_and_not_degraded() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .expect(1)
         .mount(&mock)
         .await;
@@ -1097,9 +1086,8 @@ async fn verify_references_reads_ookcite_before_the_publisher_for_a_member() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "Curated OokCite Member Title Alpha",
             "authors": [{"family": "Keeper", "given": "K."}]
@@ -1158,9 +1146,8 @@ async fn a_corpus_hit_keeps_the_ookcite_title_in_the_summary_and_the_claim() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": corpus_title,
             "authors": [{"family": "Keeper", "given": "K."}],
@@ -1257,8 +1244,7 @@ async fn ookcite_status_does_not_fall_through(status: u16, prefix: &str, kind: &
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(status).set_body_string("upstream"))
         .mount(&mock)
         .await;
@@ -1686,32 +1672,24 @@ async fn batch_format_keeps_mixed_member_and_lookup_entries_in_input_order() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.1/live"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1/live"))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1/live",
             "title": "Live paper"
         })))
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
-        .and(body_json(serde_json::json!({
-            "entries": [
-                {"doi": "10.1/live", "title": "Live paper", "entry_type": "Article"},
-                {
-                    "doi": "10.1/member",
-                    "title": "Member paper",
-                    "entry_type": "Article",
-                    "authors": []
-                }
-            ],
-            "style": "apa",
-            "locale": "en-US"
+    Mock::given(peer::is(Action::Compose))
+        .and(peer::checks(|body|*body==serde_json::json!({
+           "entries":[
+             {"id":"local:0","doi":"10.1/live","title":"Live paper","entry_type":"article","authors":[]},
+             {"id":"local:1","doi":"10.1/member","title":"Member paper","entry_type":"article","authors":[]}
+           ],
+           "indices":[], "style":"apa","locale":"en-US"
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(peer::reply(serde_json::json!({
             "entries": [
                 {"intext_plain": "[1]", "bib_plain": "Live paper."},
                 {"intext_plain": "[2]", "bib_plain": "Member paper."}
@@ -1738,8 +1716,8 @@ async fn batch_format_keeps_mixed_member_and_lookup_entries_in_input_order() {
 
 #[test]
 fn test_endpoint_url_construction() {
-    let u = endpoints::LOOKUP_DOI.url("https://example.com", &[]);
-    assert_eq!(u, "https://example.com/api/v1/lookup/doi");
+    let u = endpoints::CITATIONS.url("https://example.com", &[]);
+    assert_eq!(u, "https://example.com/api/citations");
 }
 
 #[test]
@@ -1951,7 +1929,7 @@ fn test_args_batch_move() {
 // --- Wiremock integration tests ---
 
 use rmcp::handler::server::wrapper::Parameters;
-use wiremock::matchers::{body_json, body_string_contains, method, path, path_regex};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_server(base: &str) -> Server {
@@ -2031,11 +2009,13 @@ async fn save_to_ridley_uses_the_shared_unavailable_inbox_error() {
 #[tokio::test]
 async fn debug_resolve_sends_tagged_text_input() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve/debug"))
-        .and(body_string_contains(r#""kind":"text""#))
-        .and(body_string_contains(r#""text":"Amrita Goswami""#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v| {
+            v["inputs"][0]["text"] == "Amrita Goswami"
+                && v["inputs"][0]["intent"] == "Citation"
+                && v["inputs"][0]["live"] == false
+        }))
+        .respond_with(peer::reply(serde_json::json!({
             "cleaned_query": "Amrita Goswami",
             "search_query": "Amrita Goswami",
             "weight_source": "built_in",
@@ -2058,7 +2038,8 @@ async fn debug_resolve_sends_tagged_text_input() {
         .await;
 
     assert!(
-        result.contains("DOI: 10.1103/physrevlett.126.195702"),
+        result.contains("doi:10.1103/physrevlett.126.195702")
+            && result.contains("Generation 7, policy 3"),
         "unexpected debug response: {result}"
     );
 }
@@ -2066,9 +2047,8 @@ async fn debug_resolve_sends_tagged_text_input() {
 #[tokio::test]
 async fn debug_resolve_formats_final_candidate_list() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve/debug"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "cleaned_query": "Amrita Goswami",
             "search_query": "Amrita Goswami",
             "weight_source": "file:/data/resolver-weights.json",
@@ -2113,7 +2093,7 @@ async fn debug_resolve_formats_final_candidate_list() {
         "unexpected debug response: {result}"
     );
     assert!(
-        result.contains("Verification: ambiguous"),
+        result.contains("decision Ambiguous") && result.contains("agrees: title"),
         "unexpected debug response: {result}"
     );
     assert!(
@@ -2125,9 +2105,8 @@ async fn debug_resolve_formats_final_candidate_list() {
 #[tokio::test]
 async fn test_validate_doi_success() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Stimulated Optical Radiation in Ruby",
             "authors": [{"family": "Maiman", "given": "T. H."}],
@@ -2163,10 +2142,9 @@ async fn validate_doi_embeds_a_structured_record_with_per_field_provenance() {
         .mount(&mock)
         .await;
     // Corpus has part of the record (title, authors, year, doi).
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "A paper the corpus knows",
             "authors": [{"family": "Example", "given": "A."}],
@@ -2270,9 +2248,8 @@ async fn validate_doi_not_in_corpus_tags_fields_with_the_publisher() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -2358,10 +2335,9 @@ async fn validate_doi_cache_hit_keeps_provider_and_corpus_provenance_tags() {
     // and author ORCIDs are the same across the two calls.
     let mock = MockServer::start().await;
     let doi = "10.5555/cache.provenance.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "A cached paper",
             "authors": [{"family": "Keeper", "given": "K."}],
@@ -2482,9 +2458,8 @@ async fn validate_doi_names_a_retraction_live_and_from_the_cache() {
 #[tokio::test]
 async fn validate_doi_reports_live_then_cached_metadata_age() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Stimulated Optical Radiation in Ruby"
         })))
@@ -2525,9 +2500,8 @@ async fn validate_doi_reports_live_then_cached_metadata_age() {
 #[tokio::test]
 async fn test_validate_doi_not_found() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .mount(&mock)
         .await;
 
@@ -2556,10 +2530,9 @@ async fn validate_doi_falls_through_to_publisher_when_corpus_has_no_entry() {
         .mount(&mock)
         .await;
     // OokCite's corpus has no entry for this DOI.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .expect(1)
         .mount(&mock)
         .await;
@@ -2622,9 +2595,8 @@ async fn validate_doi_reports_provider_throttle_rather_than_invalid_on_corpus_mi
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -2669,8 +2641,7 @@ async fn validate_doi_reports_provider_throttle_rather_than_invalid_on_corpus_mi
 #[tokio::test]
 async fn test_validate_doi_rate_limited() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(429).set_body_string(format!(
             "Daily limit reached ({}/day). Resets in 3h 45m.",
             crate::constants::FREE_DAILY_LOOKUPS
@@ -2693,8 +2664,7 @@ async fn test_validate_doi_rate_limited() {
 #[tokio::test]
 async fn test_validate_doi_plan_required() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
             "error": "plan_required",
             "message": "This feature requires an Academic (EUR 4/mo) or Business (EUR 10/mo) plan.",
@@ -2718,8 +2688,7 @@ async fn test_validate_doi_plan_required() {
 #[tokio::test]
 async fn test_validate_doi_unauthorized_is_not_reported_as_invalid() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "message": "Authentication required"
         })))
@@ -2741,8 +2710,7 @@ async fn test_validate_doi_unauthorized_is_not_reported_as_invalid() {
 #[tokio::test]
 async fn test_verify_references_preserves_client_error_status() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(422).set_body_string("malformed doi payload"))
         .expect(1)
         .mount(&mock)
@@ -2763,8 +2731,7 @@ async fn test_verify_references_preserves_client_error_status() {
 #[tokio::test]
 async fn test_validate_doi_temporary_upstream_failure() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("retry-after", "0")
@@ -2833,20 +2800,13 @@ fn enhanced_search_refuses_a_doi_prefix_that_is_not_a_prefix() {
 }
 
 #[tokio::test]
-async fn enhanced_search_passes_the_new_filters_and_sort_as_query_parameters() {
-    use wiremock::matchers::query_param;
+async fn enhanced_search_passes_filters_and_sort_as_structured_fields() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/search/enhanced"))
-        .and(query_param("q", "*"))
-        .and(query_param("limit", "10"))
-        .and(query_param("offset", "0"))
-        .and(query_param("created_after", "2026-10-01"))
-        .and(query_param("published_after", "2026-09-15"))
-        .and(query_param("container", "Nature"))
-        .and(query_param("doi_prefix", "10.1038"))
-        .and(query_param("sort", "date"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Topic))
+        .and(peer::checks(|data|data["text"]=="*" && data["limit"]==10 && data["filters"]==serde_json::json!({
+           "offset":0,"created_after":"2026-10-01","published_after":"2026-09-15","container":"Nature","doi_prefix":"10.1038","newest":true
+        })))
+        .respond_with(peer::reply(serde_json::json!({
             "total": 2,
             "offset": 0,
             "matches": [
@@ -2887,25 +2847,12 @@ async fn enhanced_search_passes_the_new_filters_and_sort_as_query_parameters() {
 
 #[tokio::test]
 async fn enhanced_search_omits_empty_filters_and_normalises_sort() {
-    use wiremock::matchers::query_param;
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/search/enhanced"))
-        .and(query_param("q", "neb"))
-        .and(query_param("limit", "20"))
-        .and(|request: &wiremock::Request| {
-            let pairs: Vec<_> = request.url.query_pairs().collect();
-            // No sort parameter is sent for "relevance" and no empty
-            // filters creep through.
-            !pairs.iter().any(|(key, value)| {
-                (key == "created_after" && value.is_empty())
-                    || (key == "published_after" && value.is_empty())
-                    || (key == "container" && value.is_empty())
-                    || (key == "doi_prefix" && value.is_empty())
-                    || key == "sort"
-            })
-        })
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Topic))
+        .and(peer::checks(|data| {
+            data["text"] == "neb" && data["limit"] == 20 && data.get("filters").is_none()
+        }))
+        .respond_with(peer::reply(serde_json::json!({
             "total": 0, "offset": 0, "matches": []
         })))
         .expect(1)
@@ -2963,8 +2910,7 @@ async fn enhanced_search_refuses_an_unknown_sort_before_making_a_request() {
 #[tokio::test]
 async fn enhanced_search_401_explains_key_rotation_and_anonymous_fallback() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/search/enhanced"))
+    Mock::given(peer::is(Action::Topic))
         .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "error": "API key revoked. Create a new key on the dashboard."
         })))
@@ -2995,10 +2941,9 @@ async fn enhanced_search_401_explains_key_rotation_and_anonymous_fallback() {
 #[tokio::test]
 async fn test_reverse_lookup_success() {
     let mock = MockServer::start().await;
-    // reverse_lookup prefers /api/v1/reverse (bare array of candidates).
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    // Ranking scores carry no verification authority.
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "metadata": {
                     "title": "Stimulated Optical Radiation in Ruby",
@@ -3030,8 +2975,10 @@ async fn test_reverse_lookup_success() {
         "original query missing: {result}"
     );
     assert!(
-        result.contains("[confidence:95]"),
-        "confidence missing: {result}"
+        result.contains("[score:95.00]")
+            && !result.contains("confidence")
+            && !result.contains("Verified selection"),
+        "raw score was not kept distinct from a probability: {result}"
     );
     assert!(
         result.contains("title: Stimulated Optical Radiation in Ruby"),
@@ -3042,18 +2989,16 @@ async fn test_reverse_lookup_success() {
 #[tokio::test]
 async fn plaintext_import_returns_bib_without_api_key() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/parse-citations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Parse))
+        .respond_with(peer::reply(serde_json::json!({
             "citations": [
                 {"index": 0, "source_text": "1. Maiman 1960", "cleaned_text": "Maiman 1960 ruby"}
             ]
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "paper": {
                 "title": "Stimulated Optical Radiation in Ruby",
                 "doi": "10.1038/187493a0",
@@ -3065,9 +3010,8 @@ async fn plaintext_import_returns_bib_without_api_key() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "score": 95.0,
                 "metadata": {
@@ -3119,16 +3063,14 @@ async fn plaintext_import_refuses_anonymous_over_soft_cap() {
             })
         })
         .collect();
-    Mock::given(method("POST"))
-        .and(path("/api/v1/parse-citations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Parse))
+        .respond_with(peer::reply(serde_json::json!({
             "citations": citations
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -3176,9 +3118,8 @@ async fn export_collection_csl_formats_entries() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Compose))
+        .respond_with(peer::reply(serde_json::json!({
             "plain": "Maiman, T. H. (1960). Stimulated Optical Radiation in Ruby. Nature."
         })))
         .mount(&mock)
@@ -3549,15 +3490,13 @@ async fn bibtex_import_without_collection_is_refused() {
 #[tokio::test]
 async fn test_reverse_lookup_no_matches() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([])))
         .mount(&mock)
         .await;
     // Live fallback resolve also empty.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "candidates": []
         })))
@@ -3581,16 +3520,14 @@ async fn test_reverse_lookup_no_matches() {
 #[tokio::test]
 async fn reverse_lookup_still_searches_live_when_live_is_forced_and_local_is_empty() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([])))
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains(r#""use_live_queries":true"#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v| v["inputs"][0]["live"] == true))
+        .respond_with(peer::reply(serde_json::json!({
             "candidates": [{
                 "score": 80.0,
                 "metadata": {
@@ -3620,23 +3557,19 @@ async fn reverse_lookup_still_searches_live_when_live_is_forced_and_local_is_emp
 #[tokio::test]
 async fn reverse_lookup_rejects_an_unregistered_doi() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-                "score": 90.0,
-                "metadata": {
-                    "title": "A JSTOR ghost",
-                    "doi": "10.2307/4615733"
-                }
-            }])),
-        )
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([{
+            "score": 90.0,
+            "metadata": {
+                "title": "A JSTOR ghost",
+                "doi": "10.2307/4615733"
+            }
+        }])))
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -3667,16 +3600,14 @@ async fn reverse_lookup_rejects_an_unregistered_doi() {
 #[tokio::test]
 async fn test_reverse_lookup_falls_back_to_live_when_local_empty() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([])))
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains(r#""use_live_queries":true"#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v|v["inputs"][0]["live"]==true))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "candidates": [
@@ -3713,9 +3644,8 @@ async fn test_reverse_lookup_falls_back_to_live_when_local_empty() {
 #[tokio::test]
 async fn test_reverse_lookup_falls_back_to_live_when_local_match_is_weak() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "metadata": {
                     "title": "Resource allocation based on redundancy models for high availability cloud",
@@ -3728,10 +3658,9 @@ async fn test_reverse_lookup_falls_back_to_live_when_local_match_is_weak() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains(r#""use_live_queries":true"#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v| v["inputs"][0]["live"] == true))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "candidates": [
@@ -3789,9 +3718,8 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
         (threshold + 1.0, true),
     ] {
         let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/reverse"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+        Mock::given(peer::is(Action::Ranking))
+            .respond_with(peer::reply(serde_json::json!([
                 {
                     "metadata": {
                         "title": "A weak local match",
@@ -3802,9 +3730,8 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
             ])))
             .mount(&mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/resolve"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        Mock::given(peer::is(Action::Words))
+            .respond_with(peer::reply(serde_json::json!({
                 "query_type": "text",
                 "match_type": "candidate_list",
                 "candidates": [
@@ -3849,9 +3776,8 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
 #[tokio::test]
 async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "metadata": {
                     "title": "Resource allocation based on redundancy models for high availability cloud",
@@ -3864,10 +3790,9 @@ async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains(r#""use_live_queries":true"#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v| v["inputs"][0]["live"] == true))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "candidates": [
@@ -3927,9 +3852,8 @@ async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
 #[tokio::test]
 async fn test_reverse_lookup_keeps_the_weak_local_hit_when_live_is_empty() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "metadata": {
                     "title": "A near-miss title the ranker scored low",
@@ -3942,10 +3866,9 @@ async fn test_reverse_lookup_keeps_the_weak_local_hit_when_live_is_empty() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains(r#""use_live_queries":true"#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|v| v["inputs"][0]["live"] == true))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "candidates": []
@@ -4059,15 +3982,13 @@ async fn list_collections_reports_the_reason_a_503_gives() {
 #[tokio::test]
 async fn verify_references_outlasts_a_restart_window() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
         .up_to_n_times(2)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/restart-window",
             "title": "Recovered After Restart"
         })))
@@ -4091,8 +4012,7 @@ async fn verify_references_outlasts_a_restart_window() {
 #[tokio::test]
 async fn verify_references_reports_a_503_after_three_attempts() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("retry-after", "0")
@@ -4130,9 +4050,8 @@ async fn batch_add_to_collection_outlasts_a_restart_window() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/restart-batch",
             "title": "Stored Once"
         })))
@@ -4176,9 +4095,8 @@ async fn batch_add_to_collection_reports_a_503_after_three_attempts() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/still-down",
             "title": "Not Stored"
         })))
@@ -4219,15 +4137,13 @@ async fn batch_add_to_collection_retries_a_transient_doi_lookup() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
         .up_to_n_times(2)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/lookup-restart",
             "title": "Looked Up After Restart"
         })))
@@ -4265,15 +4181,13 @@ async fn batch_add_to_collection_retries_a_transient_resolve() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
+    Mock::given(peer::is(Action::Words))
         .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
         .up_to_n_times(2)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "Shifting Balance in Evolution",
@@ -4282,9 +4196,8 @@ async fn batch_add_to_collection_retries_a_transient_resolve() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         .mount(&mock)
         .await;
     Mock::given(method("POST"))
@@ -4667,9 +4580,8 @@ async fn test_resolve_or_create_collection_surfaces_limit_guidance() {
 #[tokio::test]
 async fn test_verify_references_parallel() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
             "title": "Test Paper"
         })))
@@ -4691,9 +4603,8 @@ async fn test_verify_references_parallel() {
 #[tokio::test]
 async fn verify_references_compares_a_bibliographic_claim() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1021/j100134a002",
             "title": "Feynman path integral formulation of quantum mechanical transition-state theory",
             "authors": [{"family": "Voth", "given": "Gregory A."}],
@@ -4745,10 +4656,9 @@ async fn mount_registered(mock: &MockServer, doi: &str) {
 }
 
 async fn mount_doi_lookup(mock: &MockServer, doi: &str, title: &str, year: i32) {
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": title,
             "date": {"year": year}
@@ -4809,10 +4719,9 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(missing))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(missing))
+        .respond_with(peer::reply(serde_json::json!({
             "title": "should not be fetched"
         })))
         .expect(0)
@@ -5039,9 +4948,8 @@ async fn audit_bibliography_does_not_call_a_lookup_clean_without_a_publisher_rec
 async fn audit_bibliography_refuses_past_the_anonymous_cap_without_a_lookup() {
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -5072,9 +4980,8 @@ async fn audit_bibliography_refuses_when_the_signed_in_quota_is_spent() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -5092,8 +4999,7 @@ async fn audit_bibliography_reports_a_lookup_rate_limit_as_upstream() {
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
     mount_registered(&mock, "10.1038/187493a0").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("retry-after", "30")
@@ -5151,9 +5057,8 @@ async fn audit_bibliography_treats_a_success_without_response_code_as_upstream_n
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -5199,9 +5104,8 @@ async fn audit_bibliography_refuses_an_off_host_provider_redirect() {
         .expect(0)
         .mount(&other)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&origin)
         .await;
@@ -5227,9 +5131,8 @@ async fn audit_bibliography_refuses_an_oversized_provider_body() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(&mock)
         .await;
@@ -5258,9 +5161,8 @@ async fn mount_no_provider_calls(mock: &MockServer) {
         .expect(0)
         .mount(mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(0)
         .mount(mock)
         .await;
@@ -5529,7 +5431,7 @@ async fn audit_bibliography_rejects_an_empty_file_and_ris() {
 }
 
 #[tokio::test]
-async fn audit_bibliography_uses_local_library_flags_first_without_calling_external_providers() {
+async fn audit_bibliography_uses_local_notice_batch_first_without_calling_external_providers() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_audit_local_first");
     let mock = MockServer::start().await;
     let clean = "10.1038/187493a0";
@@ -5548,19 +5450,18 @@ async fn audit_bibliography_uses_local_library_flags_first_without_calling_exter
         .mount(&mock)
         .await;
 
-    Mock::given(method("GET"))
-        .and(path("/api/v1/library/flags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "items": [{
+    Mock::given(peer::is(Action::Batch))
+        .respond_with(peer::reply(serde_json::json!({
+            "items": [{"id":format!("doi:{clean}"),"title":"Stimulated Optical Radiation in Ruby","date":{"year":1960}}, {
                 "id": format!("doi:{retracted}"),
-                "title": "A locally retracted paper",
+                "title": "A locally retracted paper", "date":{"year":2020},
                 "notices": [{
                     "kind": "retraction",
                     "doi": "10.5555/local-ret-notice",
                     "date": "2024-03-15"
                 }]
             }],
-            "clean": [format!("doi:{clean}")],
+            "clean": [],
             "unchecked": [format!("doi:{unchecked}")]
         })))
         .expect(1)
@@ -5599,8 +5500,11 @@ async fn audit_bibliography_uses_local_library_flags_first_without_calling_exter
         .mount(&mock)
         .await;
 
-    mount_doi_lookup(&mock, clean, "Stimulated Optical Radiation in Ruby", 1960).await;
-    mount_doi_lookup(&mock, retracted, "A locally retracted paper", 2020).await;
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
 
     let bib = r#"
 @article{clean,
@@ -5645,7 +5549,7 @@ async fn audit_bibliography_uses_local_library_flags_first_without_calling_exter
 }
 
 #[tokio::test]
-async fn audit_bibliography_falls_back_cleanly_when_library_flags_is_unavailable() {
+async fn audit_bibliography_falls_back_cleanly_when_notice_batch_is_unavailable() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_audit_flags_503");
     let mock = MockServer::start().await;
     let doi = "10.1038/187493a0";
@@ -5662,15 +5566,14 @@ async fn audit_bibliography_falls_back_cleanly_when_library_flags_is_unavailable
         .mount(&mock)
         .await;
 
-    Mock::given(method("GET"))
-        .and(path("/api/v1/library/flags"))
-        .respond_with(ResponseTemplate::new(503))
-        .expect(1)
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+        .expect(3)
         .mount(&mock)
         .await;
 
     mount_registered(&mock, doi).await;
-    mount_doi_lookup(&mock, doi, "Stimulated Optical Radiation in Ruby", 1960).await;
     mount_crossref(
         &mock,
         doi,
@@ -5698,17 +5601,16 @@ async fn audit_bibliography_falls_back_cleanly_when_library_flags_is_unavailable
 }
 
 #[tokio::test]
-async fn inspect_doi_uses_local_library_flags_first_when_authenticated() {
+async fn inspect_doi_uses_local_notice_batch_first_when_authenticated() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_local_first");
     let mock = MockServer::start().await;
     let clean = "10.1038/187493a0";
     let missing = "10.9999/not-in-local-inspect";
 
-    Mock::given(method("GET"))
-        .and(path("/api/v1/library/flags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "items": [],
-            "clean": [format!("doi:{clean}")],
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
+            "items": [{"id": format!("doi:{clean}"),"title":"Stimulated Optical Radiation in Ruby","date":{"year":1960}}],
+            "clean": [],
             "unchecked": [format!("doi:{missing}")]
         })))
         .expect(2)
@@ -5734,7 +5636,6 @@ async fn inspect_doi_uses_local_library_flags_first_when_authenticated() {
         .expect(0)
         .mount(&mock)
         .await;
-    mount_doi_lookup(&mock, clean, "Stimulated Optical Radiation in Ruby", 1960).await;
 
     // Local miss falls back to doi.org handles check.
     Mock::given(method("GET"))
@@ -5772,16 +5673,16 @@ async fn inspect_doi_uses_local_library_flags_first_when_authenticated() {
 }
 
 #[tokio::test]
-async fn inspect_doi_normalizes_uppercase_and_preserves_local_notices_on_lookup_miss() {
+async fn inspect_doi_normalizes_uppercase_and_preserves_local_notices_on_stale_coverage() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_case_preserve");
     let mock = MockServer::start().await;
     let raw = "10.1038/MIXED.Case";
     let normalized = "10.1038/mixed.case";
 
-    Mock::given(method("GET"))
-        .and(path("/api/v1/library/flags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "items": [{
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(normalized))
+        .respond_with(peer::reply(serde_json::json!({
+            "stale":true, "items": [{
                 "id": format!("doi:{normalized}"),
                 "title": "Mixed Case Paper",
                 "notices": [{
@@ -5797,13 +5698,7 @@ async fn inspect_doi_normalizes_uppercase_and_preserves_local_notices_on_lookup_
         .mount(&mock)
         .await;
 
-    // Local lookup misses with 404; must NOT be called a second time on fallback.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
-        .expect(1)
-        .mount(&mock)
-        .await;
+    // An older warning remains attached when the provider answers.
 
     // External fallback confirms registration and returns clean Crossref metadata.
     Mock::given(method("GET"))
@@ -5845,14 +5740,14 @@ async fn inspect_doi_normalizes_uppercase_and_preserves_local_notices_on_lookup_
 }
 
 #[tokio::test]
-async fn inspect_doi_falls_back_when_library_flags_item_has_only_unknown_notice_kind() {
+async fn inspect_doi_falls_back_when_a_notice_has_an_unknown_kind() {
     let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_inspect_unknown_kind");
     let mock = MockServer::start().await;
     let doi = "10.1038/unknown.kind";
 
-    Mock::given(method("GET"))
-        .and(path("/api/v1/library/flags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "items": [{
                 "id": format!("doi:{doi}"),
                 "title": "Future Notice Paper",
@@ -5874,7 +5769,6 @@ async fn inspect_doi_falls_back_when_library_flags_item_has_only_unknown_notice_
         .expect(1)
         .mount(&mock)
         .await;
-    mount_doi_lookup(&mock, doi, "Future Notice Paper", 2025).await;
     Mock::given(method("GET"))
         .and(path(doi_http_path("/works", doi)))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -5908,9 +5802,8 @@ async fn inspect_doi_falls_back_when_library_flags_item_has_only_unknown_notice_
 #[tokio::test]
 async fn test_verify_references_retries_transient_lookup_failure() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.1038/retry"))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1038/retry"))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("retry-after", "0")
@@ -5919,10 +5812,9 @@ async fn test_verify_references_retries_transient_lookup_failure() {
         .up_to_n_times(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.1038/retry"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1038/retry"))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/retry",
             "title": "Recovered Paper"
         })))
@@ -5944,8 +5836,7 @@ async fn test_verify_references_retries_transient_lookup_failure() {
 #[tokio::test]
 async fn test_verify_references_preserves_rate_limit_status() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(429).set_body_string(format!(
             "Daily limit reached ({}/day). Resets in 5h.",
             crate::constants::FREE_DAILY_LOOKUPS
@@ -5982,9 +5873,8 @@ async fn batch_format_stops_after_exact_doi_rate_limit() {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.9999/mcp-rate-limit-contract"))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.9999/mcp-rate-limit-contract"))
         .respond_with(ResponseTemplate::new(429).set_body_string("Daily limit reached"))
         .expect(1)
         .mount(&mock)
@@ -6008,18 +5898,16 @@ async fn batch_format_stops_after_exact_doi_rate_limit() {
 #[tokio::test]
 async fn test_verify_references_preserves_mixed_statuses() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.1038/good"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1038/good"))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/good",
             "title": "Good Paper"
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains("10.1038/slow"))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1038/slow"))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("retry-after", "0")
@@ -6044,9 +5932,8 @@ async fn test_verify_references_preserves_mixed_statuses() {
 #[tokio::test]
 async fn test_resolve_query_to_metadata_prefers_resolve_paper() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "Shifting Balance in Evolution",
@@ -6055,9 +5942,8 @@ async fn test_resolve_query_to_metadata_prefers_resolve_paper() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         .mount(&mock)
         .await;
 
@@ -6078,9 +5964,8 @@ async fn test_resolve_query_to_metadata_prefers_resolve_paper() {
 #[tokio::test]
 async fn test_resolve_query_to_metadata_accepts_verified_candidate_list() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "verification": { "status": "verified", "confidence": 0.97 },
@@ -6095,9 +5980,8 @@ async fn test_resolve_query_to_metadata_accepts_verified_candidate_list() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         // The ranker is consulted on every free-text resolve now, so the
         // resolver's answer can be checked against a ranked candidate
         // set instead of being taken on its own word. An empty ranking
@@ -6126,9 +6010,8 @@ async fn test_add_to_collection_accepts_verified_candidate_list() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "verification": { "status": "verified", "confidence": 0.97 },
@@ -6175,9 +6058,8 @@ async fn test_add_to_collection_surfaces_ambiguous_candidates() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
             "candidates": [
@@ -6238,9 +6120,8 @@ async fn test_batch_add_to_collection_prefers_resolve_for_free_text() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "Shifting Balance in Evolution",
@@ -6249,9 +6130,8 @@ async fn test_batch_add_to_collection_prefers_resolve_for_free_text() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         // The ranker is consulted on every free-text resolve now, so the
         // resolver's answer can be checked against a ranked candidate
         // set instead of being taken on its own word. An empty ranking
@@ -6308,9 +6188,8 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
         .await;
 
     // DOI lookup path for the one DOI query.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "title": "Doi Paper",
             "doi": "10.1000/demo"
         })))
@@ -6320,10 +6199,9 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
     // Free-text resolve path returns a verified paper for everything except
     // the last query, which we leave to fall through so we also cover the
     // partial-success diagnostics branch.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains("Wright"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::has("Wright"))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "Shifting Balance in Evolution",
@@ -6332,10 +6210,9 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains("Fisher"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::has("Fisher"))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "The Genetical Theory of Natural Selection",
@@ -6344,10 +6221,9 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains("Haldane"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::has("Haldane"))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "The Causes of Evolution",
@@ -6356,10 +6232,9 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains("Kimura"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::has("Kimura"))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "paper": {
                 "title": "The Neutral Theory of Molecular Evolution",
@@ -6370,18 +6245,16 @@ async fn test_batch_add_to_collection_auto_creates_for_mixed_queries() {
         .await;
     // Unresolvable free-text query: resolve returns no candidates and the
     // reverse fallback returns nothing either.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .and(body_string_contains("qwertyzzz"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .and(peer::has("qwertyzzz"))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "candidates": []
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         .mount(&mock)
         .await;
 
@@ -6438,17 +6311,15 @@ async fn an_unresolved_citation_with_accents_is_reported_by_every_batch_tool() {
         ])))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "candidates": []
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         .mount(&mock)
         .await;
 
@@ -6505,8 +6376,7 @@ fn work(title: &str, family: &str, year: i64, doi: &str) -> serde_json::Value {
     })
 }
 
-/// The collection "Lab", and one answer of `/resolve` and `/reverse` for
-/// every citation.
+/// One ordered resolution can carry several candidates.
 async fn mount_search(mock: &MockServer, resolved: serde_json::Value, ranking: serde_json::Value) {
     Mock::given(method("GET"))
         .and(path("/api/v1/collections"))
@@ -6515,13 +6385,19 @@ async fn mount_search(mock: &MockServer, resolved: serde_json::Value, ranking: s
         ])))
         .mount(mock)
         .await;
-    for (route, answer) in [("/api/v1/resolve", resolved), ("/api/v1/reverse", ranking)] {
-        Mock::given(method("POST"))
-            .and(path(route))
-            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
-            .mount(mock)
-            .await;
+    let mut reply = resolved;
+    if let Some(values) = ranking.as_array().filter(|rows| !rows.is_empty()) {
+        reply["candidates"] = serde_json::Value::Array(values.clone());
     }
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(reply))
+        .mount(mock)
+        .await;
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(mock)
+        .await;
 }
 
 /// A search has a first row for any text. The tools took it, so a reference
@@ -6547,16 +6423,13 @@ async fn an_invented_reference_is_not_given_the_record_of_another_work() {
         serde_json::json!([row]),
     )
     .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve/batch"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "results": [{"index": 0, "status": "ok", "paper": book}]
-        })))
+    Mock::given(peer::is(Action::Compose))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&mock)
         .await;
     // Nothing is formatted, stored, or compared for it.
     for route in [
-        "/api/v1/format",
         "/api/v1/collections/col-1/entries",
         "/api/v1/collections/col-1/entries/batch",
         "/api/v1/collections/col-1/check-duplicates",
@@ -6637,7 +6510,7 @@ async fn an_invented_reference_is_not_given_the_record_of_another_work() {
 /// Two records can carry one title and one DOI. The resolver calls the one by
 /// another author verified, and it was taken without a word.
 #[tokio::test]
-async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
+async fn verified_by_another_author_with_or_without_a_better_candidate_is_held_back() {
     let citation = "Vaswani et al. Attention is all you need. NeurIPS 2017";
     let title = "Attention Is All You Need";
     let doi = "10.48550/arxiv.1706.03762";
@@ -6649,42 +6522,28 @@ async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
         "paper": chapter,
         "candidates": [{"score": 10000.0, "metadata": chapter}],
     });
-    let doubt = "matched Attention Is All You Need (Bishop, 2017) doi:10.48550/arxiv.1706.03762: \
-                 its first author, Bishop, is not in the citation";
-    for (ranking, taken, doubt) in [
-        (
-            serde_json::json!([{"score": 10000.0, "metadata": cited}]),
-            "Vaswani",
-            None,
-        ),
-        (serde_json::json!([]), "Bishop", Some(doubt)),
+    for ranking in [
+        serde_json::json!([{"score": 10000.0, "metadata": cited}]),
+        serde_json::json!([]),
     ] {
         let mock = MockServer::start().await;
         mount_search(&mock, resolved.clone(), ranking).await;
-        for (route, answer) in [
-            (
-                "/api/v1/collections/col-1/entries",
-                serde_json::json!({"id": "entry-1"}),
-            ),
-            (
-                "/api/v1/collections/col-1/entries/batch",
-                serde_json::json!({"added": 1, "duplicates_skipped": 0}),
-            ),
-            (
-                "/api/v1/format",
-                serde_json::json!({"entries": [{"intext_plain": "[1]", "bib_plain": "An entry."}]}),
-            ),
+        for route in [
+            "/api/v1/collections/col-1/entries",
+            "/api/v1/collections/col-1/entries/batch",
         ] {
             Mock::given(method("POST"))
                 .and(path(route))
-                .and(body_string_contains(taken))
-                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
-                .expect(1)
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
                 .mount(&mock)
                 .await;
         }
-        let after = |lead: &str| doubt.map_or(String::new(), |doubt| format!("{lead}{doubt}"));
-
+        Mock::given(peer::is(Action::Compose))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock)
+            .await;
         let server = test_server(&mock.uri());
         let one = server
             .add_to_collection(Parameters(AddToCollectionArgs {
@@ -6693,7 +6552,10 @@ async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
                 use_live_queries: false,
             }))
             .await;
-        assert_eq!(one, format!("Added to Lab: {title}{}", after("\nCheck: ")));
+        assert!(
+            one.starts_with("Ambiguous match for ") && one.contains(doi),
+            "{one}"
+        );
         let added = server
             .batch_add_to_collection(Parameters(BatchAddArgs {
                 collection: "Lab".into(),
@@ -6701,13 +6563,6 @@ async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
                 use_live_queries: false,
             }))
             .await;
-        assert_eq!(
-            added,
-            format!(
-                "Added 1 to 'Lab', 0 duplicates skipped{}",
-                after("\n\nCheck:\n[1] ")
-            )
-        );
         let formatted = server
             .batch_format(Parameters(BatchArgs {
                 citations: vec![citation.into()],
@@ -6716,10 +6571,6 @@ async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
                 use_live_queries: false,
             }))
             .await;
-        assert_eq!(
-            formatted,
-            format!("[1] An entry.{}", after("\n\n*** Check ***\n[1] "))
-        );
         let imported = server
             .import_bibliography(Parameters(ImportBibliographyArgs {
                 content: citation.into(),
@@ -6729,13 +6580,14 @@ async fn a_record_by_another_author_gives_way_to_the_cited_one_or_is_marked() {
                 locale: "en-US".into(),
             }))
             .await;
-        assert!(
-            imported.starts_with("Resolved 1 of 1 citations."),
-            "{imported}"
-        );
-        assert!(imported.contains(taken), "{imported}");
-        assert!(imported.ends_with(&after("\n\nCheck:\n[1] ")), "{imported}");
-        assert_eq!(imported.contains("Check:"), doubt.is_some(), "{imported}");
+        for line in [added, formatted, imported] {
+            assert!(
+                line.starts_with("No citations resolved.")
+                    && line.contains("No confident match")
+                    && line.contains(doi),
+                "{line}"
+            );
+        }
     }
 }
 
@@ -6865,10 +6717,9 @@ async fn test_error_detail_surfaces_plan_gating() {
 async fn batch_format_forwards_the_caller_locale_to_the_format_api() {
     let mock = MockServer::start().await;
     let doi = "10.5555/batch.locale.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "Un article à formater en français",
             "authors": [{"family": "Dupont", "given": "A."}],
@@ -6877,13 +6728,12 @@ async fn batch_format_forwards_the_caller_locale_to_the_format_api() {
         .expect(1)
         .mount(&mock)
         .await;
-    // The single /api/v1/format call must carry `"locale":"fr-FR"`,
+    // The single composition call must carry `"locale":"fr-FR"`,
     // the value the caller passed to batch_format. The old path
     // hard-coded en-US and ignored the arg.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
-        .and(body_string_contains(r#""locale":"fr-FR""#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Compose))
+        .and(peer::checks(|v| v["locale"] == "fr-FR"))
+        .respond_with(peer::reply(serde_json::json!({
             "entries": [{"intext_plain": "(Dupont, 2026)", "bib_plain": "Dupont. Article."}]
         })))
         .expect(1)
@@ -6906,10 +6756,9 @@ async fn batch_format_forwards_the_caller_locale_to_the_format_api() {
 async fn format_citation_renders_bibtex_from_the_record_without_calling_the_format_api() {
     let mock = MockServer::start().await;
     let doi = "10.5555/format.bibtex.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "A record rendered as BibTeX",
             "entry_type": "journal-article",
@@ -6924,10 +6773,9 @@ async fn format_citation_renders_bibtex_from_the_record_without_calling_the_form
         .expect(1)
         .mount(&mock)
         .await;
-    // /api/v1/format is NOT called for bibtex: the entry is rendered
+    // composition is NOT called for bibtex: the entry is rendered
     // in-process from the merged record.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
@@ -6959,10 +6807,9 @@ async fn format_citation_bibtex_always_writes_the_requested_doi_even_if_the_reco
     // row was imported from a .bib without one. The renderer used
     // to emit `@article` without `doi = {...}`, so an agent could
     // not round-trip the entry back to a DOI.
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "title": "A record that does not store the DOI itself",
             "authors": [{"family": "Example", "given": "A."}],
             "date": {"year": 2026}
@@ -6970,8 +6817,7 @@ async fn format_citation_bibtex_always_writes_the_requested_doi_even_if_the_reco
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
@@ -6997,10 +6843,9 @@ async fn format_citation_bibtex_always_writes_the_requested_doi_even_if_the_reco
 async fn format_citation_renders_ris_from_the_record() {
     let mock = MockServer::start().await;
     let doi = "10.5555/format.ris.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "A record exported as RIS",
             "entry_type": "journal-article",
@@ -7018,8 +6863,7 @@ async fn format_citation_renders_ris_from_the_record() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
@@ -7055,10 +6899,9 @@ async fn format_citation_renders_ris_from_the_record() {
 async fn format_citation_forwards_the_caller_locale_to_the_format_api() {
     let mock = MockServer::start().await;
     let doi = "10.5555/format.locale.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": doi,
             "title": "A paper in French format",
             "authors": [{"family": "Dupont", "given": "A."}],
@@ -7067,10 +6910,9 @@ async fn format_citation_forwards_the_caller_locale_to_the_format_api() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
-        .and(body_string_contains(r#""locale":"fr-FR""#))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Compose))
+        .and(peer::checks(|v| v["locale"] == "fr-FR"))
+        .respond_with(peer::reply(serde_json::json!({
             "plain": "Dupont, A. (2026). Un article.",
             "citations": [{"plain": "(Dupont, 2026)"}]
         })))
@@ -7116,8 +6958,7 @@ async fn format_citation_refuses_an_unknown_format_before_a_request() {
 #[tokio::test]
 async fn test_format_citation_rate_limited() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(429).set_body_string(format!(
             "Daily limit reached ({}/day). Resets in 5h.",
             crate::constants::FREE_DAILY_LOOKUPS
@@ -7141,8 +6982,7 @@ async fn test_format_citation_rate_limited() {
 #[tokio::test]
 async fn test_reverse_lookup_rate_limited() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
+    Mock::given(peer::is(Action::Ranking))
         .respond_with(ResponseTemplate::new(429).set_body_string("Daily limit reached"))
         .mount(&mock)
         .await;
@@ -7164,8 +7004,7 @@ async fn test_reverse_lookup_rate_limited() {
 #[tokio::test]
 async fn test_reverse_lookup_temporary_upstream_failure() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
+    Mock::given(peer::is(Action::Ranking))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("Retry-After", "0")
@@ -7194,8 +7033,7 @@ async fn test_reverse_lookup_temporary_upstream_failure() {
 #[tokio::test]
 async fn test_reverse_lookup_503_retries_reverse_once_without_resolve() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
+    Mock::given(peer::is(Action::Ranking))
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("Retry-After", "0")
@@ -7204,9 +7042,8 @@ async fn test_reverse_lookup_503_retries_reverse_once_without_resolve() {
         .expect(2)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Words))
+        .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "candidates": []
         })))
@@ -7232,8 +7069,7 @@ async fn test_reverse_lookup_503_retries_reverse_once_without_resolve() {
 #[tokio::test]
 async fn test_isbn_rate_limited() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/isbn"))
+    Mock::given(peer::is(Action::Isbn))
         .respond_with(ResponseTemplate::new(429).set_body_string("Daily limit reached"))
         .mount(&mock)
         .await;
@@ -7251,9 +7087,8 @@ async fn test_isbn_rate_limited() {
 async fn test_no_crossref_leak_in_errors() {
     let mock = MockServer::start().await;
     // 404 should not mention CrossRef
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(404))
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::Value::Null))
         .mount(&mock)
         .await;
 
@@ -7457,23 +7292,53 @@ fn entry_metadata_overrides_keep_untouched_fields() {
 }
 
 #[test]
-fn batch_resolve_body_tags_every_input_as_text() {
-    let body = batch_resolve_request_body(&["Einstein 1905".into(), "10.1/x".into()], true);
-    let inputs = body["inputs"].as_array().expect("inputs array");
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[0]["input"]["kind"], serde_json::json!("text"));
+fn batch_resolve_preserves_intent_text_and_provider_consent_without_requesting_an_async_job() {
+    let call = Call::resolve(&[
+        exchange::query("Einstein 1905", true),
+        exchange::query("10.1/x", true),
+    ])
+    .unwrap();
+    let message =
+        capnp::serialize::read_message(call.bytes(), capnp::message::ReaderOptions::new()).unwrap();
+    let request = message
+        .get_root::<ookcite_mcp::citation_capnp::request::Reader<'_>>()
+        .unwrap();
+    let ookcite_mcp::citation_capnp::request::Resolve(input) = request.which().unwrap() else {
+        panic!("expected synchronous batch")
+    };
+    let entries = input.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.get(0).get_intent().unwrap(), Intent::Citation);
     assert_eq!(
-        inputs[0]["input"]["text"],
-        serde_json::json!("Einstein 1905")
+        entries.get(0).get_text().unwrap().to_str().unwrap(),
+        "Einstein 1905"
     );
+    assert_eq!(entries.get(1).get_intent().unwrap(), Intent::Doi);
     assert_eq!(
-        inputs[1]["options"]["use_live_queries"],
-        serde_json::json!(true)
+        entries.get(1).get_text().unwrap().to_str().unwrap(),
+        "10.1/x"
     );
-    assert!(
-        body.get("async").is_none(),
-        "sync batch must not request a job: {body}"
+    assert!(entries.iter().all(|row| row.get_live()));
+}
+
+fn batch_frame(items: &[String], data: &serde_json::Value) -> anyhow::Result<String> {
+    let call = Call::resolve(
+        &items
+            .iter()
+            .map(|s| exchange::query(s, false))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let bytes = peer::send(
+        &peer::Input {
+            id: call.id(),
+            action: Action::Batch,
+            data: serde_json::Value::Null,
+        },
+        data,
     );
+    let answer = call.decode(&bytes)?;
+    Ok(exchange::batch_lines(items, &answer))
 }
 
 #[test]
@@ -7506,24 +7371,35 @@ fn batch_resolve_results_follow_input_order() {
             }
         ]
     });
-    let lines = format_batch_resolve_results(&citations, &payload);
+    assert!(
+        batch_frame(&citations, &payload).is_err(),
+        "a short or displaced response must be rejected as a whole"
+    );
+    let mut ordered = payload.clone();
+    ordered["results"] =
+        serde_json::json!([payload["results"][1],{"index":1},payload["results"][0]]);
+    let text = batch_frame(&citations, &ordered).unwrap();
+    let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert!(lines[0].starts_with("1. RESOLVED"), "{}", lines[0]);
-    assert!(lines[0].contains("doi:10.1103/physrevlett.126.195702"));
     assert!(
-        lines[1].starts_with("2. NO RESULT | second"),
-        "{}",
-        lines[1]
+        lines[0].starts_with("1. RESOLVED")
+            && lines[0].contains("doi:10.1103/physrevlett.126.195702"),
+        "{text}"
     );
     assert!(
-        lines[2].starts_with("3. ERROR | third | no candidates"),
-        "{}",
-        lines[2]
+        lines[1].starts_with("2. NO CONFIDENT MATCH | second"),
+        "{text}"
     );
+    assert!(
+        lines[2].starts_with("3. ERROR | third | ERROR: citation check incomplete"),
+        "{text}"
+    );
+    ordered["results"].as_array_mut().unwrap().swap(0, 2);
+    assert!(batch_frame(&citations, &ordered).is_err());
 }
 
 #[test]
-fn batch_resolve_marks_duplicate_response_indexes_as_aligned_errors() {
+fn batch_resolve_refuses_duplicate_positions_before_printing_any_record() {
     let citations = vec!["first".to_string(), "second".to_string()];
     let payload = serde_json::json!({
         "results": [
@@ -7546,26 +7422,20 @@ fn batch_resolve_marks_duplicate_response_indexes_as_aligned_errors() {
         ]
     });
 
-    let lines = format_batch_resolve_results(&citations, &payload);
-    assert_eq!(
-        lines[0],
-        "1. ERROR | first | response contained duplicate result index"
-    );
-    assert!(
-        lines[1].starts_with("2. RESOLVED | Second response"),
-        "{}",
-        lines[1]
-    );
-    assert!(!lines[0].contains("First response"));
-    assert!(!lines[0].contains("conflicting response"));
+    let failure = batch_frame(&citations, &payload).unwrap_err().to_string();
+    assert!(failure.contains("unexpected citation results"), "{failure}");
+    assert!(!failure.contains("First response") && !failure.contains("conflicting response"));
+    let mut duplicate = payload.clone();
+    duplicate["results"].as_array_mut().unwrap().truncate(2);
+    let error = batch_frame(&citations, &duplicate).unwrap_err().to_string();
+    assert!(error.contains("wrong result position"), "{error}");
 }
 
 #[tokio::test]
 async fn batch_resolve_refuses_over_the_sync_limit_without_calling_the_api() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve/batch"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Batch))
+        .respond_with(peer::reply(serde_json::json!({
             "results": []
         })))
         .expect(0)
@@ -8183,8 +8053,7 @@ fn promote_leaves_a_miss_and_records_an_absent_delay_as_null() {
 #[tokio::test]
 async fn resolve_query_reports_a_rate_limit_instead_of_a_miss() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
+    Mock::given(peer::is(Action::Words))
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("retry-after", "12")
@@ -8193,9 +8062,8 @@ async fn resolve_query_reports_a_rate_limit_instead_of_a_miss() {
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
         .expect(1)
         .mount(&mock)
         .await;
@@ -8215,8 +8083,7 @@ async fn resolve_query_reports_a_rate_limit_instead_of_a_miss() {
 async fn group_cite_reports_a_lookup_rate_limit() {
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("retry-after", "9")
@@ -8239,9 +8106,8 @@ async fn group_cite_reports_a_lookup_rate_limit() {
 }
 
 async fn mount_weak_local_reverse(mock: &MockServer) {
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([
             {
                 "metadata": {
                     "title": "Resource allocation based on redundancy models for high availability cloud",
@@ -8266,8 +8132,7 @@ fn live_rate_limit(seconds: &str) -> ResponseTemplate {
 async fn reverse_lookup_keeps_a_live_rate_limit_over_a_weak_hit() {
     let mock = MockServer::start().await;
     mount_weak_local_reverse(&mock).await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
+    Mock::given(peer::is(Action::Words))
         .respond_with(live_rate_limit("31"))
         .expect(1)
         .mount(&mock)
@@ -8295,14 +8160,12 @@ async fn reverse_lookup_keeps_a_live_rate_limit_over_a_weak_hit() {
 #[tokio::test]
 async fn reverse_lookup_reports_a_live_rate_limit_when_local_is_empty() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/reverse"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(peer::reply(serde_json::json!([])))
         .expect(1)
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
+    Mock::given(peer::is(Action::Words))
         .respond_with(live_rate_limit("32"))
         .expect(1)
         .mount(&mock)
@@ -8328,8 +8191,7 @@ async fn reverse_lookup_reports_a_live_rate_limit_when_local_is_empty() {
 async fn reverse_lookup_reports_a_live_rate_limit_when_live_is_forced() {
     let mock = MockServer::start().await;
     mount_weak_local_reverse(&mock).await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/resolve"))
+    Mock::given(peer::is(Action::Words))
         .respond_with(live_rate_limit("33"))
         .expect(1)
         .mount(&mock)
@@ -8367,16 +8229,14 @@ async fn import_plaintext_outlasts_a_restart_window() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/parse-citations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Parse))
+        .respond_with(peer::reply(serde_json::json!({
             "citations": [{"cleaned_text": "10.1038/restart-import"}]
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/restart-import",
             "title": "Stored Once",
             "authors": [{"family": "Ada", "given": "A."}],
@@ -9306,10 +9166,9 @@ fn assert_fixture_only(requests: &[wiremock::Request], allowed: &[&str]) {
 async fn providers_off_reaches_incomplete_without_an_outside_request() {
     let mock = MockServer::start().await;
     let doi = "10.5555/offline-incomplete";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(record_without_volume(doi)))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(record_without_volume(doi)))
         .expect(1)
         .mount(&mock)
         .await;
@@ -9340,7 +9199,7 @@ async fn providers_off_reaches_incomplete_without_an_outside_request() {
     assert_incomplete(&result);
     assert_no_outside_name(&seen);
     let requests = mock.received_requests().await.expect("recorded requests");
-    assert_fixture_only(&requests, &["/api/v1/lookup/doi"]);
+    assert_fixture_only(&requests, &["/api/citations"]);
 }
 
 #[tokio::test]
@@ -9348,10 +9207,9 @@ async fn local_provider_stubs_reach_incomplete_without_an_outside_request() {
     let mock = MockServer::start().await;
     let doi = "10.5555/stub-incomplete";
     let encoded = super::encode_path_segment(doi);
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(record_without_volume(doi)))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(record_without_volume(doi)))
         .expect(1)
         .mount(&mock)
         .await;
@@ -9411,7 +9269,7 @@ async fn local_provider_stubs_reach_incomplete_without_an_outside_request() {
     assert_incomplete(&result);
     assert_no_outside_name(&seen);
     let requests = mock.received_requests().await.expect("recorded requests");
-    assert_fixture_only(&requests, &["/api/v1/lookup/doi", "/handles/", "/works/"]);
+    assert_fixture_only(&requests, &["/api/citations", "/handles/", "/works/"]);
     let paths: Vec<_> = requests
         .iter()
         .map(|request| request.url.path().to_string())
@@ -9662,9 +9520,8 @@ async fn workspace_collections_handle_export_batch_add_and_409_conflict() {
         )
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1000/test",
             "title": "Test Paper"
         })))
@@ -9807,8 +9664,7 @@ async fn add_to_workspace_collection_propagates_auth_throttle_and_handles_blank_
     assert_eq!(blank, "No DOIs supplied.");
 
     let auth_mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "error": "unauthorized",
             "message": "Invalid API key"
@@ -9829,8 +9685,7 @@ async fn add_to_workspace_collection_propagates_auth_throttle_and_handles_blank_
     );
 
     let limit_mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
+    Mock::given(peer::is(Action::Doi))
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("retry-after", "30")
@@ -9867,10 +9722,9 @@ fn tool_result_after_promotion(text: &str) -> CallToolResult {
 async fn a_rejected_format_call_is_a_tool_error() {
     let mock = MockServer::start().await;
     let doi = "10.5555/format.reject.1";
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
             "id": "e1",
             "doi": doi,
             "title": "A paper the format route refuses",
@@ -9880,8 +9734,7 @@ async fn a_rejected_format_call_is_a_tool_error() {
         })))
         .mount(&mock)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
             "message": "entries[0].entry_type: unknown variant"
         })))
@@ -10055,15 +9908,25 @@ fn server_format_check(body: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-/// A /format responder that answers `reply` for a body the server would accept
-/// and a 422 for one it would reject.
+/// Validate the draft identity and kind decoded from the composition frame.
 fn strict_server(
     reply: serde_json::Value,
 ) -> impl Fn(&wiremock::Request) -> ResponseTemplate + Send + Sync + 'static {
     move |request: &wiremock::Request| {
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let mut body = peer::decode(request).unwrap().data;
+        for entry in body["entries"].as_array_mut().unwrap() {
+            let tag = entry["entry_type"].as_str().unwrap();
+            assert!(!tag.is_empty());
+            entry["entry_type"] = SERVER_ENTRY_NAMES
+                .iter()
+                .find(|(name, _)| name.to_ascii_lowercase() == tag)
+                .map_or_else(
+                    || serde_json::json!({"Other":tag}),
+                    |(name, _)| serde_json::json!(name),
+                );
+        }
         match server_format_check(&body) {
-            Ok(()) => ResponseTemplate::new(200).set_body_json(reply.clone()),
+            Ok(()) => peer::reply(reply.clone())(request),
             Err(message) => {
                 ResponseTemplate::new(422).set_body_json(serde_json::json!({ "message": message }))
             }
@@ -10083,14 +9946,21 @@ fn typed_record(doi: &str, entry_type: &str) -> serde_json::Value {
 }
 
 async fn mount_typed_lookup(mock: &MockServer, doi: &str, entry_type: &str) {
-    Mock::given(method("POST"))
-        .and(path("/api/v1/lookup/doi"))
-        .and(body_string_contains(doi))
-        .respond_with(ResponseTemplate::new(200).set_body_json(typed_record(doi, entry_type)))
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(typed_record(doi, entry_type)))
         .mount(mock)
         .await;
 }
 
+fn compositions(requests: &[wiremock::Request], action: Action) -> Vec<serde_json::Value> {
+    requests
+        .iter()
+        .filter_map(peer::decode)
+        .filter(|input| input.action == action)
+        .map(|input| input.data)
+        .collect()
+}
 fn posted_bodies(requests: &[wiremock::Request], route: &str) -> Vec<serde_json::Value> {
     requests
         .iter()
@@ -10119,8 +9989,7 @@ async fn format_citation_sends_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
     let doi = "10.5555/wire.format.1";
     mount_typed_lookup(&mock, doi, "book-chapter").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(strict_server(serde_json::json!({
             "plain": "Example (2026).",
             "citations": [{"plain": "(Example, 2026)"}]
@@ -10138,9 +10007,9 @@ async fn format_citation_sends_a_type_the_server_accepts() {
     let csl = server.format_citation(Parameters(args("csl"))).await;
     assert!(csl.contains("Reference: Example (2026)."), "{csl}");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/format");
+    let bodies = compositions(&requests, Action::Compose);
     assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "incollection");
 
     // BibTeX and RIS still read the raw provider type.
     let ris = server.format_citation(Parameters(args("ris"))).await;
@@ -10153,8 +10022,7 @@ async fn an_unknown_provider_type_is_sent_under_other() {
     let mock = MockServer::start().await;
     let doi = "10.5555/wire.format.2";
     mount_typed_lookup(&mock, doi, "peer-review").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(strict_server(serde_json::json!({
             "plain": "Review (2026).",
             "citations": [{"plain": "(Review, 2026)"}]
@@ -10173,11 +10041,8 @@ async fn an_unknown_provider_type_is_sent_under_other() {
 
     assert!(text.contains("Reference: Review (2026)."), "{text}");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/format");
-    assert_eq!(
-        bodies[0]["entries"][0]["entry_type"],
-        serde_json::json!({"Other": "peer-review"})
-    );
+    let bodies = compositions(&requests, Action::Compose);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "peer-review");
 }
 
 #[tokio::test]
@@ -10186,8 +10051,7 @@ async fn group_cite_sends_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
     let doi = "10.5555/wire.group.1";
     mount_typed_lookup(&mock, doi, "journal-article").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format/group-cite"))
+    Mock::given(peer::is(Action::Group))
         .respond_with(strict_server(
             serde_json::json!({"plain": "(Example, 2026)"}),
         ))
@@ -10203,8 +10067,9 @@ async fn group_cite_sends_a_type_the_server_accepts() {
 
     assert_eq!(text, "Grouped Citation: (Example, 2026)");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/format/group-cite");
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
+    let bodies = compositions(&requests, Action::Group);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "article");
+    assert_eq!(bodies[0]["indices"], serde_json::json!([0]));
 }
 
 #[tokio::test]
@@ -10213,8 +10078,7 @@ async fn batch_format_sends_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
     let doi = "10.5555/wire.batch.1";
     mount_typed_lookup(&mock, doi, "proceedings-article").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(strict_server(serde_json::json!({
             "entries": [{"intext_plain": "[1]", "bib_plain": "Example (2026)."}]
         })))
@@ -10232,8 +10096,8 @@ async fn batch_format_sends_a_type_the_server_accepts() {
 
     assert!(text.starts_with("[1] Example (2026)."), "{text}");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/format");
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InProceedings");
+    let bodies = compositions(&requests, Action::Compose);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "inproceedings");
 }
 
 #[tokio::test]
@@ -10242,8 +10106,7 @@ async fn citation_keys_send_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
     let doi = "10.5555/wire.keys.1";
     mount_typed_lookup(&mock, doi, "book-chapter").await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/citation-keys"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(strict_server(serde_json::json!({"keys": ["example2026"]})))
         .mount(&mock)
         .await;
@@ -10256,8 +10119,8 @@ async fn citation_keys_send_a_type_the_server_accepts() {
 
     assert!(text.contains("example2026"), "{text}");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/citation-keys");
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "InCollection");
+    let bodies = compositions(&requests, Action::Compose);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "incollection");
 }
 
 #[tokio::test]
@@ -10298,8 +10161,7 @@ async fn batch_add_sends_a_type_the_server_accepts() {
 #[tokio::test]
 async fn format_entries_csl_sends_a_type_the_server_accepts() {
     let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/format"))
+    Mock::given(peer::is(Action::Compose))
         .respond_with(strict_server(
             serde_json::json!({"plain": "Thesis (2026)."}),
         ))
@@ -10313,8 +10175,8 @@ async fn format_entries_csl_sends_a_type_the_server_accepts() {
 
     assert_eq!(text.unwrap(), "Thesis (2026).");
     let requests = mock.received_requests().await.expect("recorded");
-    let bodies = posted_bodies(&requests, "/api/v1/format");
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Thesis");
+    let bodies = compositions(&requests, Action::Compose);
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "thesis");
     assert_eq!(entry["entry_type"], "dissertation");
 }
 

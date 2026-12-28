@@ -736,10 +736,11 @@ mod tests {
             year_from,
         )
     }
+    use crate::server::test_peer::{self as peer, Action};
     use rmcp::model::{CallToolResult, ContentBlock};
     use rmcp::ServerHandler;
     use serde_json::json;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const CLAIM: &str =
@@ -796,9 +797,8 @@ mod tests {
     }
 
     async fn mount_corpus(mock: &MockServer, body: Value) {
-        Mock::given(method("GET"))
-            .and(path("/api/v1/search/enhanced"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        Mock::given(peer::is(Action::Topic))
+            .respond_with(peer::reply(body))
             .expect(1)
             .mount(mock)
             .await;
@@ -899,14 +899,17 @@ mod tests {
     #[tokio::test]
     async fn candidates_are_ranked_by_shared_words_and_say_why() {
         let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/search/enhanced"))
-            .and(query_param("q", claim_terms(CLAIM).join(" ")))
-            .and(query_param("limit", "8"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(corpus_hits()))
+        Mock::given(peer::is(Action::Topic))
+            .and(peer::checks(|v| {
+                v["text"] == claim_terms(CLAIM).join(" ")
+                    && v["limit"] == 8
+                    && !v["live"].as_bool().unwrap()
+            }))
+            .respond_with(peer::reply(corpus_hits()))
             .expect(1)
             .mount(&mock)
             .await;
+
         mount_crossref(&mock, "10.5555/demo.a", json!({"DOI": "10.5555/demo.a"})).await;
         mount_crossref(&mock, "10.5555/demo.b", json!({"DOI": "10.5555/demo.b"})).await;
         mount_crossref(
@@ -1102,8 +1105,7 @@ mod tests {
     #[tokio::test]
     async fn a_429_from_the_corpus_keeps_its_retry_after() {
         let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/search/enhanced"))
+        Mock::given(peer::is(Action::Topic))
             .respond_with(
                 ResponseTemplate::new(429)
                     .insert_header("retry-after", "60")
@@ -1130,8 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn a_402_from_the_corpus_keeps_its_retry_after() {
         let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/search/enhanced"))
+        Mock::given(peer::is(Action::Topic))
             .respond_with(
                 ResponseTemplate::new(402)
                     .insert_header("retry-after", "86400")
@@ -1172,19 +1173,24 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_corpus_body_is_refused_while_it_streams() {
         let mock = MockServer::start().await;
-        let mut body = corpus_hits();
-        body["padding"] = json!("x".repeat(crate::constants::PROVIDER_BODY_LIMIT + 1024));
-        mount_corpus(&mock, body).await;
+        let bytes = vec![0; ookcite_mcp::citations::MAX_REPLY + 1024];
+        Mock::given(peer::is(Action::Topic))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(bytes, ookcite_mcp::citations::MIME),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
 
         let text = plain_server(&mock).cite_text(Parameters(args(CLAIM))).await;
 
         assert!(
-            text.starts_with("ERROR corpus : provider response exceeded"),
+            text.starts_with("ERROR corpus : citation reply exceeds"),
             "{}",
             &text[..text.len().min(300)]
         );
         assert!(
-            text.contains(&crate::constants::PROVIDER_BODY_LIMIT.to_string()),
+            text.contains(&ookcite_mcp::citations::MAX_REPLY.to_string()),
             "{}",
             &text[..text.len().min(300)]
         );
@@ -1197,8 +1203,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_corpus_body_is_an_error_not_an_empty_answer() {
         let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/search/enhanced"))
+        Mock::given(peer::is(Action::Topic))
             .respond_with(ResponseTemplate::new(200).set_body_string("<html>maintenance</html>"))
             .mount(&mock)
             .await;

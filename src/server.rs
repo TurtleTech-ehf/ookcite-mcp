@@ -59,6 +59,8 @@ mod exchange;
 mod printing;
 mod probes;
 mod providers_io;
+#[cfg(test)]
+mod test_peer;
 mod topics;
 
 use probes::{
@@ -488,6 +490,11 @@ impl Server {
     /// of the batch is never converted to a missing DOI.
     async fn inspect_record(&self, doi: &str, batch: Option<exchange::Lookup>) -> DoiOutcome {
         let from_batch = match batch {
+            Some(Err(error))
+                if self.providers.is_some() && error.starts_with("TEMPORARY ERROR: 503 ") =>
+            {
+                Some(None)
+            }
             Some(Err(error)) => return DoiOutcome::Upstream(error),
             Some(Ok(Some(metadata))) if metadata["notice_current"] == true => {
                 let corpus_notices = exchange::notices(&metadata);
@@ -1265,12 +1272,14 @@ impl Server {
             Ok(answer) => answer,
             Err(error) => return error,
         };
-        let Some(row) = answer.rows.first() else {
-            return exchange::no_results(&answer);
+        let Some(row) = answer.rows.first().filter(|r| !r.candidates.is_empty()) else {
+            let message = exchange::no_results(&answer);
+            return if message.starts_with("ERROR") {
+                message
+            } else {
+                attach_original_query(&args.text, &message)
+            };
         };
-        if row.candidates.is_empty() {
-            return exchange::no_results(&answer);
-        }
         if let Some(doi) = row
             .candidates
             .first()
@@ -1328,7 +1337,7 @@ impl Server {
 
     #[tool(
         name = "format_citation",
-        description = "Format one DOI in a bibliography style. format is one of \"csl\" (default), \"bibtex\", \"ris\", or \"both\" (csl plus bibtex). CSL goes through OokCite's /api/v1/format with a style (apa, chicago-author-date, nature, ieee, ...) and a locale (en-US by default, pass fr-FR / de-DE / ja-JP / ... when the output should be in that language) and returns both the in-text marker and the full bibliography entry. BibTeX and RIS render in-process from the record validate_doi already fetched, so a single-DOI export does not spend a metered format call. Do not call Crossref or OpenAlex for a bibtex entry: this tool reads the same OokCite/Crossref/DataCite record and writes the same shape as a collection export. No API key required (anonymous daily cap applies). Prefer batch_format for many DOIs.",
+        description = "Format one DOI in a bibliography style. format is one of \"csl\" (default), \"bibtex\", \"ris\", or \"both\" (csl plus bibtex). CSL uses the citation service with a style (apa, chicago-author-date, nature, ieee, ...) and a locale (en-US by default, pass fr-FR / de-DE / ja-JP / ... when the output should be in that language) and returns both the in-text marker and the full bibliography entry. BibTeX and RIS render in-process from the record validate_doi already fetched, so a single-DOI export does not spend a metered format call. Do not call Crossref or OpenAlex for a bibtex entry: this tool reads the same OokCite/Crossref/DataCite record and writes the same shape as a collection export. No API key required (anonymous daily cap applies). Prefer batch_format for many DOIs.",
         annotations(
             title = "Format citation",
             read_only_hint = true,

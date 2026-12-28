@@ -186,7 +186,13 @@ pub(super) fn answer(call: &Call, p: wire::reply::Reader<'_>) -> Result<Answer> 
         generation: p.get_generation(),
         policy: p.get_policy(),
         outcome: p.get_outcome()?,
-        notice_state: p.get_notice_state()?,
+        notice_state: if p.get_notice_state()? == NoticeState::Current
+            && editions.values().any(|(_, m)| m["notice_current"] != true)
+        {
+            NoticeState::Partial
+        } else {
+            p.get_notice_state()?
+        },
         sequence: p.get_notice_sequence(),
         checked: p.get_checked(),
         through: p.get_through(),

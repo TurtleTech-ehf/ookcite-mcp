@@ -290,6 +290,7 @@ pub(super) fn discovery_routers() -> rmcp::handler::server::tool::ToolRouter<Ser
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::test_peer::{self as peer, Action};
     use std::collections::HashSet;
 
     #[test]
@@ -566,9 +567,8 @@ mod provider_status_tests {
         let mock = MockServer::start().await;
         registered(&mock, "10.5555/x.6").await;
         answer(&mock, format!("/works/{}", enc("10.5555/x.6")), 402, "60").await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        Mock::given(peer::is(Action::Doi))
+            .respond_with(peer::reply(json!({
                 "doi": "10.5555/x.6", "title": "From the OokCite record"
             })))
             .mount(&mock)
@@ -857,9 +857,8 @@ pub(super) mod test_support {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(mock)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/lookup/doi"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"doi": doi})))
+        Mock::given(peer::is(Action::Doi))
+            .respond_with(peer::reply(json!({"doi": doi})))
             .mount(mock)
             .await;
     }
