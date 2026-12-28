@@ -1094,6 +1094,53 @@ mod tests {
     }
 
     #[test]
+    fn ambiguity_survives_a_matching_title_in_every_position() {
+        use crate::resolve_helpers::format_batch_resolve_results;
+
+        let title = "Changes in ocean currents through the North Atlantic";
+        let record = record(title, &[("Lake", "A")], 2026, "Ocean", "10.5050/water");
+        let candidate = json!({"metadata": record, "score": 999.0});
+        for status in [
+            "ambiguous",
+            "ranked",
+            "partial",
+            "unresolved",
+            "manual",
+            "failed",
+            "",
+        ] {
+            let mut response = json!({
+                "verification": {"status": status},
+                "candidates": [candidate],
+                "paper": record,
+                "match_type": "exact",
+                "index": 1
+            });
+            assert_eq!(
+                choose(title, &response, std::slice::from_ref(&candidate)),
+                TextMatch::Closest(record.clone()),
+                "{status}"
+            );
+            assert!(super::taken_answer(title, &response).is_none(), "{status}");
+            response.as_object_mut().unwrap().remove("paper");
+            let mut first = response.clone();
+            first["index"] = json!(0);
+            let lines = format_batch_resolve_results(
+                &[title.to_owned(), title.to_owned()],
+                &json!({"results": [response, first]}),
+            );
+            assert_eq!(lines.len(), 2);
+            for (index, line) in lines.iter().enumerate() {
+                assert!(
+                    line.starts_with(&format!("{}. NO CONFIDENT MATCH", index + 1)),
+                    "{line}"
+                );
+                assert!(line.contains(title), "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn a_verified_answer_by_another_author_loses_to_the_cited_one() {
         let citation = "Vaswani et al. Attention is all you need. NeurIPS 2017";
         let payload = json!({
