@@ -212,11 +212,6 @@ impl DoiLookup {
     }
 }
 
-/// Only an OokCite 404 continues to the publisher. A 429, 401, or 5xx stays an error.
-pub(super) fn corpus_response_is_a_miss(status: reqwest::StatusCode) -> bool {
-    status.as_u16() == 404
-}
-
 pub(super) fn member_failure_is_degraded(reason: &str) -> bool {
     reason.contains("RATE LIMITED")
         || reason.contains("TIMEOUT")

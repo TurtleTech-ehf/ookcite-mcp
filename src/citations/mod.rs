@@ -6,10 +6,12 @@ use capnp::{message, serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wire::{Intent, Operation};
 
+mod control;
 mod documents;
 mod draft;
 mod read;
 mod record;
+pub use control::{Coverage, Filters};
 pub use documents::{Fragment, Issue, Normalized, Printed, Printing, Style};
 pub use read::{Answer, Hit, Resolution};
 
@@ -37,6 +39,7 @@ pub struct Query<'a> {
     pub year_min: u16,
     pub year_max: u16,
     pub live: bool,
+    pub filters: Option<Filters<'a>>,
 }
 
 impl<'a> Query<'a> {
@@ -57,6 +60,7 @@ impl<'a> Query<'a> {
             year_min: 0,
             year_max: 0,
             live: false,
+            filters: None,
         }
     }
 
@@ -77,6 +81,10 @@ impl<'a> Query<'a> {
             "invalid publication window"
         );
         ensure!(self.authors.len() <= 64, "too many names");
+        if let Some(f) = &self.filters {
+            ensure!(self.intent == Intent::Topic, "expected a topic");
+            f.write(p.reborrow().init_filters())?;
+        }
         p.set_intent(self.intent);
         p.set_live(self.live);
         p.set_year(self.year);
@@ -175,6 +183,7 @@ impl Call {
         Self::encode(Operation::Resolve, items.len(), MAX_BATCH, |p| {
             let mut q = p.init_resolve(items.len() as u32);
             for (i, item) in items.iter().enumerate() {
+                ensure!(item.filters.is_none(), "filter on a resolution");
                 item.write(q.reborrow().get(i as u32))?;
             }
             Ok(())
@@ -219,12 +228,15 @@ impl Call {
             "expected a binary citation reply"
         );
         let size = response.content_length().unwrap_or_default();
-        ensure!(size <= MAX_REPLY as u64, "citation reply too large");
+        ensure!(
+            size <= MAX_REPLY as u64,
+            "citation reply exceeds {MAX_REPLY} bytes"
+        );
         let mut body = Vec::with_capacity(size as usize);
         while let Some(chunk) = response.chunk().await? {
             ensure!(
                 chunk.len() <= MAX_REPLY - body.len(),
-                "citation reply too large"
+                "citation reply exceeds {MAX_REPLY} bytes"
             );
             body.extend_from_slice(&chunk);
         }

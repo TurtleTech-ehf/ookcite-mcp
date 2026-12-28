@@ -52,6 +52,7 @@ impl Endpoint {
 }
 
 // --- Lookup & validation ---
+pub const CITATIONS: Endpoint = Endpoint::new("POST", "/api/citations");
 pub const LOOKUP_DOI: Endpoint = Endpoint::new("POST", "/api/v1/lookup/doi");
 pub const LOOKUP_ISBN: Endpoint = Endpoint::new("POST", "/api/v1/lookup/isbn");
 pub const REVERSE: Endpoint = Endpoint::new("POST", "/api/v1/reverse");
@@ -163,6 +164,7 @@ pub const WORKSPACE_COLLECTION_EXPORT_BIB: Endpoint = Endpoint::new(
 
 /// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
 pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
+    CITATIONS,
     RIDLEY_INBOX,
     RIDLEY_LIBRARIES,
     LIBRARY_FLAGS,
