@@ -195,6 +195,39 @@ impl Call {
         })
     }
 
+    pub fn attach(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request
+            .header(reqwest::header::ACCEPT, MIME)
+            .header(reqwest::header::CONTENT_TYPE, MIME)
+            .body(self.bytes.clone())
+    }
+
+    pub async fn receive(mut response: reqwest::Response) -> Result<Vec<u8>> {
+        let mut media = response
+            .headers()
+            .get_all(reqwest::header::CONTENT_TYPE)
+            .iter();
+        let kind = media
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next());
+        ensure!(
+            media.next().is_none() && kind.is_some_and(|s| s.trim().eq_ignore_ascii_case(MIME)),
+            "expected a binary citation reply"
+        );
+        let size = response.content_length().unwrap_or_default();
+        ensure!(size <= MAX_REPLY as u64, "citation reply too large");
+        let mut body = Vec::with_capacity(size as usize);
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= MAX_REPLY - body.len(),
+                "citation reply too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     pub fn decode(&self, bytes: &[u8]) -> Result<Answer> {
         let message = self.frame(bytes)?;
         read::answer(self, self.reply(&message)?)
