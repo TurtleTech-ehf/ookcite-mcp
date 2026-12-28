@@ -170,3 +170,192 @@ fn bounded_text_and_filters_stay_structured() {
     q.year_max = 2001;
     assert!(Call::search(&q, 10, "").is_err());
 }
+
+#[tokio::test]
+async fn receive_only_bounded_binary_messages_and_reuse_the_request_on_a_retry() {
+    use ookcite_mcp::citations::MIME;
+    let call = request();
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let req = call
+            .attach(client.post("https://example.invalid/api/citations"))
+            .build()
+            .unwrap();
+        assert_eq!(req.headers()["Accept"], MIME);
+        assert_eq!(req.headers()["Content-Type"], MIME);
+        assert_eq!(req.body().unwrap().as_bytes().unwrap(), call.bytes());
+    }
+    let response = |mime: &str, size: usize| {
+        reqwest::Response::from(
+            http::Response::builder()
+                .header("Content-Type", mime)
+                .body(vec![0; size])
+                .unwrap(),
+        )
+    };
+    assert!(Call::receive(response("application/json", 128))
+        .await
+        .is_err());
+    assert!(Call::receive(response(MIME, MAX_REPLY + 1)).await.is_err());
+    let good = reply(&call, pair);
+    let r = reqwest::Response::from(
+        http::Response::builder()
+            .header("Content-Type", "Application/X-Capnp; charset=binary")
+            .body(good.clone())
+            .unwrap(),
+    );
+    assert_eq!(Call::receive(r).await.unwrap(), good);
+}
+
+#[test]
+fn a_partial_or_stale_notice_stream_cannot_clear_a_warning() {
+    let call = request();
+    for (outcome, state, cleared) in [
+        (Outcome::Incomplete, wire::NoticeState::Current, false),
+        (Outcome::Ok, wire::NoticeState::Stale, false),
+        (Outcome::Ok, wire::NoticeState::Current, true),
+    ] {
+        let raw = reply(&call, |mut p| {
+            pair(p.reborrow());
+            p.set_outcome(outcome);
+            p.set_notice_state(state);
+            p.set_notice_sequence(2);
+            p.set_through(19);
+            p.set_checked(20);
+            let mut notes = p.init_notices(2);
+            for i in 0..2 {
+                let mut n = notes.reborrow().get(i);
+                n.set_id(["withdraw", "restore"][i as usize]);
+                n.set_kind(
+                    [
+                        wire::NoticeKind::Withdrawal,
+                        wire::NoticeKind::Reinstatement,
+                    ][i as usize],
+                );
+                n.set_sequence(u64::from(i + 1));
+                n.set_source("Publisher");
+                n.set_observed(u64::from(i + 10));
+                n.set_target(KEY);
+                if i == 1 {
+                    n.set_supersedes("withdraw");
+                }
+            }
+        });
+        let answer = call.decode(&raw).unwrap();
+        let item = &answer.rows[0].candidates[0].metadata;
+        assert_eq!(answer.current(), cleared);
+        assert_eq!(item["notices"][0]["superseded"], cleared);
+        assert_eq!(item["retracted"].as_bool().unwrap_or(false), !cleared);
+    }
+}
+
+#[test]
+fn a_printing_request_keeps_locators_and_does_not_serialize_private_state() {
+    use serde_json::json;
+    let article = json!({"entry_type":"Article","id":"private-id","title":"A","doi":"10.1234/a",
+      "eid":"00007","date":{"year":2008,"month":9},"authors":[{"family":"North","given":"A."}],
+      "access_link":"private-link","user_id":"private-user","notes":"private-note"});
+    let chapter = json!({"entry_type":"InCollection","title":"B","booktitle":"Book",
+        "isbn":"9780262033848","chapter":"6","pages":"22-49"});
+    let call = Call::compose(&[article, chapter], "apa", "en-US", false).unwrap();
+    let msg = serialize::read_message(call.bytes(), message::ReaderOptions::new()).unwrap();
+    let request = msg.get_root::<wire::request::Reader<'_>>().unwrap();
+    let wire::request::Compose(body) = request.which().unwrap() else {
+        panic!("wrong operation")
+    };
+    let body = body.unwrap();
+    assert!(!body.get_complete());
+    assert!(!body.has_indices());
+    let rows = body.get_records().unwrap();
+    assert_eq!(rows.len(), 2);
+    let item = rows.get(0).get_edition().unwrap();
+    assert_eq!(item.get_month(), 9);
+    assert_eq!(
+        item.get_authors()
+            .unwrap()
+            .get(0)
+            .get_family()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "North"
+    );
+    let wire::edition::Article(number) = item.which().unwrap() else {
+        panic!("lost article number")
+    };
+    assert_eq!(number.unwrap().to_str().unwrap(), "00007");
+    let other = rows.get(1).get_edition().unwrap();
+    assert_eq!(other.get_container().unwrap().to_str().unwrap(), "Book");
+    assert_eq!(
+        other
+            .get_ids()
+            .unwrap()
+            .get(0)
+            .get_scheme()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "container-isbn"
+    );
+    assert!(!String::from_utf8_lossy(call.bytes()).contains("private-"));
+    let valid = reply(&call, |mut p| {
+        let mut printed = p.reborrow().init_printing();
+        printed.set_plain("Both");
+        let mut items = printed.init_entries(2);
+        for i in 0..2 {
+            let mut item = items.reborrow().get(i);
+            item.set_key(rows.get(i).get_id().unwrap());
+            item.set_bib_plain("One");
+            item.set_intext_plain("(North)");
+        }
+    });
+    let printed = call.printing(&valid).unwrap();
+    assert_eq!(printed.plain, "Both");
+    assert_eq!(printed.entries[1].intext, "(North)");
+    let short = reply(&call, |p| {
+        p.init_printing().init_entries(1);
+    });
+    assert!(call.printing(&short).is_err());
+    assert!(Call::compose(&[], "apa", "en-US", true).is_err());
+}
+
+#[test]
+fn styles_segments_and_import_are_distinct_bounded_reads() {
+    let styles = Call::styles("physics", 80, 20).unwrap();
+    assert!(Call::styles("physics", 0, 0).is_err());
+    let raw = reply(&styles, |p| {
+        let mut a = p.init_styles(1).get(0);
+        a.set_id("aps");
+        a.set_title("Physical Review");
+    });
+    assert_eq!(styles.style_list(&raw).unwrap()[0].id, "aps");
+    let parse = Call::segment("North. Ice. 2024").unwrap();
+    assert!(parse.fragments(&raw).is_err());
+    let raw = reply(&parse, |p| {
+        let mut f = p.init_fragments(1).get(0);
+        f.set_source("North. Ice. 2024");
+        f.set_family("apa");
+        let mut d = f.init_record().init_edition();
+        d.set_key("local:0");
+        d.set_revision(1);
+        d.set_title("Ice");
+        d.set_year(2024);
+    });
+    let lines = parse.fragments(&raw).unwrap();
+    assert_eq!(lines[0].source, "North. Ice. 2024");
+    assert_eq!(lines[0].record.as_ref().unwrap()["title"], "Ice");
+    let normal = Call::normalize("ris", "TY  - BOOK\nTI  - Ice\nER  -").unwrap();
+    assert!(Call::normalize("unknown", "Ice").is_err());
+    let raw = reply(&normal, |p| {
+        let mut n = p.init_normalized();
+        n.set_bibtex("@book{ice, title={Ice}}");
+        n.set_count(1);
+        let mut issue = n.init_unread_dates(1).get(0);
+        issue.set_line(2);
+        issue.set_reason("date");
+    });
+    let data = normal.normalized(&raw).unwrap();
+    assert_eq!(data.count, 1);
+    assert_eq!(data.unread_dates[0].line, 2);
+    assert_eq!(data.bibtex, "@book{ice, title={Ice}}");
+}
