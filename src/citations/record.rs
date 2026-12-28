@@ -171,7 +171,7 @@ pub(super) fn dictionary(p: wire::reply::Reader<'_>) -> Result<Dictionary> {
             bail!("unknown notice subject")
         };
         let mut replaced = HashSet::new();
-        if p.get_notice_state()? == NoticeState::Current {
+        if p.get_outcome()? == wire::Outcome::Ok && p.get_notice_state()? == NoticeState::Current {
             for n in &history {
                 if let Some(key) = n["supersedes"].as_str().filter(|s| !s.is_empty()) {
                     replaced.insert(key.to_owned());

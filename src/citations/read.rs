@@ -21,7 +21,8 @@ pub struct Answer {
 
 impl Answer {
     pub fn current(&self) -> bool {
-        self.notice_state == NoticeState::Current
+        self.outcome == Outcome::Ok
+            && self.notice_state == NoticeState::Current
             && self.through > 0
             && self.checked >= self.through
     }
