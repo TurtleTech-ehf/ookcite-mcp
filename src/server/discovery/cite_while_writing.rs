@@ -664,7 +664,9 @@ impl Server {
             Ok(page) => page,
             Err(error) => return error,
         };
-        let row = &page.rows[0];
+        let Some(row) = page.rows.first() else {
+            return exchange::no_results(&page);
+        };
         if row.candidates.is_empty()
             && (page.outcome == Outcome::Incomplete || exchange::issue(row).is_some())
         {

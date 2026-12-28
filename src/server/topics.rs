@@ -73,7 +73,9 @@ fn names(counts: BTreeMap<String, usize>) -> String {
 }
 
 fn render(page: &Answer, args: &EnhancedSearchArgs) -> String {
-    let row = &page.rows[0];
+    let Some(row) = page.rows.first() else {
+        return exchange::no_results(page);
+    };
     if row.candidates.is_empty() {
         return exchange::no_results(page);
     }
