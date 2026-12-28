@@ -298,26 +298,14 @@ pub fn format_resolve_candidates(query: &str, candidates: &[serde_json::Value]) 
 }
 
 pub fn resolve_payload_metadata(payload: &serde_json::Value) -> Option<serde_json::Value> {
-    if let Some(paper) = payload.get("paper").cloned() {
-        return Some(paper);
-    }
-
-    let verified = payload
-        .get("verification")
-        .and_then(|value| value.get("status"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|status| status.eq_ignore_ascii_case("verified"));
-
-    if !verified {
-        return None;
-    }
-
-    payload
-        .get("candidates")
-        .and_then(|value| value.as_array())
-        .and_then(|candidates| candidates.first())
-        .and_then(|candidate| candidate.get("metadata"))
-        .cloned()
+    (payload["verification"]["status"] == "verified")
+        .then(|| {
+            payload
+                .get("paper")
+                .filter(|record| record.is_object())
+                .cloned()
+        })
+        .flatten()
 }
 
 /// The DOI a metadata object names, lowercased and bare.
