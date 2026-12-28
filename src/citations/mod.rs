@@ -6,8 +6,11 @@ use capnp::{message, serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wire::{Intent, Operation};
 
+mod documents;
+mod draft;
 mod read;
 mod record;
+pub use documents::{Fragment, Issue, Normalized, Printed, Printing, Style};
 pub use read::{Answer, Hit, Resolution};
 
 pub const MIME: &str = "application/x-capnp";
