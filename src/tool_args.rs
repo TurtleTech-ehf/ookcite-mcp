@@ -430,34 +430,34 @@ pub struct NormalizeBibliographyArgs {
 pub struct EnhancedSearchArgs {
     /// Search query text (title words, author names, topic, or a full citation string). Pass "*" when only the filters matter (e.g. "every work in Nature since 2026-10-01").
     pub q: String,
-    /// Maximum matches to return (default: 20)
+    /// Number of matches on the page, 1 to 50. The default is 20.
     #[serde(default = "default_enhanced_limit")]
     pub limit: u32,
-    /// Offset into the ranked match list (default: 0)
+    /// Offset into the ranked match list from 0 to 1000
     #[serde(default)]
     pub offset: u32,
-    /// When true, include the aggregated author facet (name, count, publication years)
+    /// Include author names and work counts from this page
     #[serde(default)]
     pub include_authors: bool,
-    /// When true, include the aggregated category/topic facet
+    /// Include topic counts from this page
     #[serde(default)]
     pub include_categories: bool,
-    /// When true, include aggregate citation statistics over the whole result set
+    /// Summarize citations on this page and count missing observations
     #[serde(default)]
     pub include_citation_stats: bool,
-    /// Keep only works first indexed on or after this date. ISO date (YYYY-MM-DD) or ISO-8601 instant. Use this for a related-work watch: "new since the last run".
+    /// Keep only works registered on or after this date. ISO date (YYYY-MM-DD) or ISO-8601 instant. Use this for a related-work watch: "new since the last run".
     #[serde(default)]
     pub created_after: Option<String>,
     /// Keep only works whose published date is on or after this date. ISO date or ISO-8601 instant. Use this for a topic watch that follows embargoes.
     #[serde(default)]
     pub published_after: Option<String>,
-    /// Keep only works in this container (journal name, book series, or conference). Compared after the same abbreviation expansion validate_doi uses.
+    /// Keep only works in this container (journal name, book series, or conference).
     #[serde(default)]
     pub container: Option<String>,
     /// Keep only DOIs whose prefix is this value (e.g. "10.1038" for Nature). Trailing slash is ignored.
     #[serde(default)]
     pub doi_prefix: Option<String>,
-    /// Order the matches. "relevance" (default, lexical rank) or "date" (newest first by published date, then indexed date).
+    /// Order the matches. "relevance" (default, lexical rank) or "date" (newest first by publication date, then registration date).
     #[serde(default)]
     pub sort: Option<String>,
 }

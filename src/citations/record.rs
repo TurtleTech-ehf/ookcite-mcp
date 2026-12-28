@@ -134,7 +134,10 @@ pub(super) fn dictionary(p: wire::reply::Reader<'_>) -> Result<Dictionary> {
     );
     let mut result = HashMap::new();
     for e in records.iter() {
-        let record = metadata(e)?;
+        let mut record = metadata(e)?;
+        record["notice_current"] = (p.get_outcome()? == wire::Outcome::Ok
+            && p.get_notice_state()? == NoticeState::Current)
+            .into();
         let key = record["id"].as_str().unwrap_or_default().to_owned();
         ensure!(
             result.insert(key, (e.get_revision(), record)).is_none(),
@@ -188,6 +191,35 @@ pub(super) fn dictionary(p: wire::reply::Reader<'_>) -> Result<Dictionary> {
         if retracted {
             record["retracted"] = true.into();
         }
+    }
+    let indexed = p.get_indexed()?;
+    ensure!(
+        indexed.len() <= 50
+            && (indexed.is_empty() || p.get_operation()? == wire::Operation::Search),
+        "unexpected discovery facts"
+    );
+    let mut subjects = HashSet::new();
+    for fact in indexed.iter() {
+        let key = fact.get_key()?.to_str()?;
+        ensure!(subjects.insert(key), "duplicate discovery facts");
+        let Some((_, record)) = result.get_mut(key) else {
+            bail!("unknown discovery subject");
+        };
+        if fact.get_registered_ms() > 0 {
+            record["registered_ms"] = fact.get_registered_ms().into();
+        }
+        let terms = fact.get_topics()?;
+        ensure!(terms.len() <= 64, "too many topics");
+        let mut topics = Vec::new();
+        for t in terms.iter() {
+            let name = t?.to_str()?;
+            ensure!(
+                !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control),
+                "invalid topic"
+            );
+            topics.push(name);
+        }
+        record["topics"] = topics.into();
     }
     for m in metrics.iter() {
         let key = m.get_key()?.to_str()?;

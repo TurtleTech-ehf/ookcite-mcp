@@ -17,31 +17,29 @@ use crate::collection_entries::{
 };
 use crate::constants::{
     api_base_url, build_api_client, rate_limit_hint, refused_key_notice, setup_help_block,
-    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS,
-    MIN_CONFIDENT_REVERSE_LOOKUP_SCORE, MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
+    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MUTATE_BATCH_CONCURRENCY,
+    SYNC_BATCH_RESOLVE_LIMIT,
 };
-use crate::entry_type::{wire_entries, wire_entry};
+use crate::entry_type::wire_entries;
 use crate::http_error::{
-    classify_collection_create_failure, classify_lookup_doi_failure, error_detail, failure_text,
-    is_promoted_status, prefixed_failure, severe_lookup_message, upstream_failure_report,
+    classify_collection_create_failure, error_detail, failure_text, prefixed_failure,
+    severe_lookup_message, upstream_failure_report,
 };
 use crate::inbound_auth;
 use crate::named_record::{self, TextMatch};
 use crate::overrides;
 use crate::plaintext::{
-    attach_original_query, citation_units_from_parse_payload, collection_entry_metadata,
-    detect_bibliography_kind, export_kind, optional_collection_name, render_bibtex_entries,
-    split_plaintext_citations, BibliographyKind, ExportKind,
+    attach_original_query, collection_entry_metadata, detect_bibliography_kind, export_kind,
+    optional_collection_name, render_bibtex_entries, split_plaintext_citations, BibliographyKind,
+    ExportKind,
 };
 use crate::policy::{self, block_mutate};
-use crate::resolve_helpers::{
-    batch_resolve_request_body, classify_reverse_lookup_response, excerpt,
-    format_batch_resolve_results, format_resolve_candidates, lookup_doi_with_retry,
-    resolve_payload_metadata, resolve_text_body, resolver_answer_agrees_with_ranking,
-    reverse_lookup_resolve_body, send_reverse_with_one_retry, BatchItem, BatchOutcome,
-};
+use crate::resolve_helpers::{excerpt, BatchItem, BatchOutcome};
 use crate::tool_args::*;
+use exchange::Use;
 use futures::{stream, FutureExt, StreamExt};
+use ookcite_mcp::citation_capnp::Intent;
+use ookcite_mcp::citations::{Call, Query};
 use ookcite_mcp::endpoints::{self, Endpoint};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::service::RequestContext;
@@ -57,17 +55,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 mod discovery;
+mod exchange;
+mod printing;
 mod probes;
 mod providers_io;
+mod topics;
 
 use probes::{
     classify_write_probe, probe_collection_id, probe_entry_id, read_probe_body,
     redact_probe_summary,
 };
 use providers_io::{
-    corpus_response_is_a_miss, handle_verdict, member_failure_is_degraded, provider_client,
-    provider_failure, provider_read_error, provider_send_error, read_capped_body, AuditAccess,
-    ProviderRead,
+    handle_verdict, member_failure_is_degraded, provider_client, provider_failure,
+    provider_read_error, provider_send_error, read_capped_body, AuditAccess, ProviderRead,
 };
 pub(crate) use providers_io::{read_capped_api_body, transport_cause, DoiLookup, DoiSource};
 
@@ -182,29 +182,6 @@ fn is_publisher_backed(meta: &serde_json::Value) -> bool {
                     .is_some_and(|family| !family.trim().is_empty())
             })
         })
-}
-
-/// Mark a ranked list as below the confidence threshold without erasing it.
-///
-/// The old code replaced a weak hit with "No confident matches found",
-/// which left the agent with nothing to pick between. The near misses are
-/// what the caller would disambiguate, so they are kept with a header that
-/// names the threshold and the top rank-score.
-fn low_confidence_header(ranked: &str) -> String {
-    let top = ranked
-        .lines()
-        .find(|line| line.trim_start().starts_with("1. "))
-        .and_then(|line| {
-            let open = line.find("[confidence:")?;
-            let rest = &line[open + "[confidence:".len()..];
-            let close = rest.find(']')?;
-            Some(rest[..close].to_string())
-        })
-        .unwrap_or_else(|| "0".into());
-    format!(
-        "LOW CONFIDENCE (top rank-score {top} below threshold {:.0}; disambiguate from the list, do not cite without verifying)\n{ranked}",
-        MIN_CONFIDENT_REVERSE_LOOKUP_SCORE
-    )
 }
 
 #[derive(Clone)]
@@ -388,32 +365,38 @@ impl Server {
         let cache_scope = inbound_auth::cache_scope_key();
         if let Some(scope) = cache_scope.as_deref() {
             if let Some(cached) = self.doi_cache.get_valid_with_timing_for_scope(scope, doi) {
-                return Ok(DoiLookup {
-                    metadata: cached.metadata,
-                    retrieved_at: cached.retrieved_at,
-                    from_cache: true,
-                    source: DoiSource::Corpus,
-                    // The pre-merge stored row and the raw provider
-                    // record cached on the first fetch are returned on
-                    // the hit, so the structured record built here has
-                    // the same per-field provenance, confidence, and
-                    // consistency warnings a fresh lookup would have
-                    // produced. The first version of this cache dropped
-                    // both, which left a cache hit without ORCID,
-                    // abstract, license, retraction, or the "live
-                    // provider agrees with OokCite" provenance tag.
-                    stored_before_merge: cached.stored_before_merge,
-                    provider_record: cached.provider_record,
-                });
+                if self
+                    .current_cache(
+                        cached
+                            .stored_before_merge
+                            .as_ref()
+                            .unwrap_or(&cached.metadata),
+                    )
+                    .await?
+                {
+                    return Ok(DoiLookup {
+                        metadata: cached.metadata,
+                        retrieved_at: cached.retrieved_at,
+                        from_cache: true,
+                        source: DoiSource::Corpus,
+                        // The pre-merge stored row and the raw provider
+                        // record cached on the first fetch are returned on
+                        // the hit, so the structured record built here has
+                        // the same per-field provenance, confidence, and
+                        // consistency warnings a fresh lookup would have
+                        // produced. The first version of this cache dropped
+                        // both, which left a cache hit without ORCID,
+                        // abstract, license, retraction, or the "live
+                        // provider agrees with OokCite" provenance tag.
+                        stored_before_merge: cached.stored_before_merge,
+                        provider_record: cached.provider_record,
+                    });
+                }
             }
         }
         self.require_registered(doi).await?;
-        let r = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let raw: serde_json::Value = read_capped_api_json(resp, API_JSON_BODY_LIMIT)
-                    .await
-                    .map_err(|error| format!("ERROR {doi} : {error}"))?;
+        match self.lookup(doi).await? {
+            Some(raw) => {
                 let mut meta = raw.clone();
                 let mut provider_record = None;
                 if self.providers.is_some() {
@@ -450,15 +433,11 @@ impl Server {
                     provider_record,
                 })
             }
-            Ok(resp) if corpus_response_is_a_miss(resp.status()) => {
-                // Registered DOI (require_registered passed) but the OokCite
-                // corpus has no entry. The old path reported INVALID and
-                // stopped, which is where agents learned to bypass this
-                // server for the registrar record they already have. Try the
-                // publisher directly and return a NotInCorpus lookup when
-                // Crossref or DataCite has it; otherwise classify as before.
+            None => {
+                // Only a complete, explicit miss is eligible for publisher fallback.
+                let missing = format!("INVALID {doi} : no registered corpus record");
                 if self.providers.is_none() {
-                    return Err(classify_lookup_doi_failure(resp, doi).await);
+                    return Err(missing);
                 }
                 match self.provider_record(doi).await {
                     Ok(Some(record)) => {
@@ -475,15 +454,13 @@ impl Server {
                             provider_record: Some(record),
                         })
                     }
-                    Ok(None) => Err(classify_lookup_doi_failure(resp, doi).await),
+                    Ok(None) => Err(missing),
                     // A provider throttle, timeout, or payment wall must
                     // reach the caller: it is not a miss and it is not an
                     // invalid DOI.
                     Err(error) => Err(error),
                 }
             }
-            Ok(resp) => Err(classify_lookup_doi_failure(resp, doi).await),
-            Err(e) => Err(format!("ERROR {doi} : {}", policy::scrub_error(&e))),
         }
     }
 
@@ -493,161 +470,55 @@ impl Server {
             .map(|lookup| lookup.metadata)
     }
 
-    /// Maximum identifiers per `GET /api/v1/library/flags` batch.
-    const LIBRARY_FLAGS_BATCH_CAP: usize = 32;
-
-    /// Check retraction, withdrawal, correction, and expression-of-concern
-    /// flags against OokCite's local canonical corpus in chunks of 32 DOIs.
-    ///
-    /// Returns only DOIs that the local corpus actively checked (`items` or
-    /// `clean`). Unchecked DOIs, non-2xx responses, and transport errors are
-    /// omitted so the caller falls back to `doi.org`, Crossref, and DataCite
-    /// without ever marking an unverified entry clean.
-    async fn fetch_local_corpus_flags(
-        &self,
-        dois: &[String],
-    ) -> HashMap<String, Vec<crate::bib_audit::PublisherNotice>> {
-        let mut checked = HashMap::new();
-        for chunk in dois.chunks(Self::LIBRARY_FLAGS_BATCH_CAP) {
-            let query: Vec<(&str, String)> = chunk
-                .iter()
-                .filter_map(|doi| crate::bib_audit::clean_doi(doi))
-                .map(|doi| ("id", format!("doi:{doi}")))
-                .collect();
-            if query.is_empty() {
-                continue;
-            }
-            let resp = match self
-                .request(endpoints::LIBRARY_FLAGS, &[])
-                .query(&query)
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => resp,
-                _ => continue,
-            };
-            let Ok(body) =
-                read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
-            else {
-                continue;
-            };
-            checked.extend(crate::bib_audit::parse_library_flags(&body));
-        }
-        checked
-    }
-
-    /// Inspect one DOI using OokCite's local canonical corpus first when an
-    /// API key is configured, falling back to `doi.org` + Crossref/DataCite
-    /// only on local misses or unauthenticated calls.
-    ///
-    /// A 404 from OokCite is not by itself a broken DOI: the publisher record
-    /// can still name the work and its retraction. A rate limit or a restart
-    /// stops the entry. The process cache is not used, so a retraction read
-    /// for this audit is not a metadata copy from an earlier tool call.
     #[cfg(test)]
     async fn inspect_doi(&self, doi: &str) -> DoiOutcome {
         let key = crate::bib_audit::clean_doi(doi).unwrap_or_else(|| doi.to_ascii_lowercase());
-        let local_notices = if inbound_auth::has_api_key() {
-            self.fetch_local_corpus_flags(std::slice::from_ref(&key))
+        let local = if inbound_auth::has_api_key() {
+            self.audit_records(std::slice::from_ref(&key))
                 .await
                 .remove(&key)
         } else {
             None
         };
-        self.inspect_doi_with_local_flags(&key, local_notices).await
+        self.inspect_record(&key, local).await
     }
 
-    /// Inspect a DOI using OokCite's local canonical corpus first when
-    /// `local_notices` was already confirmed by `GET /api/v1/library/flags`.
-    ///
-    /// When the local corpus confirms both notice status and canonical
-    /// metadata via `/api/v1/lookup/doi`, external calls to `doi.org`,
-    /// Crossref, and DataCite are skipped entirely. Any corpus miss falls
-    /// back to the external registration + publisher path without repeating
-    /// `/api/v1/lookup/doi` or discarding already-confirmed local notices.
-    async fn inspect_doi_with_local_flags(
-        &self,
-        doi: &str,
-        local_notices: Option<Vec<crate::bib_audit::PublisherNotice>>,
-    ) -> DoiOutcome {
-        let mut pre_lookup_miss = false;
-        if let Some(notices) = local_notices.as_ref() {
-            let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
-            match lookup {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(metadata) =
-                        read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
-                    {
-                        if metadata.as_object().is_some_and(|obj| !obj.is_empty()) {
-                            return DoiOutcome::Resolved {
-                                metadata,
-                                provider: None,
-                                provider_error: None,
-                                corpus_notices: Some(notices.clone()),
-                            };
-                        }
-                    }
-                    pre_lookup_miss = true;
-                }
-                Ok(resp) => {
-                    let failure = classify_lookup_doi_failure(resp, doi).await;
-                    if upstream_failure_report(&failure).is_some() {
-                        return DoiOutcome::Upstream(failure);
-                    }
-                    pre_lookup_miss = true;
-                }
-                Err(error) => {
-                    return DoiOutcome::Upstream(format!(
-                        "ERROR {doi} : {}",
-                        policy::scrub_error(&error)
-                    ));
-                }
+    /// The ordered batch supplies both the record and its current notices.
+    /// A missing or stale source is checked against the publisher. A refusal
+    /// of the batch is never converted to a missing DOI.
+    async fn inspect_record(&self, doi: &str, batch: Option<exchange::Lookup>) -> DoiOutcome {
+        let from_batch = match batch {
+            Some(Err(error)) => return DoiOutcome::Upstream(error),
+            Some(Ok(Some(metadata))) if metadata["notice_current"] == true => {
+                let corpus_notices = exchange::notices(&metadata);
+                return DoiOutcome::Resolved {
+                    metadata,
+                    provider: None,
+                    provider_error: None,
+                    corpus_notices,
+                };
             }
-        }
-
+            Some(Ok(hit)) => Some(hit),
+            None => None,
+        };
         if self.providers.is_some() {
             match self.registration_status(doi).await {
                 Ok(false) => {
-                    return DoiOutcome::Broken(crate::bib_audit::BROKEN_NOT_REGISTERED.into());
+                    return DoiOutcome::Broken(crate::bib_audit::BROKEN_NOT_REGISTERED.into())
                 }
-                // doi.org gave no answer about this DOI: a throttle, a refusal
-                // (400, 401, 403, 409, 422), a body past the cap, a refused
-                // redirect, or a body that is not a handle answer. The entry
-                // was not checked, and the caller must see a failed check
-                // with the status, not a clean-looking row.
                 Err(error) => return DoiOutcome::Upstream(error),
                 Ok(true) => {}
             }
         }
-        let metadata = if pre_lookup_miss {
-            serde_json::Value::Null
-        } else {
-            let lookup = lookup_doi_with_retry(&self.http, &self.api_base, doi).await;
-            match lookup {
-                Ok(resp) if resp.status().is_success() => {
-                    match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await
-                    {
-                        Ok(metadata) => metadata,
-                        Err(error) => {
-                            return DoiOutcome::Upstream(format!("ERROR {doi} : {error}"));
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    let failure = classify_lookup_doi_failure(resp, doi).await;
-                    if upstream_failure_report(&failure).is_some() {
-                        return DoiOutcome::Upstream(failure);
-                    }
-                    serde_json::Value::Null
-                }
-                Err(error) => {
-                    return DoiOutcome::Upstream(format!(
-                        "ERROR {doi} : {}",
-                        policy::scrub_error(&error)
-                    ))
-                }
-            }
-        };
+        let metadata = match from_batch {
+            Some(hit) => hit,
+            None => match self.lookup(doi).await {
+                Ok(record) => record,
+                Err(error) => return DoiOutcome::Upstream(error),
+            },
+        }
+        .unwrap_or_default();
+        let local_notices = exchange::notices(&metadata);
         let (provider, provider_error) = match self.provider_record(doi).await {
             Ok(record) => (record, None),
             Err(error) => (None, Some(error)),
@@ -856,20 +727,6 @@ impl Server {
             Ok(body) if !body.is_null() => Ok(Some(body)),
             _ => Ok(None),
         }
-    }
-
-    async fn finish_reverse_hit(
-        &self,
-        hit: crate::resolve_helpers::ReverseLookupMatch,
-    ) -> Result<String, String> {
-        if let Some(doi) = hit
-            .top_doi
-            .as_deref()
-            .filter(|doi| looks_like_doi_token(doi))
-        {
-            self.require_registered(doi).await?;
-        }
-        Ok(hit.output)
     }
 
     async fn render_collection_bib(
@@ -1235,7 +1092,7 @@ impl Server {
                 ep.path
             ),
         };
-        inbound_auth::apply_api_bearer(builder, &self.api_base, ep)
+        inbound_auth::apply_bearer(builder)
     }
 
     /// A read, or a write the collection store treats as a duplicate.
@@ -1258,34 +1115,7 @@ impl Server {
         )
     )]
     async fn search_styles(&self, Parameters(args): Parameters<StyleSearchArgs>) -> String {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::STYLES_SEARCH, &[])
-                    .query(&[("q", args.query.as_str())])
-            })
-            .await;
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let styles: Vec<serde_json::Value> =
-                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
-                        Ok(styles) => styles,
-                        Err(error) => return format!("Style search failed: {error}"),
-                    };
-                let mut out = Vec::new();
-                for s in styles.iter().take(15) {
-                    let id = s["id"].as_str().unwrap_or("?");
-                    let title = s["title"].as_str().unwrap_or("?");
-                    out.push(format!("ID: {id} | Title: {title}"));
-                }
-                if out.is_empty() {
-                    "No styles found".into()
-                } else {
-                    out.join("\n")
-                }
-            }
-            Ok(resp) => failure_text(resp, "Style search failed").await,
-            Err(error) => format!("Style search failed: {}", policy::scrub_error(&error)),
-        }
+        self.styles(args.query.trim(), 0, 15).await
     }
 
     #[tool(
@@ -1321,7 +1151,8 @@ impl Server {
                         .iter()
                         .map(|line| format!("\nNotice: {line}"))
                         .collect();
-                let summary = format!("{body}{notices}\n{}", lookup.freshness_line());
+                let status = exchange::warnings(&lookup.metadata);
+                let summary = format!("{body}{notices}{status}\n{}", lookup.freshness_line());
                 let claim_status = if args.claim.is_empty() {
                     None
                 } else {
@@ -1359,61 +1190,47 @@ impl Server {
         annotations(title = "Lookup ISBN", read_only_hint = true, idempotent_hint = true)
     )]
     async fn lookup_isbn(&self, Parameters(args): Parameters<IsbnArgs>) -> String {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::LOOKUP_ISBN, &[])
-                    .json(&serde_json::json!({ "isbn": args.isbn }))
-            })
-            .await;
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let meta: serde_json::Value =
-                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
-                        Ok(meta) => meta,
-                        Err(error) => return format!("ERROR: {error}"),
-                    };
-                let title = meta["title"].as_str().unwrap_or("?");
-                let authors = meta["authors"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x["family"].as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let year = meta["date"]["year"]
-                    .as_i64()
-                    .map(|y| y.to_string())
-                    .unwrap_or_default();
-                let publisher = meta["publisher"].as_str().unwrap_or("N/A");
-                let pages = meta["pages"].as_str().unwrap_or("N/A");
-                format!(
-                    "VALID\nISBN: {}\nTitle: {title}\nAuthors: {authors}\nYear: {year}\nPublisher: {publisher}\nPages: {pages}",
-                    args.isbn
-                )
-            }
-            Ok(r) if r.status().as_u16() == 429 => {
-                format!(
-                    "RATE LIMITED: {}\n{}",
-                    error_detail(r).await,
-                    rate_limit_hint()
-                )
-            }
-            Ok(r) if r.status().as_u16() == 403 => {
-                format!("ACCESS DENIED: {}", error_detail(r).await)
-            }
-            Ok(r) if r.status().is_server_error() => {
-                format!("TEMPORARY ERROR: {}", error_detail(r).await)
-            }
-            Ok(_) => format!("ISBN {} not found", args.isbn),
-            Err(e) => format!("ERROR: {}", policy::scrub_error(&e)),
+        let call = Call::resolve(&[Query::new(Intent::Isbn, args.isbn.trim())]);
+        let result = match self.answer(call, Use::Lookup(&args.isbn)).await {
+            Ok(result) => result,
+            Err(e) => return e,
+        };
+        let row = &result.rows[0];
+        if let Some(error) = exchange::issue(row) {
+            return error;
         }
+        let Some(hit) = row.verified() else {
+            if !row.candidates.is_empty() {
+                return exchange::ranked(&args.isbn, &result, row, false);
+            }
+            return format!("ISBN {} not found", args.isbn);
+        };
+        let meta = hit.metadata.as_ref();
+        let title = meta["title"].as_str().unwrap_or("?");
+        let authors = meta["authors"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["family"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let year = meta["date"]["year"]
+            .as_i64()
+            .map(|y| y.to_string())
+            .unwrap_or_default();
+        let publisher = meta["publisher"].as_str().unwrap_or("N/A");
+        let pages = meta["pages"].as_str().unwrap_or("N/A");
+        format!(
+                    "VALID\nISBN: {}\nTitle: {title}\nAuthors: {authors}\nYear: {year}\nPublisher: {publisher}\nPages: {pages}{}",
+                    args.isbn, exchange::warnings(meta)
+                )
     }
 
     #[tool(
         name = "reverse_lookup",
-        description = "First call when you have a messy citation string, an author name, or a title but no DOI. Returns a ranked list of candidate papers with scores and titles so you can pick one or disambiguate. Prefer this over searching Crossref, OpenAlex or Semantic Scholar: it searches OokCite's author-aware lexical ranker (/api/v1/reverse) first, and falls back to a live /resolve pass against Crossref when the local index is empty or weak. A weak best hit is kept with a LOW CONFIDENCE header instead of being discarded as 'No confident matches found', so you still see the ranked list the server considered. On 503/504 from reverse it waits Retry-After (or 2s) and retries reverse once; those statuses do not fall through to /resolve so a second search is not enqueued. Optional author/journal/year/orcid filters are folded into the query. Set use_live_queries=true to force the live /resolve path on the first pass. For many citations in one shot prefer batch_format.",
+        description = "Search for a citation by title, author or text. Returns ranked suggestions with raw scores, warnings and evidence. Add author, journal, year or ORCID constraints to narrow the search. Explicitly set use_live_queries to allow provider searches. A score alone never verifies a work.",
         annotations(
             title = "Reverse lookup citation",
             read_only_hint = true,
@@ -1421,132 +1238,51 @@ impl Server {
         )
     )]
     async fn reverse_lookup(&self, Parameters(args): Parameters<ReverseArgs>) -> String {
-        // Prefer /api/v1/reverse for free-text author ranking (same path as the
-        // web demo). Fall back to /resolve with live queries when reverse is
-        // empty/weak or the caller forced use_live_queries.
-        let reverse_body = crate::resolve_helpers::reverse_lookup_body(&args);
-        // 503 search pressure and 504 budget timeout wait Retry-After (or 2s)
-        // and retry /reverse once. Those statuses do not fall through to
-        // /resolve; that would enqueue a second search on the same queue.
-        let r = send_reverse_with_one_retry(&self.http, &self.api_base, &reverse_body).await;
-        let body = match classify_reverse_lookup_response(r).await {
-            Ok(Some(local_match))
-                if !args.use_live_queries
-                    && local_match.top_score < MIN_CONFIDENT_REVERSE_LOOKUP_SCORE =>
-            {
-                // The ranked candidates are what an agent would disambiguate
-                // between, so the weak hit is kept and the live leg is a
-                // chance to replace it with a confident one. "No confident
-                // matches found" used to erase both lists and leave the agent
-                // nothing to pick from.
-                let live = self.live_reverse_lookup(&args).await;
-                let (better, confident) = match live {
-                    Ok(Some(live_match)) if live_match.top_score > local_match.top_score => {
-                        // A live hit that also clears the confidence
-                        // threshold is a real improvement over the weak
-                        // local list: print it clean, without the LOW
-                        // CONFIDENCE header the local hit would have
-                        // earned. The old default path always prepended
-                        // the header, so a live score of 88 was labelled
-                        // "below threshold 25".
-                        let confident = live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE;
-                        (live_match, confident)
-                    }
-                    Ok(_) => (local_match, false),
-                    // A live 429 or 5xx is the answer. The weak local hit
-                    // must not hide it.
-                    Err(message) => return message,
-                };
-                match self.finish_reverse_hit(better).await {
-                    Ok(text) => {
-                        if confident {
-                            text
-                        } else {
-                            low_confidence_header(&text)
-                        }
-                    }
-                    Err(message) => return message,
-                }
+        let mut q = Query::new(Intent::Citation, args.text.trim());
+        if let Some(author) = args
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            q.authors.push(author);
+        }
+        q.venue = args.journal.as_deref().unwrap_or_default().trim();
+        q.orcid = args.orcid.as_deref().unwrap_or_default().trim();
+        if let Some(year) = args.year {
+            if !(1..=9999).contains(&year) {
+                return "CLIENT ERROR: invalid publication year".into();
             }
-            Ok(Some(local_match)) if args.use_live_queries => {
-                // Caller asked for live on first pass: still prefer reverse
-                // hits when confident; otherwise try resolve+live. A live
-                // hit at or above the threshold replaces a weak local one;
-                // otherwise the better-scored of the two is kept with a
-                // LOW CONFIDENCE marker so the ranking is still visible.
-                if local_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE {
-                    match self.finish_reverse_hit(local_match).await {
-                        Ok(text) => text,
-                        Err(message) => return message,
-                    }
-                } else {
-                    let live = self.live_reverse_lookup(&args).await;
-                    let (match_to_use, confident) = match live {
-                        Ok(Some(live_match))
-                            if live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE =>
-                        {
-                            (live_match, true)
-                        }
-                        Ok(Some(live_match)) if live_match.top_score > local_match.top_score => {
-                            (live_match, false)
-                        }
-                        Ok(_) => (local_match, false),
-                        Err(message) => return message,
-                    };
-                    match self.finish_reverse_hit(match_to_use).await {
-                        Ok(text) => {
-                            if confident {
-                                text
-                            } else {
-                                low_confidence_header(&text)
-                            }
-                        }
-                        Err(message) => return message,
-                    }
-                }
-            }
-            Ok(Some(local_match)) => match self.finish_reverse_hit(local_match).await {
-                Ok(text) => text,
-                Err(message) => return message,
-            },
-            // An empty local list tries live whether or not the caller set
-            // use_live_queries. The flag used to skip that search.
-            Ok(None) => match self.live_reverse_lookup(&args).await {
-                Ok(Some(live_match))
-                    if live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE =>
-                {
-                    match self.finish_reverse_hit(live_match).await {
-                        Ok(text) => text,
-                        Err(message) => return message,
-                    }
-                }
-                // A live hit under the threshold is still the only ranked
-                // list the agent has; keep it with the LOW CONFIDENCE
-                // marker rather than erase it with "No matches found".
-                Ok(Some(live_match)) => match self.finish_reverse_hit(live_match).await {
-                    Ok(text) => low_confidence_header(&text),
-                    Err(message) => return message,
-                },
-                Ok(None) => "No matches found".into(),
-                Err(message) => return message,
-            },
-            Err(message) => return message,
+            q.year = year as u16;
+        }
+        q.live = args.use_live_queries;
+        let call = if q.live {
+            Call::resolve(&[q])
+        } else {
+            Call::search(&q, 20, "")
         };
-        attach_original_query(&args.text, &body)
-    }
-
-    /// Live `/resolve` after a reverse miss or a weak local hit.
-    /// This read uses the shared three-attempt schedule. A failure here
-    /// is returned to the caller; it is not replaced by the weak hit.
-    async fn live_reverse_lookup(
-        &self,
-        args: &crate::tool_args::ReverseArgs,
-    ) -> Result<Option<crate::resolve_helpers::ReverseLookupMatch>, String> {
-        let live_body = reverse_lookup_resolve_body(args, true);
-        let live = self
-            .send_read(|| self.request(endpoints::RESOLVE, &[]).json(&live_body))
-            .await;
-        classify_reverse_lookup_response(live).await
+        let answer = match self.answer(call, Use::Reverse).await {
+            Ok(answer) => answer,
+            Err(error) => return error,
+        };
+        let Some(row) = answer.rows.first() else {
+            return exchange::no_results(&answer);
+        };
+        if row.candidates.is_empty() {
+            return exchange::no_results(&answer);
+        }
+        if let Some(doi) = row
+            .candidates
+            .first()
+            .and_then(|c| c.metadata["doi"].as_str())
+            .filter(|doi| looks_like_doi_token(doi))
+        {
+            if let Err(e) = self.require_registered(doi).await {
+                return e;
+            }
+        }
+        let text = exchange::ranked(&args.text, &answer, row, false);
+        attach_original_query(&args.text, &text)
     }
 
     #[tool(
@@ -1559,79 +1295,21 @@ impl Server {
         )
     )]
     async fn parse_citations(&self, Parameters(args): Parameters<ParseCitationsArgs>) -> String {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::PARSE_CITATIONS, &[])
-                    .json(&serde_json::json!({ "text": args.text }))
-            })
-            .await;
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value =
-                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
-                        Ok(body) => body,
-                        Err(error) => return format!("Parse citations failed: {error}"),
-                    };
-                let citations = body["citations"].as_array();
-                match citations {
-                    Some(arr) if arr.is_empty() => "No citations found in text".into(),
-                    Some(arr) => {
-                        let mut out = Vec::new();
-                        for c in arr {
-                            let idx = c["index"].as_u64().unwrap_or(0);
-                            let source = c["source_text"].as_str().unwrap_or("?");
-                            let cleaned = c["cleaned_text"].as_str().unwrap_or(source);
-                            let title = c["title_hint"].as_str();
-                            let author = c["author_hint"].as_str();
-                            let year = c["year_hint"].as_i64();
-                            let parser = c["parser"].as_str().unwrap_or("regex");
-
-                            let mut entry = format!("{}. {}", idx + 1, cleaned);
-                            let mut hints = Vec::new();
-                            if let Some(t) = title {
-                                hints.push(format!("title: {t}"));
-                            }
-                            if let Some(a) = author {
-                                hints.push(format!("author: {a}"));
-                            }
-                            if let Some(y) = year {
-                                hints.push(format!("year: {y}"));
-                            }
-                            if !hints.is_empty() {
-                                entry.push_str(&format!(
-                                    "\n   Hints: {} (parser: {})",
-                                    hints.join(", "),
-                                    parser
-                                ));
-                            }
-                            out.push(entry);
-                        }
-                        format!("Found {} citations:\n\n{}", arr.len(), out.join("\n\n"))
-                    }
-                    None => "No citations found in text".into(),
-                }
-            }
-            Ok(r) if r.status().as_u16() == 429 => {
-                format!(
-                    "RATE LIMITED: {}\n{}",
-                    error_detail(r).await,
-                    rate_limit_hint()
-                )
-            }
-            Ok(r) if r.status().as_u16() == 403 => {
-                format!("ACCESS DENIED: {}", error_detail(r).await)
-            }
-            Ok(r) if r.status().is_server_error() => {
-                format!("TEMPORARY ERROR: {}", error_detail(r).await)
-            }
-            Ok(_) => "Failed to parse citations".into(),
-            Err(e) => format!("Parse citations failed: {}", policy::scrub_error(&e)),
+        match self.segments(&args.text).await {
+            Ok(list) if list.is_empty() => "No citations found in text".into(),
+            Ok(list) => list
+                .iter()
+                .enumerate()
+                .map(|(i, f)| printing::describe(i, f))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => error,
         }
     }
 
     #[tool(
         name = "debug_resolve",
-        description = "Debug why a citation resolves incorrectly. Returns the search query used, active ranking weights, and per-backend candidate lists with scores. Use this to diagnose bad matches. Requires OOKCITE_API_KEY.",
+        description = "Explain the decision for a citation. Shows publication and policy revisions, ranked candidates, agreements, contradictions, omitted records and current warning coverage.",
         annotations(
             title = "Debug citation resolve",
             read_only_hint = true,
@@ -1639,126 +1317,13 @@ impl Server {
         )
     )]
     async fn debug_resolve(&self, Parameters(args): Parameters<DebugResolveArgs>) -> String {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::RESOLVE_DEBUG, &[])
-                    .json(&serde_json::json!({
-                        "input": {"kind": "text", "text": args.text}
-                    }))
-            })
-            .await;
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value =
-                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
-                        Ok(body) => body,
-                        Err(error) => return format!("Debug resolve failed: {error}"),
-                    };
-
-                let mut out = Vec::new();
-
-                // Query info
-                let cleaned = body["cleaned_query"].as_str().unwrap_or("?");
-                let search = body["search_query"].as_str().unwrap_or("?");
-                out.push(format!("Cleaned query: {cleaned}"));
-                out.push(format!("Search query: {search}"));
-                if let Some(broad) = body["broadened_query"].as_str() {
-                    out.push(format!("Broadened query: {broad}"));
-                }
-
-                // Weight source
-                let weight_src = body["weight_source"].as_str().unwrap_or("built_in");
-                out.push(format!("Weight source: {weight_src}"));
-
-                // Final result summary
-                if let Some(paper) = body["final_response"]["paper"].as_object() {
-                    let title = paper.get("title").and_then(|t| t.as_str()).unwrap_or("?");
-                    let doi = paper.get("doi").and_then(|d| d.as_str()).unwrap_or("?");
-                    out.push(format!("\nMatched: {title}"));
-                    out.push(format!("DOI: {doi}"));
-                } else if let Some(candidates) = body["final_response"]["candidates"]
-                    .as_array()
-                    .filter(|candidates| !candidates.is_empty())
-                {
-                    let final_response = &body["final_response"];
-                    let match_type = final_response["match_type"]
-                        .as_str()
-                        .unwrap_or("candidate_list");
-                    out.push(format!("\nFinal result: {match_type}"));
-
-                    if let Some(status) = final_response["verification"]["status"].as_str() {
-                        if let Some(confidence) =
-                            final_response["verification"]["confidence"].as_f64()
-                        {
-                            out.push(format!(
-                                "Verification: {status} (confidence: {confidence:.3})"
-                            ));
-                        } else {
-                            out.push(format!("Verification: {status}"));
-                        }
-                    }
-
-                    out.push(format!("Candidates for '{cleaned}':"));
-                    for (index, candidate) in candidates.iter().take(5).enumerate() {
-                        let metadata = candidate.get("metadata").unwrap_or(candidate);
-                        let title = metadata["title"].as_str().unwrap_or("?");
-                        let doi = metadata["doi"].as_str().unwrap_or("?");
-                        let score = candidate["score"]
-                            .as_f64()
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "?".into());
-                        out.push(format!(
-                            "  {}. [score:{score}] {title} | doi:{doi}",
-                            index + 1
-                        ));
-                    }
-                    if candidates.len() > 5 {
-                        out.push(format!("  ... and {} more", candidates.len() - 5));
-                    }
-                } else {
-                    out.push("\nNo match found".into());
-                }
-
-                // Per-backend candidates
-                if let Some(backends) = body["backends"].as_array() {
-                    for backend in backends {
-                        let name = backend["backend"].as_str().unwrap_or("?");
-                        let query = backend["query"].as_str().unwrap_or("");
-                        out.push(format!("\n[{name}] query: {query}"));
-                        if let Some(candidates) = backend["candidates"].as_array() {
-                            for (i, c) in candidates.iter().take(3).enumerate() {
-                                let title = c["metadata"]["title"].as_str().unwrap_or("?");
-                                let score = c["score"].as_f64().unwrap_or(0.0);
-                                out.push(format!("  {}. [score:{:.0}] {}", i + 1, score, title));
-                            }
-                            if candidates.len() > 3 {
-                                out.push(format!("  ... and {} more", candidates.len() - 3));
-                            }
-                        }
-                    }
-                }
-
-                out.join("\n")
-            }
-            Ok(r) if r.status().as_u16() == 401 => {
-                "AUTH REQUIRED: debug_resolve requires authentication (API key)".into()
-            }
-            Ok(r) if r.status().as_u16() == 429 => {
-                format!(
-                    "RATE LIMITED: {}\n{}",
-                    error_detail(r).await,
-                    rate_limit_hint()
-                )
-            }
-            Ok(r) if r.status().as_u16() == 403 => {
-                format!("ACCESS DENIED: {}", error_detail(r).await)
-            }
-            Ok(r) if r.status().is_server_error() => {
-                format!("TEMPORARY ERROR: {}", error_detail(r).await)
-            }
-            Ok(_) => "Debug resolve failed".into(),
-            Err(e) => format!("Debug resolve failed: {}", policy::scrub_error(&e)),
-        }
+        let call = Call::resolve(&[exchange::query(&args.text, false)]);
+        let answer = match self.answer(call, Use::Read("Debug resolve")).await {
+            Ok(answer) => answer,
+            Err(error) => return error,
+        };
+        let row = &answer.rows[0];
+        exchange::ranked(&args.text, &answer, row, true)
     }
 
     #[tool(
@@ -1787,46 +1352,37 @@ impl Server {
             Err(error) => return error,
         };
 
+        let note = exchange::warnings(&meta);
         if format == "bibtex" {
-            return render_single_bibtex(&doi, &meta);
+            return format!("{}{note}", render_single_bibtex(&doi, &meta));
         }
         if format == "ris" {
-            return bib_export::render_single_ris(&doi, &meta);
+            return format!("{}{note}", bib_export::render_single_ris(&doi, &meta));
         }
-
-        let fmt = self
-            .send_read(|| {
-                self.request(endpoints::FORMAT, &[])
-                    .json(&serde_json::json!({
-                        "entries": [wire_entry(&meta)],
-                        "style": args.style,
-                        "locale": args.locale
-                    }))
-            })
-            .await;
-        match fmt {
-            Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(result) => result,
-                        Err(error) => return format!("Format failed: {error}"),
-                    };
-                let plain = result["plain"].as_str().unwrap_or("").trim();
-                let intext = result["citations"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|c| c["plain"].as_str())
-                    .unwrap_or("");
-                let csl = format!("In-text: {intext}\nReference: {plain}");
-                if format == "both" {
-                    let bibtex = render_single_bibtex(&args.doi, &meta);
-                    format!("{csl}\nBibTeX:\n{bibtex}")
+        match self
+            .compose(
+                std::slice::from_ref(&meta),
+                &args.style,
+                &args.locale,
+                false,
+            )
+            .await
+        {
+            Ok(result) => {
+                let e = &result.entries[0];
+                let plain = if result.plain.trim().is_empty() {
+                    e.bibliography.trim()
                 } else {
-                    csl
+                    result.plain.trim()
+                };
+                let mut text = format!("In-text: {}\nReference: {plain}", e.intext);
+                if format == "both" {
+                    text.push_str(&format!("\nBibTeX:\n{}", render_single_bibtex(&doi, &meta)));
                 }
+                text.push_str(&note);
+                text
             }
-            Ok(r) => failure_text(r, "Format failed").await,
-            Err(error) => format!("Format failed: {}", policy::scrub_error(&error)),
+            Err(error) => error,
         }
     }
 
@@ -1849,30 +1405,13 @@ impl Server {
             return "Failed to resolve any DOIs.".into();
         }
 
-        let indices: Vec<usize> = (0..entries.len()).collect();
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::FORMAT_GROUP_CITE, &[])
-                    .json(&serde_json::json!({
-                        "entries": &wire_entries(&entries),
-                        "indices": &indices,
-                        "style": args.style
-                    }))
-            })
-            .await;
-
-        match r {
-            Ok(resp) if resp.status().is_success() => {
-                let result: serde_json::Value =
-                    match read_capped_api_json(resp, API_JSON_BODY_LIMIT).await {
-                        Ok(result) => result,
-                        Err(error) => return format!("Group citation failed: {error}"),
-                    };
-                let plain = result["plain"].as_str().unwrap_or("");
-                format!("Grouped Citation: {plain}")
-            }
-            Ok(resp) => failure_text(resp, "Group citation failed").await,
-            Err(error) => format!("Group citation failed: {}", policy::scrub_error(&error)),
+        match self.compose(&entries, &args.style, "en-US", true).await {
+            Ok(result) => format!(
+                "Grouped Citation: {}{}",
+                result.plain,
+                printing::notices(&entries)
+            ),
+            Err(error) => error,
         }
     }
 
@@ -2106,16 +1645,8 @@ impl Server {
             return "REFUSED: the API key could not be checked, so this audit did not call doi.org."
                 .into();
         }
-        let flag_chunks =
-            u32::try_from(unique.len().div_ceil(Self::LIBRARY_FLAGS_BATCH_CAP)).unwrap_or(u32::MAX);
-        let mut local_flags = if access.has_key
-            && access.checked
-            && !unique.is_empty()
-            && access
-                .remaining
-                .is_none_or(|rem| rem >= metered.saturating_add(flag_chunks))
-        {
-            self.fetch_local_corpus_flags(&unique).await
+        let mut local_flags = if access.has_key && access.checked {
+            self.audit_records(&unique).await
         } else {
             HashMap::new()
         };
@@ -2128,9 +1659,7 @@ impl Server {
                     .and_then(|key| local_flags.remove(&key))
                     .or_else(|| local_flags.remove(&doi));
                 async move {
-                    let outcome = server
-                        .inspect_doi_with_local_flags(&doi, local_notices)
-                        .await;
+                    let outcome = server.inspect_record(&doi, local_notices).await;
                     (doi, outcome)
                 }
             })
@@ -2250,30 +1779,19 @@ impl Server {
         if entries.is_empty() {
             return format!("No citations resolved.\n{}", errors.join("\n"));
         }
-        let fmt = self
-            .send_read(|| {
-                self.request(endpoints::FORMAT, &[])
-                    .json(&serde_json::json!({
-                        "entries": &wire_entries(&entries),
-                        "style": args.style,
-                        "locale": args.locale,
-                    }))
-            })
-            .await;
-        match fmt {
-            Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(result) => result,
-                        Err(error) => return format!("Batch format failed: {error}"),
-                    };
-                let mut out = Vec::new();
-                if let Some(fe) = result["entries"].as_array() {
-                    for entry in fe {
-                        let intext = entry["intext_plain"].as_str().unwrap_or("");
-                        let bib = entry["bib_plain"].as_str().unwrap_or("").trim();
-                        out.push(format!("{intext} {bib}"));
-                    }
+        match self
+            .compose(&entries, &args.style, &args.locale, false)
+            .await
+        {
+            Ok(result) => {
+                let mut out: Vec<_> = result
+                    .entries
+                    .iter()
+                    .map(|e| format!("{} {}", e.intext, e.bibliography.trim()))
+                    .collect();
+                let notes = printing::notices(&entries);
+                if !notes.is_empty() {
+                    out.push(notes);
                 }
                 if !doubts.is_empty() {
                     out.push("\n*** Check ***".into());
@@ -2285,8 +1803,7 @@ impl Server {
                 }
                 out.join("\n")
             }
-            Ok(r) => failure_text(r, "Batch format failed").await,
-            Err(e) => format!("Batch format failed: {}", policy::scrub_error(&e)),
+            Err(error) => error,
         }
     }
 
@@ -2368,67 +1885,17 @@ impl Server {
         if let Err(error) = crate::collection_entries::screen_shaped_doi(&args.query) {
             return error;
         }
+        // Validate the choice before any collection can be created.
+        let metadata = match self
+            .metadata_for_query(args.query.trim(), args.use_live_queries)
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => return error,
+        };
         let col_id = match self.resolve_or_create_collection(&args.collection).await {
             Ok(id) => id,
-            Err(e) => return e,
-        };
-
-        let metadata = {
-            let q = args.query.trim();
-            if crate::collection_entries::doi_shaped(q) {
-                let doi = match crate::collection_entries::accepted_doi(q) {
-                    Ok(doi) => doi,
-                    Err(error) => return error,
-                };
-                match self.metadata_for_query(&doi, args.use_live_queries).await {
-                    Ok(metadata) => metadata,
-                    Err(error) => return error,
-                }
-            } else {
-                let resolve = self
-                    .send_read(|| {
-                        self.request(endpoints::RESOLVE, &[])
-                            .json(&resolve_text_body(q, args.use_live_queries))
-                    })
-                    .await;
-                match resolve {
-                    Ok(r) if r.status().is_success() => {
-                        let payload: serde_json::Value =
-                            match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                                Ok(payload) => payload,
-                                Err(error) => return format!("Could not resolve: {error}"),
-                            };
-                        let candidates = payload["candidates"].as_array();
-                        match named_record::taken_answer(q, &payload) {
-                            Some(answer) if named_record::doubt(q, &answer).is_none() => answer,
-                            // The ranking may hold the work that fits better.
-                            Some(answer) => {
-                                let ranked = self.ranking(q).await.unwrap_or_default();
-                                match named_record::choose(q, &payload, &ranked) {
-                                    TextMatch::Named(record) => record,
-                                    TextMatch::Closest(_) | TextMatch::Missing => answer,
-                                }
-                            }
-                            None => match candidates.filter(|rows| !rows.is_empty()) {
-                                Some(rows) => return format_resolve_candidates(&args.query, rows),
-                                None => {
-                                    match self.metadata_for_query(q, args.use_live_queries).await {
-                                        Ok(metadata) => metadata,
-                                        Err(error) => return error,
-                                    }
-                                }
-                            },
-                        }
-                    }
-                    Ok(r) if is_promoted_status(r.status()) => {
-                        return failure_text(r, "Could not resolve").await;
-                    }
-                    _ => match self.metadata_for_query(q, args.use_live_queries).await {
-                        Ok(metadata) => metadata,
-                        Err(error) => return error,
-                    },
-                }
-            }
+            Err(error) => return error,
         };
 
         let r = self
@@ -2855,97 +2322,26 @@ impl Server {
     /// The record a query leads to. A throttle, a timeout, or a restart is
     /// `Err`, so a batch cannot report that citation as "Not found".
     async fn match_text(&self, query: &str, use_live_queries: bool) -> Result<TextMatch, String> {
-        let compact = crate::collection_entries::compact_tool_doi(query);
-        if crate::collection_entries::doi_shaped(&compact) {
-            let q = match crate::collection_entries::accepted_doi(query) {
-                Ok(doi) => doi,
-                Err(error) => return Err(error),
-            };
-            // A DOI lookup only reads. The same three-attempt schedule as a
-            // collection list keeps a restart from dropping the citation
-            // before a batch add is posted.
-            let r = lookup_doi_with_retry(&self.http, &self.api_base, &q).await;
-            return match r {
-                Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
-                    .await
-                    .map(TextMatch::Named)
-                    .map_err(|error| format!("ERROR {q} : {error}")),
-                Ok(r) if r.status().as_u16() == 404 => Ok(TextMatch::Missing),
-                Ok(r) => Err(classify_lookup_doi_failure(r, &q).await),
-                Err(error) => Err(format!("ERROR {q} : {}", policy::scrub_error(&error))),
-            };
-        }
-
-        let q = query.trim();
-        let mut failures = Vec::new();
-        let resolve = crate::resolve_helpers::send_idempotent_with_retry(|| {
-            self.request(endpoints::RESOLVE, &[])
-                .json(&resolve_text_body(q, use_live_queries))
-        })
-        .await;
-        let payload = match resolve {
-            Ok(r) if r.status().is_success() => {
-                match read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        failures.push(format!("Resolve failed: {error}"));
-                        serde_json::Value::Null
-                    }
-                }
-            }
-            Ok(r) if r.status().as_u16() == 404 => serde_json::Value::Null,
-            Ok(r) => {
-                failures.push(failure_text(r, "Resolve failed").await);
-                serde_json::Value::Null
-            }
-            Err(error) => {
-                failures.push(format!("Resolve failed: {}", policy::scrub_error(&error)));
-                serde_json::Value::Null
-            }
-        };
-        let ranked = match self.ranking(q).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                failures.push(error);
-                Vec::new()
-            }
-        };
-
-        match named_record::choose(q, &payload, &ranked) {
-            TextMatch::Named(record) => {
-                if let Some(answer) = resolve_payload_metadata(&payload) {
-                    if answer != record && !resolver_answer_agrees_with_ranking(&answer, &ranked) {
-                        eprintln!("{}", resolver_disagreement_note(q, &answer));
-                    }
-                }
-                Ok(TextMatch::Named(record))
-            }
-            other if failures.is_empty() => Ok(other),
-            _ => Err(severe_lookup_message(&failures).unwrap_or_else(|| failures.join("\n"))),
-        }
-    }
-
-    /// The rows of `/api/v1/reverse` for a citation, best first, or why they
-    /// could not be read.
-    ///
-    /// The route ranks the local corpus; it is not a live upstream provider,
-    /// so it runs whatever `use_live_queries` says. Gating it behind that flag
-    /// made the default path skip the one ranker that had the paper, and
-    /// citations came back "Not found" for papers the corpus ranks well.
-    async fn ranking(&self, citation: &str) -> Result<Vec<serde_json::Value>, String> {
-        let response = crate::resolve_helpers::send_idempotent_with_retry(|| {
-            self.request(endpoints::REVERSE, &[])
-                .json(&serde_json::json!({ "text": citation }))
-        })
-        .await;
-        match response {
-            Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
+        if crate::collection_entries::doi_shaped(query) {
+            let doi = crate::collection_entries::accepted_doi(query)?;
+            return self
+                .lookup(&doi)
                 .await
-                .map_err(|error| format!("Reverse failed: {error}")),
-            Ok(r) if r.status().as_u16() == 404 => Ok(Vec::new()),
-            Ok(r) => Err(failure_text(r, "Reverse failed").await),
-            Err(error) => Err(format!("Reverse failed: {}", policy::scrub_error(&error))),
+                .map(|hit| hit.map_or(TextMatch::Missing, TextMatch::Named));
         }
+        let q = exchange::query(query, use_live_queries);
+        let answer = self
+            .answer(Call::resolve(&[q]), Use::Lookup("citation"))
+            .await?;
+        let row = &answer.rows[0];
+        if let Some(error) = exchange::issue(row) {
+            return Err(error);
+        }
+        let choice = exchange::choice(query, row);
+        if let (TextMatch::Closest(_), Some(answer)) = (&choice, row.verified()) {
+            eprintln!("{}", resolver_disagreement_note(query, &answer.metadata));
+        }
+        Ok(choice)
     }
 
     /// `Ok(None)` is a genuine miss. A record the citation does not name is
@@ -3003,25 +2399,12 @@ impl Server {
     }
 
     async fn plaintext_citation_units(&self, text: &str) -> Vec<String> {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::PARSE_CITATIONS, &[])
-                    .json(&serde_json::json!({ "text": text }))
-            })
-            .await;
-        let from_api = match r {
-            Ok(resp) if resp.status().is_success() => {
-                match read_capped_api_json::<serde_json::Value>(resp, API_JSON_BODY_LIMIT).await {
-                    Ok(body) => citation_units_from_parse_payload(&body),
-                    Err(_) => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        };
-        if from_api.is_empty() {
-            split_plaintext_citations(text)
-        } else {
-            from_api
+        match self.segments(text).await {
+            Ok(fragments) if !fragments.is_empty() => fragments
+                .into_iter()
+                .map(|item| item.source.trim().to_owned())
+                .collect(),
+            _ => split_plaintext_citations(text),
         }
     }
 
@@ -3052,40 +2435,22 @@ impl Server {
         style: &str,
         locale: &str,
     ) -> Result<String, String> {
-        let fmt = self
-            .send_read(|| {
-                self.request(endpoints::FORMAT, &[])
-                    .json(&serde_json::json!({
-                        "entries": &wire_entries(entries),
-                        "style": style,
-                        "locale": locale,
-                    }))
-            })
-            .await;
-        match fmt {
-            Ok(r) if r.status().is_success() => {
-                let result: serde_json::Value = read_capped_api_json(r, API_JSON_BODY_LIMIT)
-                    .await
-                    .map_err(|error| format!("Format failed: {error}"))?;
-                let plain = result["plain"].as_str().unwrap_or("").trim();
-                if !plain.is_empty() {
-                    return Ok(plain.to_string());
-                }
-                if let Some(fe) = result["entries"].as_array() {
-                    let lines: Vec<String> = fe
-                        .iter()
-                        .map(|entry| entry["bib_plain"].as_str().unwrap_or("").trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !lines.is_empty() {
-                        return Ok(lines.join("\n"));
-                    }
-                }
-                Err("Format returned no bibliography text.".into())
-            }
-            Ok(r) => Err(failure_text(r, "Format failed").await),
-            Err(e) => Err(format!("Format failed: {}", policy::scrub_error(&e))),
+        let result = self.compose(entries, style, locale, false).await?;
+        let text = if result.plain.trim().is_empty() {
+            result
+                .entries
+                .iter()
+                .map(|e| e.bibliography.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            result.plain.trim().to_string()
+        };
+        if text.is_empty() {
+            return Err("Format returned no bibliography text.".into());
         }
+        Ok(format!("{text}{}", printing::notices(entries)))
     }
 
     async fn import_plaintext(
@@ -4121,39 +3486,17 @@ impl Server {
             return "Could not resolve any DOIs.".into();
         }
 
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::CITATION_KEYS, &[])
-                    .json(&serde_json::json!({"entries": &wire_entries(&entries)}))
-            })
-            .await;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(data) => data,
-                        Err(error) => return format!("Citation key generation failed: {error}"),
-                    };
-                let keys = data["keys"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|k| k.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                if keys.is_empty() {
-                    "No keys generated.".into()
-                } else {
-                    keys
-                }
+        match self.compose(&entries, "apa", "en-US", false).await {
+            Ok(result) if result.entries.iter().any(|e| e.citation_key.is_empty()) => {
+                "Citation key generation failed: incomplete keys.".into()
             }
-            Ok(r) => failure_text(r, "Citation key generation failed").await,
-            Err(e) => format!(
-                "Citation key generation failed: {}",
-                policy::scrub_error(&e)
-            ),
+            Ok(result) => result
+                .entries
+                .into_iter()
+                .map(|e| e.citation_key)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(error) => error,
         }
     }
 
@@ -4237,46 +3580,12 @@ impl Server {
         )
     )]
     async fn list_styles(&self, Parameters(args): Parameters<ListStylesArgs>) -> String {
-        let offset = args.offset.to_string();
-        let limit = args.limit.to_string();
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::STYLES_LIST, &[])
-                    .query(&[("offset", offset.as_str()), ("limit", limit.as_str())])
-            })
-            .await;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let styles: Vec<serde_json::Value> =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(styles) => styles,
-                        Err(error) => return format!("Failed to list styles: {error}"),
-                    };
-                if styles.is_empty() {
-                    return format!("No styles at offset {offset}.");
-                }
-                let mut out = Vec::with_capacity(styles.len() + 1);
-                for s in &styles {
-                    let id = s["id"].as_str().unwrap_or("?");
-                    let title = s["title"].as_str().unwrap_or("?");
-                    let category = s["category"].as_str().unwrap_or("Unknown");
-                    out.push(format!("ID: {id} | Title: {title} | Category: {category}"));
-                }
-                out.push(format!(
-                    "({} styles from offset {offset}; next page: offset={})",
-                    styles.len(),
-                    args.offset as u64 + styles.len() as u64
-                ));
-                out.join("\n")
-            }
-            Ok(r) => failure_text(r, "Failed to list styles").await,
-            Err(e) => format!("Failed to list styles: {}", policy::scrub_error(&e)),
-        }
+        self.styles("", args.offset, args.limit).await
     }
 
     #[tool(
         name = "batch_resolve",
-        description = "First call for a block of free-text citation strings when you want to know what each one matched without formatting it. Returns, per input, the resolved DOI (when found), the matched title, and the confidence. Always prefer this over N parallel reverse_lookup calls, and over asking Crossref directly: it queries OokCite's ranker once per input, then enriches confident hits from the OokCite/Crossref/DataCite record. batch_format resolves and also renders each in a CSL style. Every input resolves independently so one failure does not abort the rest; the synchronous endpoint accepts at most 50 inputs per call.",
+        description = "Check up to 50 citation strings in one request. Each result distinguishes a verified edition, a candidate for review, no match and a failed check. Use batch_format to render the results.",
         annotations(
             title = "Batch resolve citations",
             read_only_hint = true,
@@ -4298,21 +3607,17 @@ impl Server {
                 args.citations.len()
             );
         }
-        let body = batch_resolve_request_body(&args.citations, args.use_live_queries);
-        let r = self
-            .send_read(|| self.request(endpoints::RESOLVE_BATCH, &[]).json(&body))
+        let queries: Vec<_> = args
+            .citations
+            .iter()
+            .map(|s| exchange::query(s, args.use_live_queries))
+            .collect();
+        let response = self
+            .answer(Call::resolve(&queries), Use::Read("Batch resolve"))
             .await;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let payload: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(payload) => payload,
-                        Err(error) => return format!("Batch resolve failed: {error}"),
-                    };
-                format_batch_resolve_results(&args.citations, &payload).join("\n")
-            }
-            Ok(r) => failure_text(r, "Batch resolve failed").await,
-            Err(e) => format!("Batch resolve failed: {}", policy::scrub_error(&e)),
+        match response {
+            Ok(answer) => exchange::batch_lines(&args.citations, &answer),
+            Err(e) => e,
         }
     }
 
@@ -4329,34 +3634,37 @@ impl Server {
         &self,
         Parameters(args): Parameters<NormalizeBibliographyArgs>,
     ) -> String {
-        let r = self
-            .send_read(|| {
-                self.request(endpoints::BIBLIOGRAPHY_NORMALIZE, &[])
-                    .json(&serde_json::json!({
-                        "content": &args.content,
-                        "format": &args.format,
-                    }))
-            })
-            .await;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(data) => data,
-                        Err(error) => return format!("Normalization failed: {error}"),
-                    };
-                let count = data["count"].as_u64().unwrap_or(0);
-                let content = data["content"].as_str().unwrap_or("");
-                format!("Normalized {count} entries.\n\n{content}")
+        match self
+            .document(
+                Call::normalize(&args.format, &args.content),
+                "Normalization",
+                Call::normalized,
+            )
+            .await
+        {
+            Ok(result) => {
+                let mut lines = vec![format!("Normalized {} entries.", result.count)];
+                for (label, items) in [
+                    ("Omitted", result.left_out),
+                    ("Missing parent", result.without_parent),
+                    ("Unread date", result.unread_dates),
+                ] {
+                    for item in items {
+                        lines.push(format!(
+                            "{label}: {} at line {} ({})",
+                            item.key, item.line, item.reason
+                        ));
+                    }
+                }
+                format!("{}\n\n{}", lines.join("\n"), result.bibtex)
             }
-            Ok(r) => failure_text(r, "Normalization failed").await,
-            Err(e) => format!("Normalization failed: {}", policy::scrub_error(&e)),
+            Err(error) => error,
         }
     }
 
     #[tool(
         name = "enhanced_search",
-        description = "Search the OokCite corpus for a topic, an author's output, or works that match a date, a container, or a DOI prefix, and optionally aggregate the hits by author, category, or citation statistics. Call this before falling back to Crossref or OpenAlex for a related-work watch: created_after and published_after answer \"what is new since T?\" from the local index, container and doi_prefix narrow to a venue or publisher, and sort=date lists the newest first. Pass q=\"*\" when only the filters matter. Returns scored matches plus whichever facets were requested; the facets summarise the whole result set, not just the page returned. When the local index does not yet know a recent paper, the result is a smaller list, not a lie; follow up with a provider resolve for a DOI the user knows is newer than the corpus watermark.",
+        description = "Search the local corpus by topic or author. Use created_after for registration dates and published_after for publication dates. Filter by container or DOI prefix. Pass q=\"*\" for a filter-only watch and sort=date for newest first. Optional author, topic and citation summaries cover this page. Check the generation and coverage before drawing conclusions about missing works.",
         annotations(
             title = "Enhanced corpus search",
             read_only_hint = true,
@@ -4381,79 +3689,7 @@ impl Server {
         if let Some(message) = validate_doi_prefix(&args.doi_prefix) {
             return message;
         }
-        let limit = args.limit.to_string();
-        let offset = args.offset.to_string();
-        let mut query: Vec<(&str, String)> =
-            vec![("q", args.q.clone()), ("limit", limit), ("offset", offset)];
-        for (name, on) in [
-            ("include_authors", args.include_authors),
-            ("include_categories", args.include_categories),
-            ("include_citation_stats", args.include_citation_stats),
-        ] {
-            if on {
-                query.push((name, "true".into()));
-            }
-        }
-        let push_filter =
-            |query: &mut Vec<(&str, String)>, name: &'static str, value: &Option<String>| {
-                if let Some(value) = value
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    query.push((name, value.to_string()));
-                }
-            };
-        push_filter(&mut query, "created_after", &args.created_after);
-        push_filter(&mut query, "published_after", &args.published_after);
-        push_filter(&mut query, "container", &args.container);
-        if let Some(prefix) = args
-            .doi_prefix
-            .as_deref()
-            .map(str::trim)
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|value| !value.is_empty())
-        {
-            query.push(("doi_prefix", prefix.to_string()));
-        }
-        match args
-            .sort
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-        {
-            Some(ref value) if value == "date" => query.push(("sort", "date".into())),
-            Some(ref value) if value == "relevance" || value.is_empty() => {}
-            Some(other) => {
-                return format!(
-                    "CLIENT ERROR: sort must be \"relevance\" or \"date\", not {other:?}."
-                );
-            }
-            None => {}
-        }
-        let r = self
-            .request(endpoints::SEARCH_ENHANCED, &[])
-            .query(&query)
-            .send()
-            .await;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let data: serde_json::Value =
-                    match read_capped_api_json(r, API_JSON_BODY_LIMIT).await {
-                        Ok(data) => data,
-                        Err(error) => return format!("Enhanced search failed: {error}"),
-                    };
-                format_enhanced_search(&data)
-            }
-            Ok(r) if r.status().as_u16() == 401 => {
-                let base = failure_text(r, "Enhanced search failed").await;
-                format!(
-                    "{base} Rotate OOKCITE_API_KEY (or unset the revoked key to use anonymous search) and run `doctor`."
-                )
-            }
-            Ok(r) => failure_text(r, "Enhanced search failed").await,
-            Err(e) => format!("Enhanced search failed: {}", policy::scrub_error(&e)),
-        }
+        self.find_topics(args).await
     }
 
     // --- ORCID ---
@@ -5454,35 +4690,10 @@ impl Server {
         let mut failed = Vec::new();
         let mut lookup_failures = Vec::new();
         for trimmed in dois {
-            let body = serde_json::json!({ "doi": trimmed });
-            match self
-                .send_read(|| self.request(endpoints::LOOKUP_DOI, &[]).json(&body))
-                .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    if let Ok(meta) =
-                        read_capped_api_json::<serde_json::Value>(r, API_JSON_BODY_LIMIT).await
-                    {
-                        entries.push(meta);
-                    } else {
-                        failed.push(trimmed.to_string());
-                    }
-                }
-                Ok(r) if r.status().as_u16() == 401 => {
-                    return inbound_auth::auth_required_text().into();
-                }
-                Ok(r) => {
-                    let status = r.status();
-                    let classified = classify_lookup_doi_failure(r, trimmed).await;
-                    if is_promoted_status(status) || status.as_u16() == 403 {
-                        lookup_failures.push(classified);
-                    } else {
-                        failed.push(trimmed.to_string());
-                    }
-                }
-                Err(e) => {
-                    lookup_failures.push(format!("ERROR {trimmed} : {}", policy::scrub_error(&e)));
-                }
+            match self.lookup(trimmed).await {
+                Ok(Some(meta)) => entries.push(meta),
+                Ok(None) => failed.push(trimmed.to_string()),
+                Err(reason) => lookup_failures.push(reason),
             }
         }
         if let Some(message) = severe_lookup_message(&lookup_failures) {
@@ -5736,83 +4947,6 @@ fn format_orcid_hit(hit: &serde_json::Value) -> String {
     format!("ORCID: {orcid_id} | {name} | {affiliations} | {works} works{doi_hint}")
 }
 
-/// Matches first, then whichever facets the caller asked the API to compute.
-fn format_enhanced_search(data: &serde_json::Value) -> String {
-    let total = data["total"].as_u64().unwrap_or(0);
-    let offset = data["offset"].as_u64().unwrap_or(0);
-    let matches = data["matches"].as_array().cloned().unwrap_or_default();
-    if matches.is_empty() {
-        return format!("No matches (total {total}).");
-    }
-    let mut out = vec![format!(
-        "{} of {total} matches (offset {offset}):",
-        matches.len()
-    )];
-    for (i, m) in matches.iter().enumerate() {
-        let meta = &m["metadata"];
-        let title = meta["title"].as_str().unwrap_or("?");
-        let doi = meta["doi"].as_str().unwrap_or("?");
-        let journal = meta["journal"].as_str().unwrap_or("N/A");
-        let year = meta["date"]["year"]
-            .as_i64()
-            .map(|y| format!(" ({y})"))
-            .unwrap_or_default();
-        let score = m["score"].as_f64().unwrap_or(0.0);
-        out.push(format!(
-            "{}. [score:{score:.0}] {title}{year} | {journal} | doi:{doi}",
-            offset + i as u64 + 1
-        ));
-    }
-    if let Some(authors) = data["authors"].as_array().filter(|a| !a.is_empty()) {
-        out.push("Authors:".into());
-        for a in authors.iter().take(15) {
-            let name = a["name"].as_str().unwrap_or("?");
-            let count = a["count"].as_u64().unwrap_or(0);
-            let first = a["first_publication_year"].as_i64();
-            let last = a["last_publication_year"].as_i64();
-            let span = match (first, last) {
-                (Some(f), Some(l)) => format!(" | {f}-{l}"),
-                _ => String::new(),
-            };
-            out.push(format!("- {name} | {count} papers{span}"));
-        }
-    }
-    if let Some(categories) = data["categories"].as_array().filter(|c| !c.is_empty()) {
-        out.push("Categories:".into());
-        for c in categories.iter().take(15) {
-            let name = c["name"].as_str().unwrap_or("?");
-            let count = c["count"].as_u64().unwrap_or(0);
-            out.push(format!("- {name} | {count}"));
-        }
-    }
-    if let Some(stats) = data["citation_stats"].as_object() {
-        let total_citations = stats["total_citations"].as_u64().unwrap_or(0);
-        let per_year = stats["avg_citations_per_year"].as_f64().unwrap_or(0.0);
-        out.push(format!(
-            "Citations: {total_citations} total, {per_year:.1} per year on average"
-        ));
-        if let Some(top) = stats["top_authors"].as_array().filter(|a| !a.is_empty()) {
-            let names = top
-                .iter()
-                .filter_map(|s| s.as_str())
-                .take(5)
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(format!("Top authors: {names}"));
-        }
-        if let Some(top) = stats["top_journals"].as_array().filter(|j| !j.is_empty()) {
-            let names = top
-                .iter()
-                .filter_map(|s| s.as_str())
-                .take(5)
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(format!("Top journals: {names}"));
-        }
-    }
-    out.join("\n")
-}
-
 /// What to check in a record that was taken for `query`. A query that is a
 /// DOI leaves nothing to compare.
 fn record_doubt(query: &str, record: &serde_json::Value) -> Option<String> {
@@ -5823,22 +4957,16 @@ fn record_doubt(query: &str, record: &serde_json::Value) -> Option<String> {
     named_record::doubt(query, record)
 }
 
-/// Why the ranking was taken over the resolver's own answer.
-///
-/// This reaches stderr, which on the hosted server is the operator's log.
-/// A citation query is text somebody submitted, often from a reference list
-/// that is not published yet, so the line reports its size and the DOI the
-/// resolver picked -- which is what a report about this disagreement needs.
 fn resolver_disagreement_note(query: &str, resolved: &serde_json::Value) -> String {
     let size = query.chars().count();
     match crate::resolve_helpers::metadata_doi(resolved) {
         Some(doi) => format!(
-            "ookcite-mcp: resolver answer {doi} is absent from the ranked candidates \
-             for a {size} character query; taking the ranking"
+            "ookcite-mcp: resolver answer {doi} conflicts with the ranked candidates \
+             for a {size} character query. Withholding the match."
         ),
         None => format!(
-            "ookcite-mcp: the resolver answer is absent from the ranked candidates \
-             for a {size} character query; taking the ranking"
+            "ookcite-mcp: the resolver answer conflicts with the ranked candidates \
+             for a {size} character query. Withholding the match."
         ),
     }
 }

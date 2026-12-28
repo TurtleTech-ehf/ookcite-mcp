@@ -1196,16 +1196,8 @@ impl Server {
                 }
             }
         }
-        let flag_chunks =
-            u32::try_from(unique.len().div_ceil(Self::LIBRARY_FLAGS_BATCH_CAP)).unwrap_or(u32::MAX);
-        let mut local_flags = if access.has_key
-            && access.checked
-            && !unique.is_empty()
-            && access
-                .remaining
-                .is_none_or(|rem| rem >= metered.saturating_add(flag_chunks))
-        {
-            self.fetch_local_corpus_flags(&unique).await
+        let mut local_flags = if access.has_key && access.checked {
+            self.audit_records(&unique).await
         } else {
             HashMap::new()
         };
@@ -1217,9 +1209,7 @@ impl Server {
                     .and_then(|key| local_flags.remove(&key))
                     .or_else(|| local_flags.remove(&doi));
                 async move {
-                    let outcome = server
-                        .inspect_doi_with_local_flags(&doi, local_notices)
-                        .await;
+                    let outcome = server.inspect_record(&doi, local_notices).await;
                     (doi, outcome)
                 }
             })

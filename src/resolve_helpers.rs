@@ -154,7 +154,7 @@ fn paper_candidate_score(paper: &serde_json::Value, candidates: &[serde_json::Va
         .unwrap_or(0.0)
 }
 
-fn format_author_list(meta: &serde_json::Value) -> String {
+pub(crate) fn format_author_list(meta: &serde_json::Value) -> String {
     let Some(authors) = meta.get("authors").and_then(|a| a.as_array()) else {
         return "Unknown author".into();
     };

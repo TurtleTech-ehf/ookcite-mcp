@@ -21,9 +21,15 @@ use crate::batch_limits::read_only_concurrency;
 use crate::bib_audit::{
     notice_about, notices_from_provider, NoticeAbout, NoticeKind, PublisherNotice,
 };
-use crate::http_error::{failure_text, one_line};
-use crate::server::{provider_failure, read_capped_body, Server};
-use ookcite_mcp::endpoints;
+use crate::http_error::one_line;
+use crate::server::{
+    exchange::{self, Use},
+    Server,
+};
+use ookcite_mcp::{
+    citation_capnp::{Intent, Outcome},
+    citations::{Call, Query},
+};
 
 const DEFAULT_LIMIT: u32 = 5;
 const MAX_LIMIT: u32 = 10;
@@ -315,6 +321,7 @@ pub(super) struct Candidate {
     pub(super) score: Option<f64>,
     pub(super) shared: Vec<String>,
     pub(super) term_count: usize,
+    held: Vec<String>,
 }
 
 impl Candidate {
@@ -338,8 +345,8 @@ impl Candidate {
 /// Candidates from a corpus response, scored against the claim terms and
 /// ordered by shared words, then corpus score. Hits with no DOI cannot be
 /// verified or formatted, so they are counted and left out.
-pub(super) fn candidates_from(
-    data: &Value,
+fn rank<'a>(
+    hits: impl IntoIterator<Item = (&'a Value, Option<f64>)>,
     terms: &[String],
     year_from: Option<i32>,
 ) -> (Vec<Candidate>, usize, usize) {
@@ -347,8 +354,7 @@ pub(super) fn candidates_from(
     let mut no_doi = 0usize;
     let mut too_old = 0usize;
     let mut seen = HashSet::new();
-    for hit in data["matches"].as_array().cloned().unwrap_or_default() {
-        let meta = &hit["metadata"];
+    for (meta, score) in hits {
         let title = meta["title"].as_str().map(str::trim).unwrap_or("");
         let doi = meta["doi"]
             .as_str()
@@ -361,7 +367,7 @@ pub(super) fn candidates_from(
         if !seen.insert(doi.clone()) {
             continue;
         }
-        let year = crate::bib_source::server_year(&hit).map(i64::from);
+        let year = crate::bib_source::server_year(meta).map(i64::from);
         if let (Some(from), Some(year)) = (year_from, year) {
             if year < i64::from(from) {
                 too_old += 1;
@@ -383,7 +389,13 @@ pub(super) fn candidates_from(
             doi,
             year,
             journal,
-            score: hit["score"].as_f64(),
+            score,
+            held: exchange::notices(meta)
+                .into_iter()
+                .flatten()
+                .filter(|n| n.kind != NoticeKind::Correction)
+                .map(|n| n.line())
+                .collect(),
             shared,
             term_count: terms.len(),
         });
@@ -453,17 +465,6 @@ fn check_year_from(year_from: Option<i32>) -> Result<(), rmcp::ErrorData> {
             "maximum": latest,
         })),
     ))
-}
-
-/// Read the corpus answer, refusing a body past [`PROVIDER_BODY_LIMIT`] while
-/// it streams, as every provider read does, and refusing one that is not JSON
-/// rather than reading it as an empty result.
-async fn corpus_body(response: reqwest::Response) -> Result<Value, String> {
-    let bytes = read_capped_body(response)
-        .await
-        .map_err(|error| provider_failure("corpus", error))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| "ERROR corpus : the response was not valid JSON".to_string())
 }
 
 pub(super) fn screen_from_provider(provider: Result<Option<Value>, String>) -> Screen {
@@ -651,69 +652,88 @@ impl Server {
                 .into();
         }
 
-        let hits = (args.limit * HITS_PER_CANDIDATE).min(MAX_HITS).to_string();
+        let hits = (args.limit * HITS_PER_CANDIDATE).min(MAX_HITS) as u16;
         let query = terms.join(" ");
-        let response = self
-            .send_read(|| {
-                self.request(endpoints::SEARCH_ENHANCED, &[]).query(&[
-                    ("q", query.as_str()),
-                    ("limit", hits.as_str()),
-                    ("offset", "0"),
-                ])
-            })
-            .await;
-        let data: Value = match response {
-            Ok(response) if response.status().is_success() => match corpus_body(response).await {
-                Ok(data) => data,
-                Err(text) => return text,
-            },
-            Ok(response) => return failure_text(response, "Failed to search the corpus").await,
-            Err(error) => {
-                return format!(
-                    "Failed to search the corpus: {}",
-                    crate::policy::scrub_error(&error)
-                )
-            }
-        };
-
-        let (ranked, no_doi, too_old) = candidates_from(&data, &terms, args.year_from);
-        let limit = args.limit as usize;
-        let screened: Vec<(Candidate, Screen)> = if !args.check_retractions {
-            ranked
-                .into_iter()
-                .map(|candidate| (candidate, Screen::Skipped))
-                .collect()
-        } else if self.providers.is_none() {
-            ranked
-                .into_iter()
-                .map(|candidate| {
-                    (
-                        candidate,
-                        Screen::Unchecked("provider access is disabled".into()),
-                    )
-                })
-                .collect()
-        } else {
-            // Twice the request: a held-back hit is replaced from the rest.
-            let head: Vec<Candidate> = ranked.into_iter().take(limit * 2).collect();
-            stream::iter(head.into_iter().map(|candidate| {
-                let server = self.clone();
-                async move {
-                    let provider = server.provider_record(&candidate.doi).await;
-                    (candidate, screen_from_provider(provider))
-                }
-            }))
-            .buffered(read_only_concurrency())
-            .collect()
+        let page = match self
+            .answer(
+                Call::search(&Query::new(Intent::Topic, &query), hits, ""),
+                Use::Read("corpus"),
+            )
             .await
+        {
+            Ok(page) => page,
+            Err(error) => return error,
         };
-        render_candidates(claim, &terms, &screened, limit, (no_doi, too_old))
+        let row = &page.rows[0];
+        if row.candidates.is_empty()
+            && (page.outcome == Outcome::Incomplete || exchange::issue(row).is_some())
+        {
+            return exchange::no_results(&page);
+        }
+        let (ranked, no_doi, too_old) = rank(
+            row.candidates
+                .iter()
+                .map(|hit| (hit.metadata.as_ref(), Some(hit.score))),
+            &terms,
+            args.year_from,
+        );
+        let limit = args.limit as usize;
+        // Existing serious notices always apply, even with live checking off.
+        let mut reads = 0;
+        let screened: Vec<_> = stream::iter(ranked.into_iter().filter_map(|candidate| {
+            let held = !candidate.held.is_empty();
+            if !held && args.check_retractions && self.providers.is_some() {
+                if reads >= limit * 2 {
+                    return None;
+                }
+                reads += 1;
+            }
+            Some(async move {
+                let screen = if held {
+                    Screen::Held(candidate.held.clone())
+                } else if !args.check_retractions {
+                    Screen::Skipped
+                } else if self.providers.is_none() {
+                    Screen::Unchecked("provider access is disabled".into())
+                } else {
+                    screen_from_provider(self.provider_record(&candidate.doi).await)
+                };
+                (candidate, screen)
+            })
+        }))
+        .buffered(read_only_concurrency())
+        .collect()
+        .await;
+        let mut text = render_candidates(claim, &terms, &screened, limit, (no_doi, too_old));
+        if !page.current() {
+            text.push_str("\nCorpus notice status unchecked. Known warnings still apply.");
+        }
+        if page.outcome == Outcome::Incomplete || row.omitted > 0 || exchange::issue(row).is_some()
+        {
+            text.push_str("\nIncomplete search. Results may be missing.");
+        }
+        text
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn candidates_from(
+        data: &Value,
+        terms: &[String],
+        year_from: Option<i32>,
+    ) -> (Vec<Candidate>, usize, usize) {
+        rank(
+            data["matches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|hit| (&hit["metadata"], hit["score"].as_f64())),
+            terms,
+            year_from,
+        )
+    }
     use rmcp::model::{CallToolResult, ContentBlock};
     use rmcp::ServerHandler;
     use serde_json::json;

@@ -67,7 +67,7 @@ pub(super) fn checked(p: wire::reply::Reader<'_>) -> Result<()> {
         "citation service returned no result"
     );
     ensure!(
-        p.get_generation() > 0 && p.get_policy() > 0,
+        !p.has_fault() && p.get_generation() > 0 && p.get_policy() > 0,
         "missing publication or policy"
     );
     ensure!(
@@ -179,6 +179,9 @@ pub(super) fn answer(call: &Call, p: wire::reply::Reader<'_>) -> Result<Answer> 
             && (cursor.is_empty() || call.op == Operation::Search),
         "invalid cursor"
     );
+    if call.op == Operation::Resolve {
+        call.check_identifiers(&rows)?;
+    }
     Ok(Answer {
         generation: p.get_generation(),
         policy: p.get_policy(),

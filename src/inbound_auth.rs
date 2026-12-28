@@ -102,13 +102,11 @@ pub fn apply_api_bearer(
 }
 
 fn measures_lookup(base: &str, endpoint: ookcite_mcp::endpoints::Endpoint) -> bool {
-    use ookcite_mcp::endpoints::{LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE};
+    use ookcite_mcp::endpoints::CITATIONS;
     !in_http_scope()
         && base == crate::constants::API
         && endpoint.method == "POST"
-        && [LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE]
-            .iter()
-            .any(|allowed| allowed.path == endpoint.path)
+        && endpoint.path == CITATIONS.path
 }
 
 pub fn apply_bearer(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -392,9 +390,7 @@ pub fn bind_from_args(args: &[String]) -> String {
 mod device_tests {
     use super::*;
     use crate::constants::{build_api_client, API};
-    use ookcite_mcp::endpoints::{
-        Endpoint, LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, RESOLVE_DEBUG, REVERSE, SEARCH_ENHANCED,
-    };
+    use ookcite_mcp::endpoints::{Endpoint, CITATIONS, COLLECTIONS_LIST, ME};
 
     #[test]
     fn only_a_canonical_installation_id_can_be_shared() {
@@ -415,7 +411,8 @@ mod device_tests {
 
     #[tokio::test]
     async fn measurement_only_applies_to_hosted_stdio_lookups() {
-        for endpoint in [LOOKUP_DOI, LOOKUP_ISBN, RESOLVE, REVERSE] {
+        {
+            let endpoint = CITATIONS;
             assert!(measures_lookup(API, endpoint));
             for base in [
                 "https://example.org",
@@ -432,15 +429,15 @@ mod device_tests {
                 .await;
             }
         }
-        assert!(!measures_lookup(API, SEARCH_ENHANCED));
-        assert!(!measures_lookup(API, RESOLVE_DEBUG));
+        assert!(!measures_lookup(API, COLLECTIONS_LIST));
+        assert!(!measures_lookup(API, ME));
     }
 
     #[test]
     fn sharing_requires_a_key_and_consent_and_keeps_the_id_sensitive() {
         let client = build_api_client(5, HeaderMap::new()).unwrap();
         let request = |key, id| {
-            authorize(client.post(LOOKUP_DOI.url(API, &[])), key, id)
+            authorize(client.post(CITATIONS.url(API, &[])), key, id)
                 .build()
                 .unwrap()
         };
