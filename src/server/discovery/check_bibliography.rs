@@ -2664,7 +2664,7 @@ mod tests {
                         report.retry_after.as_deref()
                     ),
                     (kind, Some(status), Some(retry_after)),
-                    "{route}: {text}"
+                    "{route:?}: {text}"
                 );
             }
         }
