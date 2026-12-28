@@ -16,9 +16,8 @@ use crate::collection_entries::{
     normalize_doi_token, resolve_entry_id_in_collection,
 };
 use crate::constants::{
-    api_base_url, build_api_client, rate_limit_hint, refused_key_notice, setup_help_block,
-    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MUTATE_BATCH_CONCURRENCY,
-    SYNC_BATCH_RESOLVE_LIMIT,
+    api_base_url, build_api_client, refused_key_notice, setup_help_block, ANON_BATCH_SOFT_CAP,
+    ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS, MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
 use crate::entry_type::wire_entries;
 use crate::http_error::{

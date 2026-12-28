@@ -290,7 +290,6 @@ pub(super) fn discovery_routers() -> rmcp::handler::server::tool::ToolRouter<Ser
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::test_peer::{self as peer, Action};
     use std::collections::HashSet;
 
     #[test]
@@ -350,6 +349,7 @@ mod tests {
 #[cfg(test)]
 mod provider_status_tests {
     use super::*;
+    use crate::server::test_peer::{self as peer, Action};
     use crate::server::tests::EnvGuard;
     use serde_json::json;
     use wiremock::matchers::{method, path};
@@ -818,6 +818,7 @@ mod registration_tests {
 pub(super) mod test_support {
     use super::*;
     use crate::providers::ProviderBases;
+    use crate::server::test_peer::{self as peer, Action};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
