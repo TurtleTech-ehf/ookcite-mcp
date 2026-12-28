@@ -41,6 +41,7 @@ pub mod citation_capnp {
     include!(concat!(env!("OUT_DIR"), "/citation_capnp.rs"));
 }
 
+pub mod citations;
 pub mod connect;
 pub mod credentials;
 pub mod endpoints;
