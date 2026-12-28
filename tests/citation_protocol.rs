@@ -359,3 +359,90 @@ fn styles_segments_and_import_are_distinct_bounded_reads() {
     assert_eq!(data.unread_dates[0].line, 2);
     assert_eq!(data.bibtex, "@book{ice, title={Ice}}");
 }
+
+#[test]
+fn a_verified_identifier_must_belong_to_the_requested_work() {
+    for other in ["10.1234/b", "10.1234/a-extra"] {
+        let call = Call::resolve(&[
+            Query::new(Intent::Title, "A title"),
+            Query::new(Intent::Doi, other),
+        ])
+        .unwrap();
+        assert!(call.decode(&reply(&call, pair)).is_err());
+    }
+}
+
+#[test]
+fn quota_details_are_bound_to_the_call_and_never_become_a_result() {
+    let call = request();
+    let body = reply(&call, |mut p| {
+        p.set_outcome(Outcome::Quota);
+        let mut f = p.init_fault();
+        f.set_kind(wire::FaultKind::Allowance);
+        f.set_limit(250);
+        f.set_remaining(0);
+        f.set_reset_seconds(601);
+    });
+    let detail = call.refusal(&body).unwrap();
+    assert!(detail.contains("250") && detail.contains("601"), "{detail}");
+    assert!(call.decode(&body).is_err());
+    assert!(request().refusal(&body).is_err());
+    assert!(call.refusal(&reply(&call, pair)).is_err());
+}
+
+#[test]
+fn filters_and_source_facts_have_no_effect_on_edition_identity() {
+    use ookcite_mcp::citations::Filters;
+    let mut q = Query::new(Intent::Topic, "*");
+    q.filters = Some(Filters {
+        container: "Journal of Ice",
+        doi_prefix: "10.1234",
+        created_after: "2026",
+        published_after: "2025-02",
+        offset: 12,
+        newest: true,
+    });
+    assert!(Call::resolve(&[q.clone()]).is_err());
+    let call = Call::search(&q, 1, "").unwrap();
+    let body = reply(&call, |mut p| {
+        let mut e = p.reborrow().init_editions(1).get(0);
+        e.set_key(KEY);
+        e.set_revision(7);
+        let mut fact = p.reborrow().init_indexed(1).get(0);
+        fact.set_key(KEY);
+        fact.set_registered_ms(1798164000000);
+        fact.init_topics(1).set(0, "Cryosphere");
+        let mut r = p.init_rows(1).get(0);
+        r.set_decision(Match::Ranked);
+        r.set_reason(Reason::Discovery);
+        r.init_candidates(1).get(0).set_key(KEY);
+    });
+    let answer = call.decode(&body).unwrap();
+    let row = &answer.rows[0];
+    assert!(row.verified().is_none());
+    let hit = &row.candidates[0];
+    assert_eq!(hit.revision, 7);
+    assert_eq!(hit.metadata["topics"][0], "Cryosphere");
+    assert_eq!(hit.metadata["registered_ms"], 1798164000000_u64);
+}
+
+#[test]
+fn a_cached_record_can_only_be_current_at_a_matching_publication() {
+    let status = Call::status().unwrap();
+    let point = status
+        .coverage(&reply(&status, |mut p| {
+            p.set_notice_state(wire::NoticeState::Current);
+            p.set_notice_sequence(21);
+            p.set_through(12);
+            p.set_checked(19);
+        }))
+        .unwrap();
+    assert!(point.covers(u64::MAX - 8, 3, 21));
+    assert!(!point.covers(u64::MAX - 9, 3, 21));
+    assert!(!point.covers(u64::MAX - 8, 2, 21));
+    assert!(!point.covers(u64::MAX - 8, 3, 20));
+    assert!(!status
+        .coverage(&reply(&status, |_| {}))
+        .unwrap()
+        .covers(u64::MAX - 8, 3, 0));
+}
