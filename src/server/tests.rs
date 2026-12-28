@@ -7495,6 +7495,7 @@ fn batch_resolve_results_follow_input_order() {
             {
                 "index": 0,
                 "status": "ok",
+                "verification": {"status": "verified"},
                 "paper": {
                     "title": "Universal Nucleation Behavior of Sheared Systems",
                     "doi": "10.1103/physrevlett.126.195702",
@@ -7539,6 +7540,7 @@ fn batch_resolve_marks_duplicate_response_indexes_as_aligned_errors() {
             {
                 "index": 1,
                 "status": "ok",
+                "verification": {"status":"verified"},
                 "paper": {"title": "Second response", "doi": "10.1/second"}
             }
         ]

@@ -130,59 +130,58 @@ pub enum TextMatch {
     Missing,
 }
 
-/// Compare the resolver's answer and the rows of the ranking with the
-/// citation. `payload` is the body of `/api/v1/resolve`, or null when that
-/// call failed; `ranking` holds the rows of `/api/v1/reverse`.
-pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
-    let citation = Citation::read(citation);
-    let answer = resolve_payload_metadata(payload);
-    let agrees = answer
-        .as_ref()
-        .is_none_or(|answer| resolver_answer_agrees_with_ranking(answer, ranking));
-    let rows = ranking
-        .iter()
-        .take(COMPARED_ROWS)
-        .filter_map(|row| row.get("metadata"));
-    let candidates = payload["candidates"]
-        .as_array()
+/// Keep the service's explicit choice or withhold it. A local comparison
+/// may suggest a better candidate for review but cannot verify that work.
+pub fn decide<'a>(
+    text: &str,
+    selected: Option<&'a Value>,
+    ranking: impl IntoIterator<Item = &'a Value>,
+) -> TextMatch {
+    let citation = Citation::read(text);
+    let records: Vec<_> = selected
         .into_iter()
-        .flatten()
-        .filter_map(|row| row.get("metadata"));
-
-    let mut records: Vec<&Value> = Vec::new();
-    if agrees {
-        records.extend(answer.as_ref());
-    }
-    records.extend(rows.chain(candidates));
-    if !agrees {
-        records.extend(answer.as_ref());
-    }
-
+        .chain(ranking.into_iter().take(COMPARED_ROWS))
+        .collect();
     let best = citation.best(&records);
-    if let Some(answer) = answer.as_ref().filter(|_| citation.trusts(payload)) {
-        // The service matches a title to the letter and can still answer
-        // with another work that has the same one.
-        let own = citation.compare(answer);
-        let better = best.filter(|other| {
-            let other = citation.compare(other);
-            (other.author == Agreement::Yes && own.author != Agreement::Yes)
-                || (!agrees && other.closeness() > own.closeness())
-        });
-        return TextMatch::Named(better.unwrap_or(answer).clone());
+    if let Some(answer) = selected {
+        let conflict = doubt(text, answer).is_some()
+            || best.is_some_and(|other| {
+                other != answer
+                    && citation.names(other)
+                    && (!citation.names(answer)
+                        || (citation.author(other) == Agreement::Yes
+                            && citation.author(answer) != Agreement::Yes)
+                        || (citation.year(other) == Agreement::Yes
+                            && citation.year(answer) == Agreement::No))
+            });
+        if !conflict {
+            return TextMatch::Named(answer.clone());
+        }
     }
-    match (best, records.first()) {
-        (Some(best), _) => TextMatch::Named(best.clone()),
-        (None, Some(closest)) => TextMatch::Closest((*closest).clone()),
-        (None, None) => TextMatch::Missing,
+    match best.or_else(|| records.first().copied()) {
+        Some(record) => TextMatch::Closest(record.clone()),
+        None => TextMatch::Missing,
     }
 }
 
-/// The resolver's own answer, when the service vouches for it or the
-/// citation names it.
+pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
+    let answer = resolve_payload_metadata(payload);
+    let selected = answer
+        .as_ref()
+        .filter(|record| resolver_answer_agrees_with_ranking(record, ranking));
+    let ranked = ranking
+        .iter()
+        .chain(payload["candidates"].as_array().into_iter().flatten())
+        .filter_map(|row| row.get("metadata"))
+        .chain(payload.get("paper"));
+    decide(citation, selected, ranked)
+}
+
 pub fn taken_answer(citation: &str, payload: &Value) -> Option<Value> {
-    let citation = Citation::read(citation);
-    resolve_payload_metadata(payload)
-        .filter(|answer| citation.trusts(payload) || citation.names(answer))
+    match choose(citation, payload, &[]) {
+        TextMatch::Named(record) => Some(record),
+        TextMatch::Missing | TextMatch::Closest(_) => None,
+    }
 }
 
 /// What to look at in a record that was taken: the points in which the
@@ -476,19 +475,6 @@ impl Citation {
     /// Nothing but numbers and labels, as in an ISBN or an arXiv number.
     fn is_identifier(&self) -> bool {
         self.words.iter().all(|word| is_label(&word.text))
-    }
-
-    /// The service checked its answer against the citation, or the citation
-    /// has no words to check it with.
-    fn trusts(&self, payload: &Value) -> bool {
-        let says = |value: &Value, wanted: &str| {
-            value
-                .as_str()
-                .is_some_and(|text| text.eq_ignore_ascii_case(wanted))
-        };
-        says(&payload["verification"]["status"], "verified")
-            || says(&payload["match_type"], "exact")
-            || self.is_identifier()
     }
 
     /// The DOI or arXiv number of the record, when the citation gives it.
@@ -1141,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn a_verified_answer_by_another_author_loses_to_the_cited_one() {
+    fn a_verified_answer_by_another_author_never_authorizes_a_substitution() {
         let citation = "Vaswani et al. Attention is all you need. NeurIPS 2017";
         let payload = json!({
             "match_type": "exact",
@@ -1152,7 +1138,7 @@ mod tests {
         let ranking = [json!({"score": 10000.0, "metadata": vaswani()})];
         assert_eq!(
             choose(citation, &payload, &ranking),
-            TextMatch::Named(vaswani())
+            TextMatch::Closest(vaswani())
         );
         // The DOI alone does not say which of its two records is meant.
         assert_eq!(
@@ -1161,11 +1147,13 @@ mod tests {
                 &payload,
                 &ranking
             ),
-            TextMatch::Named(vaswani())
+            TextMatch::Closest(vaswani())
         );
-        // Without the cited record the service's answer stays, with a word
-        // about what does not fit.
-        assert_eq!(choose(citation, &payload, &[]), TextMatch::Named(bishop()));
+        // The same conflict blocks an automatic match even with no alternative.
+        assert_eq!(
+            choose(citation, &payload, &[]),
+            TextMatch::Closest(bishop())
+        );
         assert_eq!(
             doubt(citation, &bishop()).as_deref(),
             Some("matched Attention Is All You Need (Bishop, 2017) doi:10.48550/arxiv.1706.03762: its first author, Bishop, is not in the citation")
@@ -1180,8 +1168,7 @@ mod tests {
     #[test]
     fn a_verified_answer_needs_no_words_in_common() {
         let answer = json!({"title": "EVOLUTION IN MENDELIAN POPULATIONS", "doi": "10.1093/genetics/16.2.97"});
-        let payload =
-            json!({"verification": {"status": "verified"}, "candidates": [{"metadata": answer}]});
+        let payload = json!({"verification": {"status": "verified"}, "paper": answer, "candidates": [{"metadata": answer}]});
         assert_eq!(
             choose("Wright 1931 genetics shifting balance", &payload, &[]),
             TextMatch::Named(answer)
@@ -1197,7 +1184,7 @@ mod tests {
             "",
             "10.1/ddd",
         );
-        let payload = json!({"match_type": "identifier", "paper": book});
+        let payload = json!({"verification":{"status":"verified"}, "match_type": "identifier", "paper": book});
         for isbn in ["978-0-321-12521-7", "ISBN 0321125215"] {
             assert_eq!(
                 choose(isbn, &payload, &[]),
@@ -1228,7 +1215,7 @@ mod tests {
             &Value::Null,
             &ranking,
         );
-        assert_eq!(chosen, TextMatch::Named(version(2018, "10.1/article")));
+        assert_eq!(chosen, TextMatch::Closest(version(2018, "10.1/article")));
     }
 
     #[test]
@@ -1249,7 +1236,7 @@ mod tests {
                 &payload,
                 &ranking
             ),
-            TextMatch::Named(live)
+            TextMatch::Closest(live)
         );
     }
 
