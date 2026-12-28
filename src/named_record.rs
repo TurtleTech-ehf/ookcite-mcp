@@ -144,7 +144,13 @@ pub fn decide<'a>(
         .collect();
     let best = citation.best(&records);
     if let Some(answer) = selected {
-        let conflict = doubt(text, answer).is_some()
+        // A subject query can name a work without quoting its title.
+        // Additional words are advisory unless the record contradicts
+        // the requested author or date, or a second work fits better.
+        let evidence = citation.compare(answer);
+        let conflict = (!citation.is_only_an_identifier_of(answer)
+            && (evidence.year == Agreement::No
+                || (evidence.author == Agreement::No && !evidence.foreign.is_empty())))
             || best.is_some_and(|other| {
                 other != answer
                     && citation.names(other)
@@ -1172,6 +1178,25 @@ mod tests {
         assert_eq!(
             choose("Wright 1931 genetics shifting balance", &payload, &[]),
             TextMatch::Named(answer)
+        );
+    }
+
+    #[test]
+    fn a_verified_answer_from_another_year_stays_a_suggestion() {
+        let record = record(
+            "Cloud cover in winter",
+            &[("Lake", "A")],
+            2001,
+            "Ice",
+            "10.5555/late",
+        );
+        assert_eq!(
+            super::decide(
+                "Lake. Cloud cover in winter. Ice 2021",
+                Some(&record),
+                [&record]
+            ),
+            TextMatch::Closest(record)
         );
     }
 
