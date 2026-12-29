@@ -29,6 +29,7 @@ use crate::constants::{
 use crate::http_error::one_line;
 use crate::named_record::TextMatch;
 use crate::server::Server;
+use ookcite_mcp::{citation_capnp::Intent, citations::Query};
 
 /// A title found for an entry with no DOI must agree this closely with the
 /// entry's own title, as the Jaccard overlap of their word sets.
@@ -494,6 +495,62 @@ pub(super) fn state_from_outcome(doi: &str, outcome: &DoiOutcome) -> DoiState {
                 preprint,
                 unread,
             })
+        }
+    }
+}
+
+/// Reverse only explicit preprint aliases within the same checked publication.
+/// The printed edition keeps its own DOI, author list and notices.
+fn link_submitted_versions(
+    outcomes: &[(String, DoiOutcome)],
+    states: &mut HashMap<String, DoiState>,
+) {
+    fn publication(metadata: &Value) -> Option<(u64, u64, u64)> {
+        (metadata["notice_current"] == true).then_some((
+            metadata["generation"].as_u64()?,
+            metadata["policy"].as_u64()?,
+            metadata["notice_sequence"].as_u64()?,
+        ))
+    }
+
+    let checked: HashMap<_, _> = outcomes
+        .iter()
+        .filter_map(|(doi, outcome)| {
+            let DoiOutcome::Resolved { metadata, .. } = outcome else {
+                return None;
+            };
+            let id = crate::bib_audit::clean_doi(metadata["doi"].as_str()?)?;
+            (id == *doi).then_some((id, (publication(metadata)?, metadata)))
+        })
+        .collect();
+    for (doi, (version, record)) in &checked {
+        if !matches!(states.get(doi), Some(DoiState::Read(f)) if f.preprint.is_none() && f.about.is_empty())
+        {
+            continue;
+        }
+        for alias in record["alternative_ids"].as_array().into_iter().flatten() {
+            if alias["kind"] != "preprint" {
+                continue;
+            }
+            let Some(id) = alias["value"]
+                .as_str()
+                .and_then(crate::bib_audit::clean_doi)
+            else {
+                continue;
+            };
+            if id == *doi || checked.get(&id).map(|(v, _)| v) != Some(version) {
+                continue;
+            }
+            let Some(DoiState::Read(facts)) = states.get_mut(&id) else {
+                continue;
+            };
+            let Some(preprint) = &mut facts.preprint else {
+                continue;
+            };
+            if !preprint.published.contains(doi) {
+                preprint.published.push(doi.clone());
+                preprint.published.sort();
+            }
         }
     }
 }
@@ -1054,7 +1111,29 @@ impl Server {
         if words(title).len() < 3 {
             return Found::Missing("the title is too short to search with");
         }
-        match self.match_text(&resolution_query(entry), false).await {
+        let text = resolution_query(entry);
+        let mut query = Query::new(Intent::Citation, &text);
+        query.title = title.trim();
+        query.authors = entry
+            .authors
+            .iter()
+            .map(|s| {
+                s.split_once(',')
+                    .map_or(s.as_str(), |(family, _)| family)
+                    .trim()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(year) = entry.year {
+            if !(1..=9999).contains(&year) {
+                return Found::Rejected("invalid publication year".into());
+            }
+            query.year = year as u16;
+        }
+        query.venue = entry.journal.as_deref().unwrap_or_default().trim();
+        query.volume = entry.volume.as_deref().unwrap_or_default().trim();
+        query.locator = entry.pages.as_deref().unwrap_or_default().trim();
+        match self.match_claim(&text, query).await {
             Ok(TextMatch::Named(answer)) => accept_title_match(entry, &answer),
             Ok(TextMatch::Closest(answer)) => match accept_title_match(entry, &answer) {
                 Found::FromTitle { doi, .. } => {
@@ -1223,6 +1302,7 @@ impl Server {
             .iter()
             .map(|(doi, outcome)| (doi.clone(), state_from_outcome(doi, outcome)))
             .collect();
+        link_submitted_versions(&outcomes, &mut states);
         let founds: Vec<Found> = founds
             .into_iter()
             .map(|found| unless_a_notice(found, &states))
