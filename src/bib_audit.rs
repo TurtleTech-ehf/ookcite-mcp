@@ -4,7 +4,7 @@
 //! publisher-notice reading, and the text the tool returns. Counts in that
 //! text are the number of parsed entries in each status, not an estimate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -2119,6 +2119,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashSet;
 
     // Build audit samples with overlapping warning, clean and unchecked lists.
     // A warning takes precedence. Unknown items cannot establish a clean record.
