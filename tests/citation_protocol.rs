@@ -42,6 +42,11 @@ fn pair(mut p: wire::reply::Builder<'_>) {
         }
         let mut hit = r.init_candidates(1).get(0);
         hit.set_key(KEY);
+        hit.set_origin(if i == 0 {
+            wire::Origin::Vector
+        } else {
+            wire::Origin::Crossref
+        });
         hit.set_evidence(1);
         hit.set_raw_score(9999.);
     }
@@ -84,6 +89,10 @@ fn one_public_record_can_be_uncertain_and_verified_in_the_same_batch() {
     assert!(hit.metadata.get("pages").is_none());
     assert_eq!(hit.calibrated, None);
     assert_eq!(hit.score, 9999.);
+    assert_eq!(answer.rows[0].candidates[0].origin, wire::Origin::Vector);
+    assert_eq!(hit.origin, wire::Origin::Crossref);
+    assert_eq!(hit.origin_name(), Some("Crossref"));
+    assert!(hit.metadata.get("origin").is_none());
     assert!(!answer.current());
 }
 
