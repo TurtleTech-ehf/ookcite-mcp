@@ -42,25 +42,24 @@ async fn read_error_body(mut resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-pub async fn classify_lookup_doi_failure(resp: reqwest::Response, doi: &str) -> String {
-    let doi = citation_label(doi);
-    let status = resp.status();
-    let detail = error_detail(resp).await;
-    if status.as_u16() == 429 {
-        format!("RATE LIMITED {doi} : {detail}\n{}", rate_limit_hint())
-    } else if status.as_u16() == 402 {
-        format!("PAYMENT REQUIRED {doi} : {detail}")
-    } else if matches!(status.as_u16(), 401 | 403) {
-        format!("ACCESS DENIED {doi} : {detail}")
-    } else if matches!(status.as_u16(), 408 | 504) {
-        format!("TIMEOUT {doi} : {detail}")
-    } else if status.is_server_error() {
-        format!("TEMPORARY ERROR {doi} : {detail}")
-    } else if status.is_client_error() && status.as_u16() != 404 {
-        format!("CLIENT ERROR {doi} : {detail}")
+pub fn citation_failure(status: u16, doi: Option<&str>, detail: &str) -> String {
+    let scope = doi
+        .map(|id| format!(" {} ", citation_label(id)))
+        .unwrap_or_default();
+    let why = match status {
+        401 | 403 => "ACCESS DENIED",
+        402 => "PAYMENT REQUIRED",
+        408 | 504 => "TIMEOUT",
+        429 => "RATE LIMITED",
+        500..=599 => "TEMPORARY ERROR",
+        _ => "CLIENT ERROR",
+    };
+    let hint = if status == 429 {
+        format!("\n{}", rate_limit_hint())
     } else {
-        format!("INVALID {doi} : HTTP {status}")
-    }
+        String::new()
+    };
+    format!("{why}{scope}: {detail}{hint}")
 }
 
 pub async fn classify_collection_create_failure(resp: reqwest::Response, name: &str) -> String {
@@ -639,7 +638,12 @@ mod payment_required_tests {
 
     #[tokio::test]
     async fn a_doi_lookup_402_is_not_a_client_error() {
-        let text = classify_lookup_doi_failure(response(402, None, "quota"), "10.1/x").await;
+        let response = response(402, None, "quota");
+        let text = citation_failure(
+            response.status().as_u16(),
+            Some("10.1/x"),
+            &error_detail(response).await,
+        );
         assert!(text.starts_with("PAYMENT REQUIRED 10.1/x : 402"), "{text}");
         assert_eq!(
             upstream_failure_report(&text).unwrap().kind,

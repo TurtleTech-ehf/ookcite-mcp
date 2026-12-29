@@ -2,8 +2,7 @@
 //! can carry the optional installation measurement.
 use super::{endpoints, inbound_auth, policy, Server};
 use crate::bib_audit::{clean_doi, NoticeKind, PublisherNotice};
-use crate::constants::rate_limit_hint;
-use crate::http_error::{citation_label, error_detail, one_line, retry_after_header};
+use crate::http_error::{citation_failure, error_detail, one_line, retry_after_header};
 use crate::named_record::{decide, TextMatch};
 use crate::resolve_helpers::{is_reverse_pressure_status, reverse_retry_delay};
 use ookcite_mcp::citation_capnp::{Intent, Match};
@@ -30,22 +29,9 @@ impl Use<'_> {
     }
 
     fn error(self, status: u16, detail: &str) -> String {
-        let scope = match self {
-            Self::Lookup(id) => format!(" {} ", citation_label(id)),
-            _ => String::new(),
-        };
-        let why = match status {
-            401 | 403 => "ACCESS DENIED",
-            402 => "PAYMENT REQUIRED",
-            408 | 504 => "TIMEOUT",
-            429 => "RATE LIMITED",
-            500..=599 => "TEMPORARY ERROR",
-            _ => "CLIENT ERROR",
-        };
-        let hint = if status == 429 {
-            format!("\n{}", rate_limit_hint())
-        } else {
-            String::new()
+        let doi = match self {
+            Self::Lookup(id) => Some(id),
+            _ => None,
         };
         let advice = if status == 401 && matches!(self, Self::Read("Enhanced search")) {
             " Rotate OOKCITE_API_KEY (or unset the revoked key to use anonymous search) and run doctor."
@@ -57,7 +43,8 @@ impl Use<'_> {
                 return format!("{label} failed: {detail}");
             }
         }
-        let mut message = format!("{why}{scope}: {detail}{hint}{advice}");
+        let mut message = citation_failure(status, doi, detail);
+        message.push_str(advice);
         if status == 401 && matches!(self, Self::Lookup(_)) {
             message.push(' ');
             message.push_str(inbound_auth::auth_required_text());

@@ -295,7 +295,7 @@ pub fn build_error_record(doi: &str, message: &str) -> Value {
 }
 
 fn classify_error(message: &str) -> &'static str {
-    // Prefixes are the ones `http_error::classify_lookup_doi_failure`,
+    // Prefixes are the ones `http_error::citation_failure`,
     // `require_registered`, and the provider transport path actually emit.
     let head = message.lines().next().unwrap_or(message);
     if head.starts_with("INVALID") {

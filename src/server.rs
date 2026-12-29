@@ -72,7 +72,7 @@ use providers_io::{
     handle_verdict, member_failure_is_degraded, provider_client, provider_failure,
     provider_read_error, provider_send_error, read_capped_body, AuditAccess, ProviderRead,
 };
-pub(crate) use providers_io::{read_capped_api_body, transport_cause, DoiLookup, DoiSource};
+pub(crate) use providers_io::{transport_cause, DoiLookup, DoiSource};
 
 /// Process-wide identity-safe exact-DOI cache (shared across Server clones).
 fn shared_doi_cache() -> &'static DoiResponseCache {
