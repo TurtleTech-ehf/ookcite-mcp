@@ -10197,7 +10197,7 @@ async fn batch_add_sends_a_type_the_server_accepts() {
     assert!(text.contains("Added 1 to 'Wire'"), "{text}");
     let requests = mock.received_requests().await.expect("recorded");
     let bodies = posted_bodies(&requests, "/api/v1/collections/col-1/entries/batch");
-    assert_eq!(bodies[0]["entries"][0]["entry_type"], "article");
+    assert_eq!(bodies[0]["entries"][0]["entry_type"], "Article");
 }
 
 #[tokio::test]
