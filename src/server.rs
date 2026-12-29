@@ -59,6 +59,8 @@ mod printing;
 mod probes;
 mod providers_io;
 #[cfg(test)]
+mod resolution_tests;
+#[cfg(test)]
 mod test_peer;
 mod topics;
 
