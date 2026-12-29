@@ -18,7 +18,7 @@
 
 8. Keep a Zenodo concept DOI as the concept DOI. Do not replace it with one version's title or with GitHub login creators. A version DOI is the record whose DataCite relation is `IsVersionOf` the concept. A concept DOI is the record that `HasVersion` and is not itself a version. Label the two cases. Drop creator names that are GitHub logins.
 
-9. `/api/v1/resolve` must score `paper` with that candidate's score. Do not imply confidence 100. Do not return an unregistered DOI. An empty `/api/v1/reverse` result must still be allowed to fall through to live resolve.
+9. The resolve operation at `/api/citations` selects a verified edition by its key in the ranked list. Use that row's score. A rank alone never authorizes a selection. Keep ambiguous results available for review. Only an explicit request enables live search.
 
 10. An organisational author is one literal name. BibTeX is `{{IEEE Computer Society}}`, not `{IEEE Computer Society}, {given}`.
 
