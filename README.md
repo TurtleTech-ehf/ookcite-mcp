@@ -398,11 +398,27 @@ Stop it with `SIGTERM` or Ctrl-C. It then takes no new connection and gives the 
 
 ### Lookup & Validation
 
+Use `reverse_lookup` to find candidates. A raw score orders the matches. Only
+a verified selection identifies a record. Pass `use_live_queries: true` to
+allow the search service to consult live providers. A weak match or an empty
+list on its own never enables a live search. Registration and publisher
+checks have separate requests.
+
+For `batch_resolve`, results follow the order of the input, including repeated
+lines. Check the status of each row. A cached DOI lookup checks the current
+publication, matching policy and notice sequence before reusing the entry.
+A failed check cannot clear a warning.
+
+The service accepts citation requests at `POST /api/citations`. The client
+uses the public Cap'n Proto description in `contract/citation.bin`. A
+self-hosted installation needs the matching service version. The connection
+between the application and the tool server still uses MCP.
+
 | Tool                | Purpose                                       |
 | ------------------- | --------------------------------------------- |
 | `validate_doi`      | Check if a DOI exists (anti-hallucination)    |
 | `lookup_isbn`       | Look up a book by ISBN                        |
-| `reverse_lookup`    | Find a paper from messy citation text; returns original query, confidence, and title |
+| `reverse_lookup`    | Find suggested papers and show raw scores, titles and warnings |
 | `batch_resolve`     | Resolve many citation strings in one request (max 50) |
 | `enhanced_search`   | Corpus search with author / category / citation facets |
 | `health_check`      | Check API availability and health             |
@@ -805,7 +821,7 @@ per-collection metadata overrides described in `docs/local-overrides.md`.
 | `src/setup.rs` | `ookcite-mcp setup` / `npx add-mcp` client config installer |
 | `src/server.rs` | `Server` + `#[tool_router]` MCP tool handlers (plus unit tests at bottom) |
 | `src/tool_args.rs` | Tool argument structs (`serde` + `schemars`) |
-| `src/constants.rs` | API base URL, package version, reverse-lookup confidence threshold |
+| `src/constants.rs` | API base URL, package version and input limits |
 | `src/providers.rs` | Crossref, DataCite, Zenodo, and doi.org bases (`OOKCITE_PROVIDERS=off` skips them) |
 | `src/http_error.rs` | `error_detail` and HTTP status classification for client-facing strings |
 | `src/collection_entries.rs` | Collection entry ids, bare DOI / `doi:` alias resolution, search lines |
@@ -813,7 +829,9 @@ per-collection metadata overrides described in `docs/local-overrides.md`.
 | `src/bib_audit.rs` | Manuscript `.bib` parse, publisher retraction notices, and the audit report |
 | `src/bib_export.rs` | Collection BibTeX from provider records, stored fields, and text cleanup |
 | `src/overrides.rs` | Local per-collection metadata overrides applied on export |
-| `src/resolve_helpers.rs` | Reverse-lookup and free-text resolve payload helpers |
+| `src/citations/` | Bounded request and reply codecs |
+| `src/server/exchange.rs` | Citation transport, decisions and notice coverage |
+| `src/resolve_helpers.rs` | Read retries and per-input results |
 | `src/endpoints.rs` | Endpoint registry (`lib` crate surface); contract-tested |
 | `src/lib.rs` | Library root (exports `endpoints` only) |
 | `tests/api_contract.rs` | Decrypts `contract/openapi.json.age`; asserts every endpoint exists |
