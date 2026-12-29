@@ -11,9 +11,7 @@ use serde_json::Value;
 use crate::bib_export::clean_text;
 use crate::bibliographic::{decode_latex_accents, folded_words, is_combining_mark};
 use crate::http_error::one_line;
-use crate::resolve_helpers::{
-    excerpt, metadata_doi, resolve_payload_metadata, resolver_answer_agrees_with_ranking,
-};
+use crate::resolve_helpers::{excerpt, metadata_doi};
 
 /// Rows of the ranking that are compared with the citation.
 const COMPARED_ROWS: usize = 5;
@@ -167,26 +165,6 @@ pub fn decide<'a>(
     match best.or_else(|| records.first().copied()) {
         Some(record) => TextMatch::Closest(record.clone()),
         None => TextMatch::Missing,
-    }
-}
-
-pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
-    let answer = resolve_payload_metadata(payload);
-    let selected = answer
-        .as_ref()
-        .filter(|record| resolver_answer_agrees_with_ranking(record, ranking));
-    let ranked = ranking
-        .iter()
-        .chain(payload["candidates"].as_array().into_iter().flatten())
-        .filter_map(|row| row.get("metadata"))
-        .chain(payload.get("paper"));
-    decide(citation, selected, ranked)
-}
-
-pub fn taken_answer(citation: &str, payload: &Value) -> Option<Value> {
-    match choose(citation, payload, &[]) {
-        TextMatch::Named(record) => Some(record),
-        TextMatch::Missing | TextMatch::Closest(_) => None,
     }
 }
 
@@ -1086,78 +1064,26 @@ mod tests {
     }
 
     #[test]
-    fn ambiguity_survives_a_matching_title_in_every_position() {
-        use crate::resolve_helpers::format_batch_resolve_results;
-
-        let title = "Changes in ocean currents through the North Atlantic";
-        let record = record(title, &[("Lake", "A")], 2026, "Ocean", "10.5050/water");
-        let candidate = json!({"metadata": record, "score": 999.0});
-        for status in [
-            "ambiguous",
-            "ranked",
-            "partial",
-            "unresolved",
-            "manual",
-            "failed",
-            "",
-        ] {
-            let mut response = json!({
-                "verification": {"status": status},
-                "candidates": [candidate],
-                "paper": record,
-                "match_type": "exact",
-                "index": 1
-            });
-            assert_eq!(
-                choose(title, &response, std::slice::from_ref(&candidate)),
-                TextMatch::Closest(record.clone()),
-                "{status}"
-            );
-            assert!(super::taken_answer(title, &response).is_none(), "{status}");
-            response.as_object_mut().unwrap().remove("paper");
-            let mut first = response.clone();
-            first["index"] = json!(0);
-            let lines = format_batch_resolve_results(
-                &[title.to_owned(), title.to_owned()],
-                &json!({"results": [response, first]}),
-            );
-            assert_eq!(lines.len(), 2);
-            for (index, line) in lines.iter().enumerate() {
-                assert!(
-                    line.starts_with(&format!("{}. NO CONFIDENT MATCH", index + 1)),
-                    "{line}"
-                );
-                assert!(line.contains(title), "{line}");
-            }
-        }
-    }
-
-    #[test]
     fn a_verified_answer_by_another_author_never_authorizes_a_substitution() {
         let citation = "Vaswani et al. Attention is all you need. NeurIPS 2017";
-        let payload = json!({
-            "match_type": "exact",
-            "verification": {"status": "verified", "confidence": 1.0},
-            "paper": bishop(),
-            "candidates": [{"score": 10000.0, "metadata": bishop()}],
-        });
-        let ranking = [json!({"score": 10000.0, "metadata": vaswani()})];
+        let selected = bishop();
+        let also_listed = vaswani();
         assert_eq!(
-            choose(citation, &payload, &ranking),
+            decide(citation, Some(&selected), [&selected, &also_listed]),
             TextMatch::Closest(vaswani())
         );
         // The DOI alone does not say which of its two records is meant.
         assert_eq!(
-            choose(
+            decide(
                 "Vaswani et al. Attention is all you need. arXiv:1706.03762",
-                &payload,
-                &ranking
+                Some(&selected),
+                [&selected, &also_listed]
             ),
             TextMatch::Closest(vaswani())
         );
         // The same conflict blocks an automatic match even with no alternative.
         assert_eq!(
-            choose(citation, &payload, &[]),
+            decide(citation, Some(&selected), [&selected]),
             TextMatch::Closest(bishop())
         );
         assert_eq!(
@@ -1174,9 +1100,12 @@ mod tests {
     #[test]
     fn a_verified_answer_needs_no_words_in_common() {
         let answer = json!({"title": "EVOLUTION IN MENDELIAN POPULATIONS", "doi": "10.1093/genetics/16.2.97"});
-        let payload = json!({"verification": {"status": "verified"}, "paper": answer, "candidates": [{"metadata": answer}]});
         assert_eq!(
-            choose("Wright 1931 genetics shifting balance", &payload, &[]),
+            decide(
+                "Wright 1931 genetics shifting balance",
+                Some(&answer),
+                [&answer]
+            ),
             TextMatch::Named(answer)
         );
     }
@@ -1209,10 +1138,9 @@ mod tests {
             "",
             "10.1/ddd",
         );
-        let payload = json!({"verification":{"status":"verified"}, "match_type": "identifier", "paper": book});
         for isbn in ["978-0-321-12521-7", "ISBN 0321125215"] {
             assert_eq!(
-                choose(isbn, &payload, &[]),
+                decide(isbn, Some(&book), [&book]),
                 TextMatch::Named(book.clone()),
                 "{isbn}"
             );
@@ -1232,12 +1160,12 @@ mod tests {
             )
         };
         let ranking = [
-            json!({"score": 90.0, "metadata": version(2017, "10.1/preprint")}),
-            json!({"score": 88.0, "metadata": version(2018, "10.1/article")}),
+            version(2017, "10.1/preprint"),
+            version(2018, "10.1/article"),
         ];
-        let chosen = choose(
+        let chosen = decide(
             "Fast crystallisation of sheared colloidal suspensions smith 2018",
-            &Value::Null,
+            None,
             &ranking,
         );
         assert_eq!(chosen, TextMatch::Closest(version(2018, "10.1/article")));
@@ -1253,13 +1181,11 @@ mod tests {
             "10.1/live",
         );
         let other = record("Crystal", &[("Berg", "A.")], 1990, "", "10.1/other");
-        let payload = json!({"verification": {"status": "ambiguous"}, "paper": live});
-        let ranking = [json!({"score": 12.0, "metadata": other})];
         assert_eq!(
-            choose(
+            decide(
                 "Okafor N. Readable names for crystal defects. Acta Mater. 2026",
-                &payload,
-                &ranking
+                None,
+                [&other, &live]
             ),
             TextMatch::Closest(live)
         );
@@ -1276,11 +1202,7 @@ mod tests {
         );
         let citation =
             "Smith A, Jones B. The secret life of neural\nnetworks in modern poetry. 2021";
-        let TextMatch::Closest(closest) = choose(
-            citation,
-            &Value::Null,
-            &[json!({"score": 179.0, "metadata": petty})],
-        ) else {
+        let TextMatch::Closest(closest) = decide(citation, None, [&petty]) else {
             panic!("an unrelated record was taken");
         };
         assert_eq!(
@@ -1289,7 +1211,7 @@ mod tests {
              Closest record: William Petty and the Ambitions of Political Arithmetick (McCormick, 2009) doi:10.1093/petty. \
              If that is the work, pass its DOI."
         );
-        assert_eq!(choose(citation, &Value::Null, &[]), TextMatch::Missing);
+        assert_eq!(decide(citation, None, []), TextMatch::Missing);
     }
 
     #[test]
