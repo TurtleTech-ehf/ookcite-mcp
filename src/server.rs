@@ -2420,10 +2420,9 @@ impl Server {
 
     async fn plaintext_citation_units(&self, text: &str) -> Vec<String> {
         match self.segments(text).await {
-            Ok(fragments) if !fragments.is_empty() => fragments
-                .into_iter()
-                .map(|item| item.source.trim().to_owned())
-                .collect(),
+            Ok(fragments) if !fragments.is_empty() => {
+                crate::plaintext::citation_units_from_fragments(&fragments)
+            }
             _ => split_plaintext_citations(text),
         }
     }
