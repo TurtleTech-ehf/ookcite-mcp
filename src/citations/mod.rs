@@ -250,7 +250,7 @@ impl Call {
 
     fn frame(&self, bytes: &[u8]) -> Result<message::Reader<serialize::OwnedSegments>> {
         ensure!(
-            (16..=MAX_REPLY).contains(&bytes.len()) && bytes.len() % 8 == 0,
+            (16..=MAX_REPLY).contains(&bytes.len()) && bytes.len().is_multiple_of(8),
             "invalid citation response size"
         );
         let segments = u32::from_le_bytes(bytes[..4].try_into()?);
