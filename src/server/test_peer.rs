@@ -47,7 +47,7 @@ fn query(q: wire::query::Reader<'_>) -> Value {
     let mut v = json!({
         "intent":format!("{:?}",q.get_intent().unwrap()),
         "text":string(q.get_text()),"live":q.get_live(),
-        "venue":string(q.get_venue()),"year":q.get_year(),
+        "title":string(q.get_title()),"venue":string(q.get_venue()),"year":q.get_year(),
         "authors":q.get_authors().unwrap().iter().map(string).collect::<Vec<_>>(),
         "orcid":string(q.get_orcid())
     });

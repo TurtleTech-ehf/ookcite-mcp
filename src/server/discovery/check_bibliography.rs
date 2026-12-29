@@ -1437,8 +1437,9 @@ mod tests {
             .mount(mock)
             .await;
 
-        Mock::given(peer::is(Action::Ranking))
-            .respond_with(peer::reply(json!([])))
+        Mock::given(peer::is(Action::Words))
+            .and(peer::has("entirely unknown manuscript"))
+            .respond_with(peer::reply(json!({})))
             .mount(mock)
             .await;
     }
@@ -2074,8 +2075,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"responseCode": 1})))
             .mount(&mock)
             .await;
+        Mock::given(peer::is(Action::Doi))
+            .and(peer::has(doi))
+            .respond_with(peer::reply(serde_json::Value::Null))
+            .expect(1)
+            .mount(&mock)
+            .await;
         for (verb, route) in [
-            ("POST", "/api/v1/lookup/doi".to_string()),
             ("GET", format!("/works/{}", enc(doi))),
             ("GET", format!("/dois/{}", enc(doi))),
         ] {
@@ -2682,10 +2688,21 @@ mod tests {
             .await;
 
         assert!(text.contains("[n] OK doi:10.5555/found.2018"), "{text}");
-        let ookcite_calls = mock
-            .received_requests()
-            .await
-            .unwrap()
+        let requests = mock.received_requests().await.unwrap();
+        let title = requests
+            .iter()
+            .filter_map(peer::decode)
+            .find(|r| r.action == Action::Words)
+            .unwrap();
+        let q = &title.data["inputs"][0];
+        assert_eq!(
+            q["title"],
+            "Fast crystallisation of sheared colloidal suspensions"
+        );
+        assert_eq!(q["authors"], json!(["Smith"]));
+        assert_eq!(q["year"], 2018);
+        assert_eq!(q["live"], false);
+        let ookcite_calls = requests
             .iter()
             .filter(|request| request.url.path() == "/api/citations")
             .count();
@@ -3106,12 +3123,9 @@ mod tests {
             (
                 upgraded,
                 json!({
-                    "doi": published,
-                    "entry_type": "Article",
-                    "title": "Published journal version",
-                    "alternative_ids": [
-                        {"kind": "preprint", "value": format!("doi:{upgraded}")}
-                    ]
+                    "doi": upgraded,
+                    "entry_type": "preprint",
+                    "title": "Submitted preprint"
                 }),
             ),
             (
