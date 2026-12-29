@@ -177,11 +177,8 @@ pub(crate) struct DoiLookup {
     pub from_cache: bool,
     /// Where the record came from.
     ///
-    /// `Corpus` is a hit on `/api/v1/lookup/doi`. `NotInCorpus` is a 404 on
-    /// that lookup paired with a publisher record: the DOI is registered
-    /// and the registrar answered, but OokCite's corpus did not. The verify
-    /// head used to print INVALID for that case; the answer is NOT-IN-CORPUS
-    /// because the paper exists and the fields below are the publisher's.
+    /// `Corpus` requires a verified edition bound to the requested DOI.
+    /// `NotInCorpus` pairs an explicit miss with a publisher record.
     pub source: DoiSource,
     /// The raw OokCite corpus response for this DOI, before provider fields
     /// were merged in. `None` when the corpus had no entry (NotInCorpus).

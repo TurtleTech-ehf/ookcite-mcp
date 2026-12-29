@@ -1,8 +1,7 @@
 //! Single source of truth for every HTTP endpoint the MCP server calls.
 //!
-//! The `tests/api_contract.rs` test validates this list against ttech-cite's
-//! OpenAPI spec (encrypted at `contract/openapi.json.age`). Drift between
-//! this list and the upstream API causes the test to fail at build time.
+//! Account routes are checked against the encrypted OpenAPI contract.
+//! The citation route has a separate public binary contract.
 //!
 //! Tools must construct URLs via [`Endpoint::url`] / [`Endpoint::method`],
 //! never via string literals.
@@ -51,25 +50,11 @@ impl Endpoint {
     }
 }
 
-// --- Lookup & validation ---
+/// The public contract in `contract/citation.bin` covers this route.
 pub const CITATIONS: Endpoint = Endpoint::new("POST", "/api/citations");
-pub const LOOKUP_DOI: Endpoint = Endpoint::new("POST", "/api/v1/lookup/doi");
-pub const LOOKUP_ISBN: Endpoint = Endpoint::new("POST", "/api/v1/lookup/isbn");
-pub const REVERSE: Endpoint = Endpoint::new("POST", "/api/v1/reverse");
-pub const RESOLVE: Endpoint = Endpoint::new("POST", "/api/v1/resolve");
-pub const PARSE_CITATIONS: Endpoint = Endpoint::new("POST", "/api/v1/parse-citations");
-pub const RESOLVE_DEBUG: Endpoint = Endpoint::new("POST", "/api/v1/resolve/debug");
 pub const HEALTH: Endpoint = Endpoint::new("GET", "/api/health");
 pub const ME: Endpoint = Endpoint::new("GET", "/api/v1/me");
 pub const ME_USAGE: Endpoint = Endpoint::new("GET", "/api/v1/me/usage");
-pub const RESOLVE_BATCH: Endpoint = Endpoint::new("POST", "/api/v1/resolve/batch");
-pub const SEARCH_ENHANCED: Endpoint = Endpoint::new("GET", "/api/v1/search/enhanced");
-
-// --- Formatting ---
-pub const FORMAT: Endpoint = Endpoint::new("POST", "/api/v1/format");
-pub const FORMAT_GROUP_CITE: Endpoint = Endpoint::new("POST", "/api/v1/format/group-cite");
-pub const STYLES_SEARCH: Endpoint = Endpoint::new("GET", "/api/v1/styles/search");
-pub const STYLES_LIST: Endpoint = Endpoint::new("GET", "/api/v1/styles");
 
 // --- Collections ---
 pub const COLLECTIONS_LIST: Endpoint = Endpoint::new("GET", "/api/v1/collections");
@@ -102,10 +87,7 @@ pub const COLLECTIONS_BATCH_MOVE: Endpoint =
 pub const SHARED_GET: Endpoint = Endpoint::new("GET", "/api/v1/shared/{token}");
 
 // --- Utilities ---
-pub const CITATION_KEYS: Endpoint = Endpoint::new("POST", "/api/v1/citation-keys");
 pub const JOURNAL_EXPAND: Endpoint = Endpoint::new("POST", "/api/v1/journal/expand");
-pub const BIBLIOGRAPHY_NORMALIZE: Endpoint =
-    Endpoint::new("POST", "/api/v1/bibliography/normalize");
 
 // --- ORCID ---
 pub const ORCID_SEARCH: Endpoint = Endpoint::new("GET", "/api/v1/orcid/search");
@@ -164,7 +146,6 @@ pub const WORKSPACE_COLLECTION_EXPORT_BIB: Endpoint = Endpoint::new(
 
 /// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
 pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
-    CITATIONS,
     RIDLEY_INBOX,
     RIDLEY_LIBRARIES,
     LIBRARY_FLAGS,
@@ -187,21 +168,9 @@ pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
 
 /// Endpoints checked against `contract/openapi.json.age`.
 pub const ALL: &[Endpoint] = &[
-    LOOKUP_DOI,
-    LOOKUP_ISBN,
-    REVERSE,
-    RESOLVE,
-    PARSE_CITATIONS,
-    RESOLVE_DEBUG,
     HEALTH,
     ME,
     ME_USAGE,
-    RESOLVE_BATCH,
-    SEARCH_ENHANCED,
-    FORMAT,
-    FORMAT_GROUP_CITE,
-    STYLES_SEARCH,
-    STYLES_LIST,
     COLLECTIONS_LIST,
     COLLECTIONS_CREATE,
     COLLECTION_GET,
@@ -222,9 +191,7 @@ pub const ALL: &[Endpoint] = &[
     COLLECTIONS_MERGE,
     COLLECTIONS_BATCH_MOVE,
     SHARED_GET,
-    CITATION_KEYS,
     JOURNAL_EXPAND,
-    BIBLIOGRAPHY_NORMALIZE,
     ORCID_SEARCH,
     ORCID_PROFILE,
     INGEST_ORCID,
@@ -295,6 +262,9 @@ mod tests {
     #[test]
     fn all_endpoints_have_unique_method_path_pairs() {
         let mut seen = std::collections::HashSet::new();
+        assert_eq!(CITATIONS.method, "POST");
+        assert_eq!(CITATIONS.render(&[]), "/api/citations");
+        assert!(seen.insert((CITATIONS.method, CITATIONS.path)));
         for ep in ALL {
             assert!(
                 seen.insert((ep.method, ep.path)),
