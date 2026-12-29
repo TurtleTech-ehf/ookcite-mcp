@@ -6,24 +6,16 @@ use std::time::Duration;
 
 use rustix::process::{kill_process, Pid, Signal};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::MockServer;
+
+#[path = "support/style.rs"]
+mod style;
 
 #[tokio::test]
 async fn a_stop_signal_lets_the_call_under_way_finish() {
     for signal in [Signal::TERM, Signal::INT] {
         let api = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v1/styles"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_secs(2))
-                    .set_body_json(serde_json::json!([
-                        {"id": "ieee", "title": "IEEE", "category": "Numeric"}
-                    ])),
-            )
-            .mount(&api)
-            .await;
+        style::mount(&api, "", Duration::from_secs(2), 1).await;
 
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ookcite-mcp"));
         for (name, _) in std::env::vars_os() {

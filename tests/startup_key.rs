@@ -7,6 +7,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "support/style.rs"]
+mod style;
+
 /// The server without any setting of the machine that runs the test.
 fn server() -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ookcite-mcp"));
@@ -34,13 +37,7 @@ async fn answers(known: bool, calls: i64) -> Vec<String> {
         .expect(1)
         .mount(&api)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/styles/search"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"id": "ieee", "title": "IEEE", "category": "Numeric"}
-        ])))
-        .mount(&api)
-        .await;
+    style::mount(&api, "ieee", Duration::ZERO, calls.try_into().unwrap()).await;
 
     let mut running = server()
         .env("OOKCITE_API", api.uri())
