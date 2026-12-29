@@ -1894,11 +1894,17 @@ impl Server {
             return error;
         }
         // Validate the choice before any collection can be created.
-        let metadata = match self
-            .metadata_for_query(args.query.trim(), args.use_live_queries)
-            .await
-        {
-            Ok(record) => record,
+        let query = args.query.trim();
+        let metadata = match self.match_text(query, args.use_live_queries).await {
+            Ok(TextMatch::Named(record)) => record,
+            Ok(TextMatch::Closest(record)) => {
+                return format!(
+                "Ambiguous match for '{}'. Closest record: {}. Check the edition and pass its DOI.",
+                excerpt(query),
+                named_record::describe(&record)
+            )
+            }
+            Ok(TextMatch::Missing) => return format!("Could not resolve: {query}"),
             Err(error) => return error,
         };
         let col_id = match self.resolve_or_create_collection(&args.collection).await {

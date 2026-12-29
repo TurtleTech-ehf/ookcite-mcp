@@ -3005,6 +3005,7 @@ async fn plaintext_import_returns_bib_without_api_key() {
         .await;
     Mock::given(peer::is(Action::Words))
         .respond_with(peer::reply(serde_json::json!({
+            "verification": {"status":"verified"},
             "paper": {
                 "title": "Stimulated Optical Radiation in Ruby",
                 "doi": "10.1038/187493a0",
@@ -3026,6 +3027,7 @@ async fn plaintext_import_returns_bib_without_api_key() {
                 }
             }
         ])))
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(method("POST"))
@@ -4195,6 +4197,7 @@ async fn batch_add_to_collection_retries_a_transient_resolve() {
     Mock::given(peer::is(Action::Words))
         .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
+            "verification": {"status":"verified"},
             "paper": {
                 "title": "Shifting Balance in Evolution",
                 "doi": "10.1093/genetics/16.2.97"
@@ -4204,6 +4207,7 @@ async fn batch_add_to_collection_retries_a_transient_resolve() {
         .await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(method("POST"))
@@ -5946,6 +5950,7 @@ async fn test_resolve_query_to_metadata_prefers_resolve_paper() {
     Mock::given(peer::is(Action::Words))
         .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
+            "verification": {"status":"verified"},
             "paper": {
                 "title": "Shifting Balance in Evolution",
                 "doi": "10.1093/genetics/16.2.97"
@@ -5955,6 +5960,7 @@ async fn test_resolve_query_to_metadata_prefers_resolve_paper() {
         .await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
+        .expect(0)
         .mount(&mock)
         .await;
 
@@ -5979,7 +5985,7 @@ async fn test_resolve_query_to_metadata_accepts_verified_candidate_list() {
         .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
-            "verification": { "status": "verified", "confidence": 0.97 },
+            "verification": { "status": "verified", "confidence": 0.97, "selected_index": 0 },
             "candidates": [
                 {
                     "metadata": {
@@ -5993,11 +5999,7 @@ async fn test_resolve_query_to_metadata_accepts_verified_candidate_list() {
         .await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
-        // The ranker is consulted on every free-text resolve now, so the
-        // resolver's answer can be checked against a ranked candidate
-        // set instead of being taken on its own word. An empty ranking
-        // cannot overrule it, so the outcome below is unchanged.
-        .expect(1)
+        .expect(0)
         .mount(&mock)
         .await;
 
@@ -6025,7 +6027,7 @@ async fn test_add_to_collection_accepts_verified_candidate_list() {
         .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
             "match_type": "candidate_list",
-            "verification": { "status": "verified", "confidence": 0.97 },
+            "verification": { "status": "verified", "confidence": 0.97, "selected_index": 0 },
             "candidates": [
                 {
                     "metadata": {
@@ -6134,6 +6136,7 @@ async fn test_batch_add_to_collection_prefers_resolve_for_free_text() {
     Mock::given(peer::is(Action::Words))
         .respond_with(peer::reply(serde_json::json!({
             "query_type": "text",
+            "verification": {"status":"verified"},
             "paper": {
                 "title": "Shifting Balance in Evolution",
                 "doi": "10.1093/genetics/16.2.97"
@@ -6143,11 +6146,7 @@ async fn test_batch_add_to_collection_prefers_resolve_for_free_text() {
         .await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
-        // The ranker is consulted on every free-text resolve now, so the
-        // resolver's answer can be checked against a ranked candidate
-        // set instead of being taken on its own word. An empty ranking
-        // cannot overrule it, so the outcome below is unchanged.
-        .expect(1)
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(method("POST"))
@@ -8103,7 +8102,7 @@ async fn resolve_query_reports_a_rate_limit_instead_of_a_miss() {
         .await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(Vec::<serde_json::Value>::new()))
-        .expect(1)
+        .expect(0)
         .mount(&mock)
         .await;
 

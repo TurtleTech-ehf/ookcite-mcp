@@ -321,7 +321,12 @@ fn row_data(mut p: wire::reply::Builder<'_>, input: &Input, data: &Value) {
     for (i, answer) in replies.iter().enumerate() {
         let mut r = rows.reborrow().get(i as u32);
         r.set_position(answer["index"].as_u64().unwrap_or(i as u64) as u32);
-        let selected = answer.get("paper").filter(|p| p.is_object());
+        let selected = answer.get("paper").filter(|p| p.is_object()).or_else(|| {
+            let index = answer["verification"]["selected_index"].as_u64()?;
+            let item = &answer["candidates"][index as usize]["metadata"];
+            assert!(item.is_object(), "selected metadata");
+            Some(item)
+        });
         let mut candidates: Vec<_> = answer["candidates"]
             .as_array()
             .into_iter()
