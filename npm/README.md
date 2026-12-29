@@ -398,7 +398,9 @@ Stop it with `SIGTERM` or Ctrl-C. It then takes no new connection and gives the 
 
 ### Lookup & Validation
 
-Use `reverse_lookup` to find candidates. A raw score orders the matches. Only
+Use `reverse_lookup` to find candidates. A source label tells you which
+index or provider returned the candidate. The same edition can appear
+through different sources. A raw score orders the matches. Only
 a verified selection identifies a record. Pass `use_live_queries: true` to
 allow the search service to consult live providers. A weak match or an empty
 list on its own never enables a live search. Registration and publisher

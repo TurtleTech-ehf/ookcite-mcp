@@ -32,11 +32,30 @@ impl Answer {
 pub struct Hit {
     pub key: String,
     pub revision: u64,
+    pub origin: wire::Origin,
     pub evidence: u32,
     pub contradictions: u32,
     pub score: f64,
     pub calibrated: Option<f64>,
     pub metadata: Arc<Value>,
+}
+
+impl Hit {
+    pub fn origin_name(&self) -> Option<&'static str> {
+        use wire::Origin;
+        Some(match self.origin {
+            Origin::Unknown => return None,
+            Origin::Crossref => "Crossref",
+            Origin::DataCite => "DataCite",
+            Origin::OpenAlex => "OpenAlex",
+            Origin::Orcid => "ORCID",
+            Origin::Catalog => "catalog",
+            Origin::Lexical => "lexical index",
+            Origin::Vector => "vector index",
+            Origin::Repository => "repository",
+            Origin::Journal => "citation journal",
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +165,7 @@ pub(super) fn answer(call: &Call, p: wire::reply::Reader<'_>) -> Result<Answer> 
             }
             candidates.push(Hit {
                 key: id.to_owned(),
+                origin: hit.get_origin()?,
                 revision: *revision,
                 metadata: metadata.clone(),
                 evidence,

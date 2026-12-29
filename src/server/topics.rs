@@ -107,10 +107,13 @@ fn render(page: &Answer, args: &EnhancedSearchArgs) -> String {
             .map(|v| format!(" ({v})"))
             .unwrap_or_default();
         lines.push(format!(
-            "{}. [score:{:.2}] {title}{year} | {} | {journal} | doi:{doi}",
+            "{}. [score:{:.2}] {title}{year} | {} | {journal} | doi:{doi}{}",
             args.offset as usize + i + 1,
             hit.score,
-            one_line(&format_author_list(m))
+            one_line(&format_author_list(m)),
+            hit.origin_name()
+                .map(|name| format!(" | via {name}"))
+                .unwrap_or_default()
         ));
         for note in exchange::notices(m).into_iter().flatten() {
             lines.push(format!("Notice: {}", note.line()));
