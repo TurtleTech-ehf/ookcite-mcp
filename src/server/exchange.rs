@@ -57,7 +57,12 @@ impl Use<'_> {
                 return format!("{label} failed: {detail}");
             }
         }
-        format!("{why}{scope}: {detail}{hint}{advice}")
+        let mut message = format!("{why}{scope}: {detail}{hint}{advice}");
+        if status == 401 && matches!(self, Self::Lookup(_)) {
+            message.push(' ');
+            message.push_str(inbound_auth::auth_required_text());
+        }
+        message
     }
 }
 
