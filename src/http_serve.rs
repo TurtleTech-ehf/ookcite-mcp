@@ -364,6 +364,10 @@ async fn run(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/style.rs"]
+mod style;
+
+#[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
 
@@ -429,16 +433,7 @@ mod tests {
     /// `delay` is how long the API takes for its list of styles.
     async fn call_under_way(delay: Duration, grace: Duration) -> UnderWay {
         let api = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_delay(delay)
-                    .set_body_json(serde_json::json!([
-                        {"id": "ieee", "title": "IEEE", "category": "Numeric"}
-                    ])),
-            )
-            .mount(&api)
-            .await;
+        super::style::mount(&api, "", delay, 1).await;
         let cut = CancellationToken::new();
         let app = App::with_server(
             Server::new_with_base(api.uri()),
