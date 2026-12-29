@@ -3004,6 +3004,7 @@ async fn plaintext_import_returns_bib_without_api_key() {
         .mount(&mock)
         .await;
     Mock::given(peer::is(Action::Words))
+        .and(peer::has("Maiman 1960 ruby"))
         .respond_with(peer::reply(serde_json::json!({
             "verification": {"status":"verified"},
             "paper": {
