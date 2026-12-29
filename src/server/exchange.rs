@@ -355,6 +355,9 @@ pub(super) fn ranked(text: &str, answer: &Answer, row: &Resolution, debug: bool)
             one_line(venue),
             one_line(doi)
         );
+        if let Some(source) = hit.origin_name() {
+            line.push_str(&format!(" | via {source}"));
+        }
         if let Some(v) = hit.calibrated {
             line.push_str(&format!(" [calibrated:{v:.3}]"));
         }
