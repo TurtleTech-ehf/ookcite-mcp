@@ -255,6 +255,11 @@ fn fragments(p: wire::reply::Builder<'_>, data: &Value) {
                 .unwrap_or_else(|| field(m, "cleaned_text")),
         );
         row.set_family(field(m, "style_family"));
+        if let Some(text) = m["cleaned_text"].as_str() {
+            let mut query = row.reborrow().init_query();
+            query.set_intent(Intent::Citation);
+            query.set_text(text);
+        }
         if let Some(hints) = m.get("hints") {
             edition(
                 row.init_record().init_edition(),
