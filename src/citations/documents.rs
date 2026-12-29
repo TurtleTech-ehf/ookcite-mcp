@@ -30,6 +30,8 @@ pub struct Style {
 #[derive(Debug)]
 pub struct Fragment {
     pub source: String,
+    /// Full citation wording, distinct from a title or identifier alone.
+    pub cleaned_text: Option<String>,
     pub family: String,
     pub record: Option<Value>,
 }
@@ -247,8 +249,21 @@ impl Call {
                 } else {
                     None
                 };
+                let cleaned_text = if row.has_query() {
+                    let query = row.get_query()?;
+                    if query.get_intent()? == wire::Intent::Citation {
+                        let text = query.get_text()?.to_str()?.trim();
+                        ensure!(text.chars().count() <= 8000, "oversized citation");
+                        (!text.is_empty()).then(|| text.to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 Ok(Fragment {
                     source: source.to_owned(),
+                    cleaned_text,
                     family: row.get_family()?.to_str()?.to_owned(),
                     record,
                 })

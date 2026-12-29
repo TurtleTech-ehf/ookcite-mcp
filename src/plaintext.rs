@@ -176,23 +176,20 @@ pub fn split_plaintext_citations(text: &str) -> Vec<String> {
     units
 }
 
-pub fn citation_units_from_parse_payload(payload: &serde_json::Value) -> Vec<String> {
-    payload
-        .get("citations")
-        .and_then(|value| value.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    c.get("cleaned_text")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| c.get("source_text").and_then(|v| v.as_str()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .collect()
+pub fn citation_units_from_fragments(
+    fragments: &[ookcite_mcp::citations::Fragment],
+) -> Vec<String> {
+    fragments
+        .iter()
+        .map(|row| {
+            row.cleaned_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| row.source.trim())
+                .to_owned()
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 pub fn render_bibtex_entries(
@@ -418,14 +415,18 @@ mod tests {
 
     #[test]
     fn parse_payload_prefers_cleaned_text() {
-        let payload = serde_json::json!({
-            "citations": [
-                {"cleaned_text": "Maiman 1960", "source_text": "1. Maiman 1960"},
-                {"source_text": "Einstein 1905"}
-            ]
-        });
+        let fragment = |source: &str, clean: Option<&str>| ookcite_mcp::citations::Fragment {
+            source: source.into(),
+            cleaned_text: clean.map(str::to_owned),
+            family: "generic".into(),
+            record: None,
+        };
+        let payload = [
+            fragment("1. Maiman 1960", Some("Maiman 1960")),
+            fragment("Einstein 1905", None),
+        ];
         assert_eq!(
-            citation_units_from_parse_payload(&payload),
+            citation_units_from_fragments(&payload),
             vec!["Maiman 1960".to_string(), "Einstein 1905".to_string()]
         );
     }
