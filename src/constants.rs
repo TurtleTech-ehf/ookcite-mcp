@@ -53,9 +53,8 @@ pub const AUDIT_BIB_MAX_FIELD_BYTES: usize = 8_192;
 /// envelope. A larger body is refused with HTTP 413.
 pub const HTTP_BODY_LIMIT: usize = 2_097_152;
 
-/// Inputs the synchronous `/api/v1/resolve/batch` path accepts. The async mode
-/// takes 1000 but answers with a job id, and no tool here polls jobs.
-pub const SYNC_BATCH_RESOLVE_LIMIT: usize = 50;
+/// Only the synchronous citation operation returns decisions in this call.
+pub const SYNC_BATCH_RESOLVE_LIMIT: usize = ookcite_mcp::citations::MAX_BATCH;
 
 /// When set to `1`/`true`/`yes`, MCP stdio startup runs blocking auth + npm
 /// update probes on stderr before accepting connections. Default is off so

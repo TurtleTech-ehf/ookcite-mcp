@@ -57,7 +57,7 @@ pub const FIELDS: &[&str] = &[
 ///
 /// * `summary` is the prose the tool would otherwise have returned (still
 ///   shown in `content[0].text` so a human reader sees the same thing).
-/// * `stored_before_merge` is the raw `/api/v1/lookup/doi` body, or `None`
+/// * `stored_before_merge` is the verified edition from the corpus, or `None`
 ///   when the DOI was answered by the publisher fall-through.
 /// * `provider_record` is `{"crossref": .., "datacite": .., "zenodo": ..}`
 ///   as [`crate::server::Server::provider_record`] returned it.
