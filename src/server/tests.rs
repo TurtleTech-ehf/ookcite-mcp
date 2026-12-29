@@ -336,8 +336,9 @@ async fn verify_references_keeps_mixed_member_lines_in_input_order() {
 }
 
 #[tokio::test]
-async fn lookup_doi_cache_avoids_second_api_post() {
+async fn lookup_doi_cache_revalidates_coverage_without_resolving_again() {
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     Mock::given(peer::is(Action::Doi))
         .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
@@ -367,7 +368,7 @@ async fn lookup_doi_cache_avoids_second_api_post() {
         .await;
     assert!(a.contains("VALID") && a.contains("Ruby"), "first: {a}");
     assert!(b.contains("VALID") && b.contains("Ruby"), "second: {b}");
-    // second must not trigger another POST — enforced by mock expect(1)
+    // A repeat checks coverage once and never resolves the DOI again.
 }
 
 #[tokio::test]
@@ -663,6 +664,7 @@ async fn a_shared_http_call_without_headers_does_not_use_the_process_key() {
 #[tokio::test]
 async fn an_http_request_is_not_served_from_another_requests_lookup() {
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     Mock::given(peer::is(Action::Doi))
         .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
@@ -701,7 +703,7 @@ async fn an_http_request_is_not_served_from_another_requests_lookup() {
         first_repeat.contains("VALID"),
         "first_repeat: {first_repeat}"
     );
-    // Two POSTs total (one per distinct credential, enforced by mock
+    // Two DOI resolutions total (one per distinct credential, enforced by mock
     // expect(2)): tenant_two misses tenant_one's slot, while tenant_one's
     // repeat hits its own credential-scoped cache slot.
     assert_eq!(
@@ -1136,6 +1138,7 @@ async fn verify_references_reads_ookcite_before_the_publisher_for_a_member() {
 #[tokio::test]
 async fn a_corpus_hit_keeps_the_ookcite_title_in_the_summary_and_the_claim() {
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     let doi = "10.5555/corpus.first.1";
     let corpus_title = "Curated OokCite Manuscript Title Alpha Beta";
     let crossref_title = "Completely Different Crossref Paper Gamma Delta";
@@ -2334,6 +2337,7 @@ async fn validate_doi_cache_hit_keeps_provider_and_corpus_provenance_tags() {
     // field provenance ("ookcite_corpus+crossref", "crossref")
     // and author ORCIDs are the same across the two calls.
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     let doi = "10.5555/cache.provenance.1";
     Mock::given(peer::is(Action::Doi))
         .and(peer::has(doi))
@@ -2414,6 +2418,7 @@ async fn validate_doi_cache_hit_keeps_provider_and_corpus_provenance_tags() {
 #[tokio::test]
 async fn validate_doi_names_a_retraction_live_and_from_the_cache() {
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     let doi = "10.5555/article.retracted";
     mount_registered(&mock, doi).await;
     mount_doi_lookup(&mock, doi, "A result that did not hold", 2014).await;
@@ -2458,6 +2463,7 @@ async fn validate_doi_names_a_retraction_live_and_from_the_cache() {
 #[tokio::test]
 async fn validate_doi_reports_live_then_cached_metadata_age() {
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     Mock::given(peer::is(Action::Doi))
         .respond_with(peer::reply(serde_json::json!({
             "doi": "10.1038/187493a0",
@@ -4580,14 +4586,9 @@ async fn test_resolve_or_create_collection_surfaces_limit_guidance() {
 #[tokio::test]
 async fn test_verify_references_parallel() {
     let mock = MockServer::start().await;
-    Mock::given(peer::is(Action::Doi))
-        .respond_with(peer::reply(serde_json::json!({
-            "doi": "10.1038/187493a0",
-            "title": "Test Paper"
-        })))
-        .expect(3)
-        .mount(&mock)
-        .await;
+    for doi in ["10.1038/1", "10.1038/2", "10.1038/3"] {
+        mount_doi_lookup(&mock, doi, "Test Paper", 2024).await;
+    }
 
     let s = test_server(&mock.uri());
     let result = s
@@ -4650,6 +4651,14 @@ async fn mount_registered(mock: &MockServer, doi: &str) {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "responseCode": 1
         })))
+        .expect(1)
+        .mount(mock)
+        .await;
+}
+
+async fn mount_current(mock: &MockServer) {
+    Mock::given(peer::is(Action::Status))
+        .respond_with(peer::reply(serde_json::json!({})))
         .expect(1)
         .mount(mock)
         .await;
@@ -4917,16 +4926,18 @@ async fn audit_bibliography_reports_retracted_broken_and_clean_entries() {
 }
 
 #[tokio::test]
-async fn audit_bibliography_does_not_call_a_lookup_clean_without_a_publisher_record() {
+async fn audit_bibliography_keeps_stale_notices_unchecked_without_a_publisher_record() {
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
-    mount_doi_lookup(
-        &mock,
-        "10.1038/187493a0",
-        "Stimulated Optical Radiation in Ruby",
-        1960,
-    )
-    .await;
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has("10.1038/187493a0"))
+        .respond_with(peer::reply(serde_json::json!({
+             "doi":"10.1038/187493a0", "title":"Stimulated Optical Radiation in Ruby",
+             "date":{"year":1960}, "stale":true
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
     let result = test_server(&mock.uri())
         .audit_bibliography(Parameters(AuditBibliographyArgs {
             content: "@article{clean, title={Stimulated Optical Radiation in Ruby}, year={1960}, doi={10.1038/187493a0}}\n@article{again, doi={10.1038/187493a0}}".into(),
@@ -6799,18 +6810,13 @@ async fn format_citation_renders_bibtex_from_the_record_without_calling_the_form
 }
 
 #[tokio::test]
-async fn format_citation_bibtex_always_writes_the_requested_doi_even_if_the_record_omits_it() {
+async fn format_citation_bibtex_writes_the_verified_doi() {
     let mock = MockServer::start().await;
     let doi = "10.5555/bibtex.doi.seed.1";
-    // The OokCite body returns a record with every field except
-    // `doi`, which the registrar sometimes omits when the stored
-    // row was imported from a .bib without one. The renderer used
-    // to emit `@article` without `doi = {...}`, so an agent could
-    // not round-trip the entry back to a DOI.
     Mock::given(peer::is(Action::Doi))
         .and(peer::has(doi))
         .respond_with(peer::reply(serde_json::json!({
-            "title": "A record that does not store the DOI itself",
+            "doi": doi, "title":"A record with a verified DOI",
             "authors": [{"family": "Example", "given": "A."}],
             "date": {"year": 2026}
         })))
@@ -6837,6 +6843,39 @@ async fn format_citation_bibtex_always_writes_the_requested_doi_even_if_the_reco
         text.contains(&format!("doi = {{{doi}")),
         "requested DOI was dropped from the BibTeX entry: {text}"
     );
+}
+
+#[tokio::test]
+async fn format_citation_bibtex_rejects_unbound_editions() {
+    let mock = MockServer::start().await;
+    let doi = "10.5555/bibtex.doi.seed.1";
+    Mock::given(peer::is(Action::Doi))
+        .and(peer::has(doi))
+        .respond_with(peer::reply(serde_json::json!({
+            "title": "A record that does not store the DOI itself",
+            "authors": [{"family": "Example", "given": "A."}],
+            "date": {"year": 2026}
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(peer::is(Action::Compose))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let text = test_server(&mock.uri())
+        .format_citation(Parameters(FormatArgs {
+            doi: doi.into(),
+            style: "apa".into(),
+            locale: "en-US".into(),
+            format: "bibtex".into(),
+        }))
+        .await;
+
+    assert!(text.contains("mismatched DOI in verified result"), "{text}");
+    assert!(!text.contains("@article{"), "{text}");
 }
 
 #[tokio::test]
@@ -9987,6 +10026,7 @@ fn the_strict_server_mirror_rejects_what_the_server_rejects() {
 async fn format_citation_sends_a_type_the_server_accepts() {
     let _key = EnvGuard::unset("OOKCITE_API_KEY");
     let mock = MockServer::start().await;
+    mount_current(&mock).await;
     let doi = "10.5555/wire.format.1";
     mount_typed_lookup(&mock, doi, "book-chapter").await;
     Mock::given(peer::is(Action::Compose))
@@ -10137,10 +10177,14 @@ async fn batch_add_sends_a_type_the_server_accepts() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/v1/collections/col-1/entries/batch"))
-        .respond_with(strict_server(serde_json::json!({
-            "added": 1,
-            "duplicates_skipped": 0
-        })))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            server_format_check(&body).expect("collection entry contract");
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "added": 1, "duplicates_skipped": 0
+            }))
+        })
+        .expect(1)
         .mount(&mock)
         .await;
 
