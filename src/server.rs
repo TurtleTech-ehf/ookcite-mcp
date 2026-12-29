@@ -2343,7 +2343,11 @@ impl Server {
                 .await
                 .map(|hit| hit.map_or(TextMatch::Missing, TextMatch::Named));
         }
-        let q = exchange::query(query, use_live_queries);
+        self.match_claim(query, exchange::query(query, use_live_queries))
+            .await
+    }
+
+    async fn match_claim(&self, query: &str, q: Query<'_>) -> Result<TextMatch, String> {
         let answer = self
             .answer(Call::resolve(&[q]), Use::Lookup("citation"))
             .await?;
