@@ -11,7 +11,6 @@ pub fn api_base_url() -> String {
         .unwrap_or_else(|| API.to_string())
 }
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const MIN_CONFIDENT_REVERSE_LOOKUP_SCORE: f64 = 25.0;
 
 /// Concurrent fan-out for read-only multi-lookup batches (verify_references, batch_format, …).
 /// Override with OOKCITE_MCP_READ_CONCURRENCY (1–64).

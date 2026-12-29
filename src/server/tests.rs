@@ -3526,11 +3526,11 @@ async fn test_reverse_lookup_no_matches() {
 }
 
 #[tokio::test]
-async fn reverse_lookup_still_searches_live_when_live_is_forced_and_local_is_empty() {
+async fn reverse_lookup_makes_one_request_when_live_is_forced() {
     let mock = MockServer::start().await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(serde_json::json!([])))
-        .expect(1)
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(peer::is(Action::Words))
@@ -3559,7 +3559,9 @@ async fn reverse_lookup_still_searches_live_when_live_is_forced_and_local_is_emp
         }))
         .await;
     assert!(result.contains("Attention Is All You Need"), "{result}");
-    assert!(result.contains("[confidence:80]"), "{result}");
+    assert!(result.contains("[score:80.00]"), "{result}");
+    assert!(result.contains("Candidates for review"), "{result}");
+    assert!(!result.contains("Verified selection"), "{result}");
 }
 
 #[tokio::test]
@@ -3598,7 +3600,7 @@ async fn reverse_lookup_rejects_an_unregistered_doi() {
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: true,
+            use_live_queries: false,
         }))
         .await;
     assert!(result.contains("UNREGISTERED 10.2307/4615733"), "{result}");
@@ -3606,7 +3608,7 @@ async fn reverse_lookup_rejects_an_unregistered_doi() {
 }
 
 #[tokio::test]
-async fn test_reverse_lookup_falls_back_to_live_when_local_empty() {
+async fn test_reverse_lookup_requires_consent_to_search_live_after_a_miss() {
     let mock = MockServer::start().await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(serde_json::json!([])))
@@ -3634,23 +3636,27 @@ async fn test_reverse_lookup_falls_back_to_live_when_local_empty() {
         .await;
 
     let s = test_server(&mock.uri());
-    let result = s
-        .reverse_lookup(Parameters(ReverseArgs {
+    let args = |use_live_queries| {
+        Parameters(ReverseArgs {
             text: "Goswami Ruhila High Throughput Reproducible Literate Phylogenetic Analysis PDGC 2022".into(),
             author: None,
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: false,
-        }))
-        .await;
+            use_live_queries,
+        })
+    };
+    let local = s.reverse_lookup(args(false)).await;
+    assert!(local.contains("No matches found"), "{local}");
+    assert!(!local.contains("Verified selection"), "{local}");
+    let result = s.reverse_lookup(args(true)).await;
 
     assert!(result.contains("High Throughput Reproducible Literate Phylogenetic Analysis"));
     assert!(result.contains("10.1109/pdgc56933.2022.10053210"));
 }
 
 #[tokio::test]
-async fn test_reverse_lookup_falls_back_to_live_when_local_match_is_weak() {
+async fn test_reverse_lookup_searches_live_only_by_request_after_a_weak_result() {
     let mock = MockServer::start().await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(serde_json::json!([
@@ -3687,44 +3693,32 @@ async fn test_reverse_lookup_falls_back_to_live_when_local_match_is_weak() {
         .await;
 
     let s = test_server(&mock.uri());
-    let result = s
-        .reverse_lookup(Parameters(ReverseArgs {
+    let args = |use_live_queries| {
+        Parameters(ReverseArgs {
             text: "Attention Is All You Need Vaswani 2017".into(),
             author: None,
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: false,
-        }))
-        .await;
+            use_live_queries,
+        })
+    };
+    let local = s.reverse_lookup(args(false)).await;
+    assert!(local.contains("10.1007/s00607-019-00728-1"), "{local}");
+    assert!(!local.contains("Verified selection"), "{local}");
+    let result = s.reverse_lookup(args(true)).await;
 
     assert!(result.contains("Attention Is All You Need"));
     assert!(result.contains("10.48550/arXiv.1706.03762"));
     assert!(!result.contains("Resource allocation based on redundancy models"));
-    // A live score of 88 clears MIN_CONFIDENT_REVERSE_LOOKUP_SCORE
-    // (25), so the default path must print the ranked list clean,
-    // without the LOW CONFIDENCE header the local score of 2 would
-    // have earned on its own.
-    assert!(
-        !result.contains("LOW CONFIDENCE"),
-        "confident live hit was still labelled below the threshold: {result}"
-    );
+    assert!(result.contains("[score:88.00]"), "{result}");
+    assert!(result.contains("Candidates for review"), "{result}");
+    assert!(!result.contains("Verified selection"), "{result}");
 }
 
 #[tokio::test]
-async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident() {
-    // Boundary test for the live-vs-threshold comparison: a live
-    // score equal to MIN_CONFIDENT_REVERSE_LOOKUP_SCORE must be
-    // treated as confident (the comparison is `>=`, not `>`), and
-    // a live score one below the threshold must earn the LOW
-    // CONFIDENCE header. Kills mutants that flip `>=` to `<`, `<`
-    // or `>` or that replace the match guard with `true`/`false`.
-    let threshold = crate::constants::MIN_CONFIDENT_REVERSE_LOOKUP_SCORE;
-    for (score, confident) in [
-        (threshold, true),
-        (threshold - 0.1, false),
-        (threshold + 1.0, true),
-    ] {
+async fn reverse_lookup_never_verifies_a_candidate_from_a_raw_score() {
+    for score in [24.9, 25.0, 26.0, 10000.0] {
         let mock = MockServer::start().await;
         Mock::given(peer::is(Action::Ranking))
             .respond_with(peer::reply(serde_json::json!([
@@ -3736,6 +3730,7 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
                     "score": 1.0
                 }
             ])))
+            .expect(0)
             .mount(&mock)
             .await;
         Mock::given(peer::is(Action::Words))
@@ -3752,6 +3747,7 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
                     }
                 ]
             })))
+            .expect(1)
             .mount(&mock)
             .await;
 
@@ -3763,26 +3759,19 @@ async fn reverse_lookup_live_score_right_at_the_threshold_is_already_confident()
                 journal: None,
                 year: None,
                 orcid: None,
-                use_live_queries: false,
+                use_live_queries: true,
             }))
             .await;
-        let has_header = result.contains("LOW CONFIDENCE");
-        if confident {
-            assert!(
-                !has_header,
-                "score {score} should have been treated as confident: {result}"
-            );
-        } else {
-            assert!(
-                has_header,
-                "score {score} should have earned the LOW CONFIDENCE header: {result}"
-            );
-        }
+        assert!(result.contains("Candidates for review"), "{result}");
+        assert!(result.contains("10.5555/live.boundary.hit"), "{result}");
+        assert!(result.contains(&format!("[score:{score:.2}]")), "{result}");
+        assert!(!result.contains("Verified selection"), "{result}");
+        assert!(!result.contains("confidence:"), "{result}");
     }
 }
 
 #[tokio::test]
-async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
+async fn test_reverse_lookup_shows_raw_scores_for_unverified_suggestions() {
     let mock = MockServer::start().await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(serde_json::json!([
@@ -3819,30 +3808,25 @@ async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
         .await;
 
     let s = test_server(&mock.uri());
-    let result = s
-        .reverse_lookup(Parameters(ReverseArgs {
+    let args = |use_live_queries| {
+        Parameters(ReverseArgs {
             text: "Attention Is All You Need Vaswani 2017".into(),
             author: None,
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: false,
-        }))
-        .await;
+            use_live_queries,
+        })
+    };
+    let local = s.reverse_lookup(args(false)).await;
+    assert!(local.contains("10.5555/weak.local.1"), "{local}");
+    assert!(!local.contains("Verified selection"), "{local}");
+    let result = s.reverse_lookup(args(true)).await;
 
-    assert!(
-        result.contains("LOW CONFIDENCE"),
-        "low-confidence header is missing: {result}"
-    );
-    assert!(
-        result.contains("threshold 25"),
-        "threshold must be named so the agent knows the bar: {result}"
-    );
-    assert!(
-        !result.contains("No confident matches found"),
-        "near misses must not be erased: {result}"
-    );
-    // The higher-scoring live candidate replaces the weak local hit.
+    assert!(result.contains("Candidates for review"), "{result}");
+    assert!(!result.contains("Verified selection"), "{result}");
+    assert!(!result.contains("[confidence:"), "{result}");
+    assert!(!result.contains("10.5555/weak.local.1"), "{result}");
     assert!(
         result.contains("All You Need Is LSD"),
         "better-scored candidate must be shown: {result}"
@@ -3852,13 +3836,13 @@ async fn test_reverse_lookup_keeps_low_confidence_candidates_with_scores() {
         "candidate DOI must be present: {result}"
     );
     assert!(
-        result.contains("[confidence:10]"),
+        result.contains("[score:10.00]"),
         "candidate rank-score must stay visible: {result}"
     );
 }
 
 #[tokio::test]
-async fn test_reverse_lookup_keeps_the_weak_local_hit_when_live_is_empty() {
+async fn test_reverse_lookup_keeps_the_weak_local_hit_without_issuing_live_requests() {
     let mock = MockServer::start().await;
     Mock::given(peer::is(Action::Ranking))
         .respond_with(peer::reply(serde_json::json!([
@@ -3881,7 +3865,7 @@ async fn test_reverse_lookup_keeps_the_weak_local_hit_when_live_is_empty() {
             "match_type": "candidate_list",
             "candidates": []
         })))
-        .expect(1)
+        .expect(0)
         .mount(&mock)
         .await;
 
@@ -3898,15 +3882,15 @@ async fn test_reverse_lookup_keeps_the_weak_local_hit_when_live_is_empty() {
         .await;
 
     assert!(
-        result.contains("LOW CONFIDENCE"),
-        "low-confidence header is missing: {result}"
+        result.contains("Candidates for review"),
+        "review warning is missing: {result}"
     );
     assert!(
         result.contains("10.5555/weak.local.2"),
-        "weak local hit must be preserved when live returns nothing: {result}"
+        "weak local hit must be preserved without making a live call: {result}"
     );
     assert!(
-        result.contains("[confidence:7]"),
+        result.contains("[score:7.00]"),
         "rank-score must stay visible: {result}"
     );
     assert!(
@@ -8171,21 +8155,26 @@ async fn reverse_lookup_keeps_a_live_rate_limit_over_a_weak_hit() {
     let mock = MockServer::start().await;
     mount_weak_local_reverse(&mock).await;
     Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|data| data["inputs"][0]["live"] == true))
         .respond_with(live_rate_limit("31"))
         .expect(1)
         .mount(&mock)
         .await;
 
-    let result = test_server(&mock.uri())
-        .reverse_lookup(Parameters(ReverseArgs {
+    let args = |use_live_queries| {
+        Parameters(ReverseArgs {
             text: "Attention Is All You Need Vaswani 2017".into(),
             author: None,
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: false,
-        }))
-        .await;
+            use_live_queries,
+        })
+    };
+    let local = test_server(&mock.uri()).reverse_lookup(args(false)).await;
+    assert!(local.contains("10.1007/s00607-019-00728-1"), "{local}");
+    assert!(!local.contains("Verified selection"), "{local}");
+    let result = test_server(&mock.uri()).reverse_lookup(args(true)).await;
     assert!(result.contains("RATE LIMITED"), "{result}");
     assert!(result.contains("Live lookup quota exhausted"), "{result}");
     assert!(result.contains("(Retry-After: 31)"), "{result}");
@@ -8204,21 +8193,26 @@ async fn reverse_lookup_reports_a_live_rate_limit_when_local_is_empty() {
         .mount(&mock)
         .await;
     Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|data| data["inputs"][0]["live"] == true))
         .respond_with(live_rate_limit("32"))
         .expect(1)
         .mount(&mock)
         .await;
 
-    let result = test_server(&mock.uri())
-        .reverse_lookup(Parameters(ReverseArgs {
+    let args = |use_live_queries| {
+        Parameters(ReverseArgs {
             text: "A paper the corpus does not hold".into(),
             author: None,
             journal: None,
             year: None,
             orcid: None,
-            use_live_queries: false,
-        }))
-        .await;
+            use_live_queries,
+        })
+    };
+    let local = test_server(&mock.uri()).reverse_lookup(args(false)).await;
+    assert!(local.contains("No matches found"), "{local}");
+    assert!(!local.contains("Verified selection"), "{local}");
+    let result = test_server(&mock.uri()).reverse_lookup(args(true)).await;
     assert!(result.contains("RATE LIMITED"), "{result}");
     assert!(result.contains("Live lookup quota exhausted"), "{result}");
     assert!(result.contains("(Retry-After: 32)"), "{result}");
@@ -8228,8 +8222,13 @@ async fn reverse_lookup_reports_a_live_rate_limit_when_local_is_empty() {
 #[tokio::test]
 async fn reverse_lookup_reports_a_live_rate_limit_when_live_is_forced() {
     let mock = MockServer::start().await;
-    mount_weak_local_reverse(&mock).await;
+    Mock::given(peer::is(Action::Ranking))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
     Mock::given(peer::is(Action::Words))
+        .and(peer::checks(|data| data["inputs"][0]["live"] == true))
         .respond_with(live_rate_limit("33"))
         .expect(1)
         .mount(&mock)
