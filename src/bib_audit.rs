@@ -4,7 +4,7 @@
 //! publisher-notice reading, and the text the tool returns. Counts in that
 //! text are the number of parsed entries in each status, not an estimate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -868,102 +868,6 @@ fn brace_depth_returns_to_zero(value: &str) -> bool {
         }
     }
     false
-}
-
-/// Parse a `GET /api/v1/library/flags` JSON payload into normalized DOI keys
-/// checked by OokCite's local canonical corpus.
-///
-/// Entries in `items` map to their parsed publisher notices when at least one
-/// notice kind (or title retraction/withdrawal mark) is recognized; an item
-/// whose notice kinds are all unrecognized is omitted (and excluded from
-/// `clean`) so the caller falls back externally instead of marking it clean.
-/// Entries in `clean` map to an empty notice list (unless already flagged in
-/// `items`). Anything in `unchecked` or unrecognized is omitted so the caller
-/// falls back to external registration and publisher checks.
-///
-/// A top-level error document (non-`ok`/`200` status, an `error`/`errors`
-/// field, or a rate-limit, quota, or unavailable message) yields an empty map.
-/// `clean` on that document is not a corpus check.
-pub fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>> {
-    if error_payload(body) {
-        return HashMap::new();
-    }
-    let mut out: HashMap<String, Vec<PublisherNotice>> = HashMap::new();
-    let mut seen_flagged: HashSet<String> = HashSet::new();
-    let unchecked: HashSet<String> = body
-        .get("unchecked")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.as_str().and_then(clean_doi))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(items) = body.get("items").and_then(Value::as_array) {
-        for item in items {
-            let Some(doi) = item.get("id").and_then(Value::as_str).and_then(clean_doi) else {
-                continue;
-            };
-            seen_flagged.insert(doi.clone());
-            let mut notices = Vec::new();
-            if let Some(raw_notices) = item.get("notices").and_then(Value::as_array) {
-                for notice in raw_notices {
-                    let Some(kind) = notice
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .and_then(notice_kind)
-                    else {
-                        continue;
-                    };
-                    let source = notice
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("ookcite-corpus")
-                        .to_string();
-                    notices.push(PublisherNotice {
-                        kind,
-                        doi: notice
-                            .get("doi")
-                            .and_then(Value::as_str)
-                            .and_then(clean_doi),
-                        date: notice
-                            .get("date")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned),
-                        from_title: false,
-                        source,
-                    });
-                }
-            }
-            if let Some(title_kind) = item
-                .get("title")
-                .and_then(Value::as_str)
-                .and_then(title_mark)
-            {
-                notices.push(title_notice(title_kind, "ookcite-corpus"));
-            }
-            let notices = dedup_notices(notices);
-            if !notices.is_empty() {
-                out.insert(doi, notices);
-            }
-        }
-    }
-    if let Some(clean) = body.get("clean").and_then(Value::as_array) {
-        for entry in clean {
-            let Some(doi) = entry.as_str().and_then(clean_doi) else {
-                continue;
-            };
-            if !seen_flagged.contains(&doi) && !unchecked.contains(&doi) {
-                out.entry(doi).or_default();
-            }
-        }
-    }
-    out
 }
 
 /// Assemble and deduplicate publisher and local-corpus notices for a resolved
@@ -2215,6 +2119,91 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashSet;
+
+    // Build audit samples with overlapping warning, clean and unchecked lists.
+    // A warning takes precedence. Unknown items cannot establish a clean record.
+    fn parse_library_flags(body: &Value) -> HashMap<String, Vec<PublisherNotice>> {
+        if error_payload(body) {
+            return HashMap::new();
+        }
+        let mut out: HashMap<String, Vec<PublisherNotice>> = HashMap::new();
+        let mut seen_flagged: HashSet<String> = HashSet::new();
+        let unchecked: HashSet<String> = body
+            .get("unchecked")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().and_then(clean_doi))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(items) = body.get("items").and_then(Value::as_array) {
+            for item in items {
+                let Some(doi) = item.get("id").and_then(Value::as_str).and_then(clean_doi) else {
+                    continue;
+                };
+                seen_flagged.insert(doi.clone());
+                let mut notices = Vec::new();
+                if let Some(raw_notices) = item.get("notices").and_then(Value::as_array) {
+                    for notice in raw_notices {
+                        let Some(kind) = notice
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .and_then(notice_kind)
+                        else {
+                            continue;
+                        };
+                        let source = notice
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ookcite-corpus")
+                            .to_string();
+                        notices.push(PublisherNotice {
+                            kind,
+                            doi: notice
+                                .get("doi")
+                                .and_then(Value::as_str)
+                                .and_then(clean_doi),
+                            date: notice
+                                .get("date")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned),
+                            from_title: false,
+                            source,
+                        });
+                    }
+                }
+                if let Some(title_kind) = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .and_then(title_mark)
+                {
+                    notices.push(title_notice(title_kind, "ookcite-corpus"));
+                }
+                let notices = dedup_notices(notices);
+                if !notices.is_empty() {
+                    out.insert(doi, notices);
+                }
+            }
+        }
+        if let Some(clean) = body.get("clean").and_then(Value::as_array) {
+            for entry in clean {
+                let Some(doi) = entry.as_str().and_then(clean_doi) else {
+                    continue;
+                };
+                if !seen_flagged.contains(&doi) && !unchecked.contains(&doi) {
+                    out.entry(doi).or_default();
+                }
+            }
+        }
+        out
+    }
 
     fn quota(metered: u32, has_api_key: bool, remaining: Option<u32>) -> AuditQuota {
         AuditQuota {

@@ -162,15 +162,6 @@ pub(super) async fn read_capped_body(
     }
 }
 
-pub(crate) async fn read_capped_api_body(
-    response: reqwest::Response,
-    source: &str,
-) -> Result<Vec<u8>, String> {
-    read_capped_body(response)
-        .await
-        .map_err(|error| provider_failure(source, error))
-}
-
 pub(crate) struct DoiLookup {
     pub metadata: serde_json::Value,
     pub retrieved_at: Instant,
