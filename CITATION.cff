@@ -10,6 +10,10 @@ authors:
     orcid: "https://orcid.org/0000-0002-2393-8056"
     email: rgoswami@ieee.org
     affiliation: "TurtleTech ehf"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.19515825"
+    description: "The concept DOI of the work."
 repository-code: "https://github.com/TurtleTech-ehf/ookcite-mcp"
 url: "https://ookcite.turtletech.us"
 license: MIT
