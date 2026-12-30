@@ -9,7 +9,7 @@
 #   - ttech-cite repo checked out next to this one (or set CITE_DIR)
 #
 # The plaintext spec is generated in ttech-cite/docs/openapi.json (private repo),
-# then encrypted to contract/openapi.json.age (public repo). The plaintext must
+# then compressed and encrypted to contract/openapi.json.age. The plaintext must
 # never be committed to this repo -- .gitignore enforces this.
 
 set -euo pipefail
@@ -42,13 +42,7 @@ if [ ! -f "$SPEC" ]; then
     exit 1
 fi
 
-echo "Encrypting to contract/openapi.json.age..."
-# Pipe the passphrase to rage via a file descriptor trick using a helper.
-# rage doesn't accept passphrase on stdin, so we use a tiny Rust helper via
-# cargo-run-bin pattern -- or, when the encryption key crate is available,
-# just call it through an inline Cargo invocation.
-
-# Use the encryption helper binary compiled into this crate.
+echo "Compressing and encrypting the contract..."
 cargo run --quiet --bin contract-encrypt -- "$SPEC" contract/openapi.json.age <<< "$KEY"
 
 echo "Done. contract/openapi.json.age is $(wc -c < contract/openapi.json.age) bytes."

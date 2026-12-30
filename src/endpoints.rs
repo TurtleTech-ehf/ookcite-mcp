@@ -1,7 +1,7 @@
 //! Single source of truth for every HTTP endpoint the MCP server calls.
 //!
-//! Account routes are checked against the encrypted OpenAPI contract.
-//! The citation route has a separate public binary contract.
+//! The encrypted OpenAPI contract covers every method and path. The public
+//! binary schema also fixes the request and reply layout for citations.
 //!
 //! Tools must construct URLs via [`Endpoint::url`] / [`Endpoint::method`],
 //! never via string literals.
@@ -96,20 +96,14 @@ pub const INGEST_ORCID: Endpoint = Endpoint::new("POST", "/api/v1/ingest/orcid")
 
 /// Cite proxies this to the dashboard save inbox. The body is CSL-JSON for
 /// the signed-in user. It never carries a user id or a library key.
-///
-/// Kept out of [`ALL`] until `./contract/regen.sh` encrypts a spec that
-/// declares this path. `tests/api_contract.rs` checks [`ALL`] when
-/// `OOKCITE_CONTRACT_KEY` is set, and skips when the key is unset.
 pub const RIDLEY_INBOX: Endpoint = Endpoint::new("POST", "/api/v1/ridley/libraries/{id}/inbox");
 
 /// The Ridley libraries the caller can see. Cite accepts an API key or a
-/// session bearer and asks the dashboard on the caller's behalf. Kept out of
-/// [`ALL`] until `./contract/regen.sh` encrypts a spec that declares it.
+/// session bearer and asks the dashboard on the caller's behalf.
 pub const RIDLEY_LIBRARIES: Endpoint = Endpoint::new("GET", "/api/v1/ridley/libraries");
 
 /// Local-corpus retraction, withdrawal, correction, and expression-of-concern
-/// flags for up to 32 identifiers per request. Kept out of [`ALL`] until
-/// `./contract/regen.sh` encrypts a spec that declares this path.
+/// flags for up to 32 identifiers per request.
 pub const LIBRARY_FLAGS: Endpoint = Endpoint::new("GET", "/api/v1/library/flags");
 
 // --- Scoped key balance & shared lab workspaces (Lab plan) ---
@@ -144,31 +138,10 @@ pub const WORKSPACE_COLLECTION_EXPORT_BIB: Endpoint = Endpoint::new(
     "/api/v1/workspaces/{wid}/collections/{cid}/export.bib",
 );
 
-/// Tools already call these. They join [`ALL`] after `./contract/regen.sh`.
-pub const CONTRACT_AFTER_REGEN: &[Endpoint] = &[
-    RIDLEY_INBOX,
-    RIDLEY_LIBRARIES,
-    LIBRARY_FLAGS,
-    API_KEY_BALANCE,
-    WORKSPACES_LIST,
-    WORKSPACES_CREATE,
-    WORKSPACE_GET,
-    WORKSPACE_INVITES_CREATE,
-    WORKSPACE_INVITE_ACCEPT,
-    WORKSPACE_MEMBER_ROLE,
-    WORKSPACE_MEMBER_REMOVE,
-    WORKSPACE_COLLECTIONS_LIST,
-    WORKSPACE_COLLECTIONS_CREATE,
-    WORKSPACE_COLLECTION_GET,
-    WORKSPACE_COLLECTION_ENTRIES_ADD,
-    WORKSPACE_COLLECTION_ENTRIES_BATCH,
-    WORKSPACE_COLLECTION_IMPORT,
-    WORKSPACE_COLLECTION_EXPORT_BIB,
-];
-
 /// Endpoints checked against `contract/openapi.json.age`.
 pub const ALL: &[Endpoint] = &[
     HEALTH,
+    CITATIONS,
     ME,
     ME_USAGE,
     COLLECTIONS_LIST,
@@ -195,6 +168,24 @@ pub const ALL: &[Endpoint] = &[
     ORCID_SEARCH,
     ORCID_PROFILE,
     INGEST_ORCID,
+    RIDLEY_INBOX,
+    RIDLEY_LIBRARIES,
+    LIBRARY_FLAGS,
+    API_KEY_BALANCE,
+    WORKSPACES_LIST,
+    WORKSPACES_CREATE,
+    WORKSPACE_GET,
+    WORKSPACE_INVITES_CREATE,
+    WORKSPACE_INVITE_ACCEPT,
+    WORKSPACE_MEMBER_ROLE,
+    WORKSPACE_MEMBER_REMOVE,
+    WORKSPACE_COLLECTIONS_LIST,
+    WORKSPACE_COLLECTIONS_CREATE,
+    WORKSPACE_COLLECTION_GET,
+    WORKSPACE_COLLECTION_ENTRIES_ADD,
+    WORKSPACE_COLLECTION_ENTRIES_BATCH,
+    WORKSPACE_COLLECTION_IMPORT,
+    WORKSPACE_COLLECTION_EXPORT_BIB,
 ];
 
 #[cfg(test)]
@@ -238,25 +229,24 @@ mod tests {
     }
 
     #[test]
-    fn the_save_inbox_endpoint_waits_for_the_encrypted_contract() {
-        assert!(CONTRACT_AFTER_REGEN.iter().any(|endpoint| {
+    fn the_contract_covers_the_save_inbox() {
+        assert_eq!(RIDLEY_INBOX.method, "POST");
+        assert_eq!(
+            RIDLEY_INBOX.render(&[("id", "42")]),
+            "/api/v1/ridley/libraries/42/inbox"
+        );
+        assert!(ALL.iter().any(|endpoint| {
             endpoint.method == RIDLEY_INBOX.method && endpoint.path == RIDLEY_INBOX.path
-        }));
-        assert!(ALL.iter().all(|endpoint| {
-            endpoint.method != RIDLEY_INBOX.method || endpoint.path != RIDLEY_INBOX.path
         }));
     }
 
     #[test]
-    fn the_library_list_endpoint_waits_for_the_encrypted_contract() {
+    fn the_contract_covers_the_library_list() {
         assert_eq!(RIDLEY_LIBRARIES.method, "GET");
         assert_eq!(RIDLEY_LIBRARIES.render(&[]), "/api/v1/ridley/libraries");
-        assert!(CONTRACT_AFTER_REGEN.iter().any(|endpoint| {
+        assert!(ALL.iter().any(|endpoint| {
             endpoint.method == RIDLEY_LIBRARIES.method && endpoint.path == RIDLEY_LIBRARIES.path
         }));
-        assert!(ALL
-            .iter()
-            .all(|endpoint| endpoint.path != RIDLEY_LIBRARIES.path));
     }
 
     #[test]
@@ -264,7 +254,6 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         assert_eq!(CITATIONS.method, "POST");
         assert_eq!(CITATIONS.render(&[]), "/api/citations");
-        assert!(seen.insert((CITATIONS.method, CITATIONS.path)));
         for ep in ALL {
             assert!(
                 seen.insert((ep.method, ep.path)),
@@ -273,14 +262,8 @@ mod tests {
                 ep.path
             );
         }
-        for ep in CONTRACT_AFTER_REGEN {
-            assert!(
-                seen.insert((ep.method, ep.path)),
-                "duplicate or overlapping endpoint in CONTRACT_AFTER_REGEN: {} {}",
-                ep.method,
-                ep.path
-            );
-        }
+        assert_eq!(seen.len(), 46);
+        assert!(seen.contains(&(CITATIONS.method, CITATIONS.path)));
     }
 
     #[test]

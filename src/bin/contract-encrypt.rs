@@ -1,10 +1,10 @@
-//! Encrypt a plaintext OpenAPI spec to an age passphrase-encrypted blob.
+//! Compress and encrypt the complete OpenAPI contract in one pass.
 //!
 //! Used by `contract/regen.sh`. Reads the passphrase from stdin (never an
 //! argv, never an env var printed in logs) and encrypts the file at `argv[1]`
 //! to `argv[2]`.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -23,13 +23,14 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("passphrase is empty");
     }
 
-    let plaintext = std::fs::read(input_path)?;
+    let mut plaintext = std::fs::File::open(input_path)?;
 
     let encryptor = age::Encryptor::with_user_passphrase(secrecy::SecretString::new(passphrase));
     let output_file = std::fs::File::create(output_path)?;
-    let mut output = encryptor.wrap_output(output_file)?;
-    output.write_all(&plaintext)?;
-    output.finish()?;
+    let output = encryptor.wrap_output(output_file)?;
+    let mut compressed = flate2::write::GzEncoder::new(output, flate2::Compression::best());
+    io::copy(&mut plaintext, &mut compressed)?;
+    compressed.finish()?.finish()?;
 
     eprintln!("Encrypted {} -> {}", input_path, output_path);
     Ok(())

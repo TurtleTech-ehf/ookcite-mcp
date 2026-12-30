@@ -1,7 +1,7 @@
 //! Contract test: every endpoint in `endpoints::ALL` must exist in the
 //! ttech-cite OpenAPI spec.
 //!
-//! The spec is stored encrypted at `contract/openapi.json.age` so the public
+//! The compressed spec lives in `contract/openapi.json.age` so the public
 //! ookcite-mcp repo does not leak the private ttech-cite API surface. The
 //! test decrypts in memory using `OOKCITE_CONTRACT_KEY` (pass-stored locally,
 //! GitHub secret in CI) and never writes plaintext to disk.
@@ -50,7 +50,15 @@ fn decrypt_spec() -> Option<Value> {
         .read_to_end(&mut decrypted)
         .expect("failed to read decrypted stream");
 
-    Some(serde_json::from_slice(&decrypted).expect("decrypted bytes are not valid JSON"))
+    let mut spec = Vec::new();
+    flate2::read::GzDecoder::new(decrypted.as_slice())
+        .read_to_end(&mut spec)
+        .expect("invalid compressed contract");
+    if let Some(path) = std::env::var_os("OOKCITE_CONTRACT_SOURCE") {
+        let expected = std::fs::read(path).expect("cannot read service contract");
+        assert!(expected == spec, "decrypted contract differs from source");
+    }
+    Some(serde_json::from_slice(&spec).expect("invalid contract JSON"))
 }
 
 #[test]
@@ -98,4 +106,20 @@ fn openapi_spec_has_expected_shape() {
     );
     assert_eq!(spec["info"]["title"].as_str(), Some("OokCite API"));
     assert!(spec["paths"].is_object(), "paths must be an object");
+}
+
+#[test]
+fn citation_exchange_accepts_and_returns_only_binary_frames() {
+    let Some(spec) = decrypt_spec() else {
+        return;
+    };
+    let operation = &spec["paths"][endpoints::CITATIONS.path]["post"];
+    assert_eq!(operation["requestBody"]["required"], true);
+    for body in [&operation["requestBody"], &operation["responses"]["200"]] {
+        let media = body["content"].as_object().expect("missing content");
+        assert_eq!(media.len(), 1);
+        let frame = &media["application/x-capnp"]["schema"];
+        assert_eq!(frame["type"], "string");
+        assert_eq!(frame["format"], "binary");
+    }
 }
