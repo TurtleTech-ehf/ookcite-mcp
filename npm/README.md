@@ -799,6 +799,16 @@ For revision workflows, add:
 > Keep the project bibliography in a local `.bib` file under version control.
 > Use OokCite collections for verification, deduplication, and export.
 
+## MCP Resources and Prompt
+
+The server also advertises static MCP resources (`resources/list`, `resources/read`) and a reusable integration prompt (`prompts/list`, `prompts/get`):
+
+- `ookcite://guide/llms.txt` (`text/markdown`): concise verification contract, batch-tool guidance, and canonical documentation URLs.
+- `ookcite://guide/badges` (`text/markdown`): self-hosted dark/light SVG badge URLs, Shields.io endpoints, and adaptive `<picture>` snippets.
+- `ookcite://citation/cff` (`text/yaml`): embedded `CITATION.cff` metadata for `ookcite-mcp`.
+- `ookcite://citation/codemeta` (`application/ld+json`): embedded CodeMeta 3.0 JSON-LD metadata for `ookcite-mcp`.
+- Prompt `cite_and_badge_project` (optional `project_name`, `share_token`, `style`): generates a verified citation audit checklist and adaptive badge snippet.
+
 ## How It Works
 
 The MCP server connects to the public [OokCite](https://ookcite.turtletech.us)
@@ -822,6 +832,7 @@ per-collection metadata overrides described in `docs/local-overrides.md`.
 | `src/cli.rs` | Startup probes (validate `OOKCITE_API_KEY` via `/api/v1/me`, update check) |
 | `src/setup.rs` | `ookcite-mcp setup` / `npx add-mcp` client config installer |
 | `src/server.rs` | `Server` + `#[tool_router]` MCP tool handlers (plus unit tests at bottom) |
+| `src/server/resources.rs` | Static MCP resources (`ookcite://guide/*`, `ookcite://citation/*`) and prompt |
 | `src/tool_args.rs` | Tool argument structs (`serde` + `schemars`) |
 | `src/constants.rs` | API base URL, package version and input limits |
 | `src/providers.rs` | Crossref, DataCite, Zenodo, and doi.org bases (`OOKCITE_PROVIDERS=off` skips them) |

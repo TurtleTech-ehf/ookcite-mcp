@@ -1,0 +1,42 @@
+{
+  "@context": "https://w3id.org/codemeta/3.0",
+  "@type": "SoftwareSourceCode",
+  "name": "ookcite-mcp",
+  "description": "Model Context Protocol (MCP) server for OokCite citation validation, DOI/ISBN verification, BibTeX auditing, and CSL formatting.",
+  "version": "0.10.0",
+  "license": "https://spdx.org/licenses/MIT",
+  "url": "https://ookcite.turtletech.us",
+  "codeRepository": "https://github.com/TurtleTech-ehf/ookcite-mcp",
+  "issueTracker": "https://github.com/TurtleTech-ehf/ookcite-mcp/issues",
+  "programmingLanguage": "Rust",
+  "operatingSystem": ["Linux", "macOS", "Windows"],
+  "applicationCategory": "Scholarly citation verification and bibliography management",
+  "keywords": [
+    "mcp",
+    "citations",
+    "doi",
+    "bibtex",
+    "csl",
+    "bibliography",
+    "academic"
+  ],
+  "author": [
+    {
+      "@type": "Person",
+      "@id": "https://orcid.org/0000-0002-2393-8056",
+      "givenName": "Rohit",
+      "familyName": "Goswami",
+      "email": "rgoswami@ieee.org",
+      "affiliation": {
+        "@type": "Organization",
+        "name": "TurtleTech ehf",
+        "url": "https://turtletech.us"
+      }
+    }
+  ],
+  "publisher": {
+    "@type": "Organization",
+    "name": "TurtleTech ehf",
+    "url": "https://turtletech.us"
+  }
+}
