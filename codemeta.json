@@ -3,7 +3,7 @@
   "@type": "SoftwareSourceCode",
   "name": "ookcite-mcp",
   "description": "Model Context Protocol (MCP) server for OokCite citation validation, DOI/ISBN verification, BibTeX auditing, and CSL formatting.",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "license": "https://spdx.org/licenses/MIT",
   "url": "https://ookcite.turtletech.us",
   "codeRepository": "https://github.com/TurtleTech-ehf/ookcite-mcp",
