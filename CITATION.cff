@@ -2,10 +2,29 @@ cff-version: 1.2.0
 title: "ookcite-mcp: Model Context Protocol Server for Scholarly Citations"
 message: "If you use ookcite-mcp in academic or agentic workflows, please cite it using this metadata."
 type: software
+version: "0.9.3"
+date-released: "2026-12-29"
 authors:
   - family-names: Goswami
     given-names: Rohit
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    email: rgoswami@ieee.org
     affiliation: "TurtleTech ehf"
 repository-code: "https://github.com/TurtleTech-ehf/ookcite-mcp"
 url: "https://ookcite.turtletech.us"
 license: MIT
+abstract: >-
+  Model Context Protocol (MCP) server for the OokCite citation verification
+  and bibliography management service. Validates DOIs and ISBNs, formats
+  scholarly references across 2,864+ CSL styles, audits manuscript BibTeX
+  files for retractions and unregistered identifiers, and manages shared
+  collections.
+keywords:
+  - mcp
+  - model-context-protocol
+  - citations
+  - bibliography
+  - doi
+  - bibtex
+  - csl
+  - scholarly-communication
