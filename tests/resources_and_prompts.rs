@@ -56,7 +56,7 @@ async fn resources_and_prompts_serve_over_mcp_http() {
     };
 
     let client = reqwest::Client::new();
-    let post = |version: &str, payload: serde_json::Value| {
+    let post = |version: &str, mut payload: serde_json::Value| {
         let client = client.clone();
         let url = url.clone();
         let version = version.to_string();
@@ -68,6 +68,18 @@ async fn resources_and_prompts_serve_over_mcp_http() {
             if version == "2026-07-28" {
                 if let Some(method) = payload["method"].as_str() {
                     req = req.header("mcp-method", method);
+                }
+                if let Some(params) = payload
+                    .get_mut("params")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    params.insert(
+                        "_meta".to_string(),
+                        serde_json::json!({
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }),
+                    );
                 }
             }
             let resp = req.json(&payload).send().await.unwrap();
