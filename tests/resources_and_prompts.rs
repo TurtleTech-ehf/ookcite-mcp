@@ -68,6 +68,15 @@ async fn resources_and_prompts_serve_over_mcp_http() {
             if version == "2026-07-28" {
                 if let Some(method) = payload["method"].as_str() {
                     req = req.header("mcp-method", method);
+                    if method == "resources/read" {
+                        if let Some(uri) = payload["params"]["uri"].as_str() {
+                            req = req.header("mcp-name", uri);
+                        }
+                    } else if method == "prompts/get" {
+                        if let Some(name) = payload["params"]["name"].as_str() {
+                            req = req.header("mcp-name", name);
+                        }
+                    }
                 }
                 if let Some(params) = payload
                     .get_mut("params")
