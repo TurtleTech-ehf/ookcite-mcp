@@ -11,10 +11,10 @@ keywords = ["mcp", "citations", "doi", "bibtex", "academic"]
 categories = ["command-line-utilities", "science"]
 
 [build-dependencies]
-capnpc = "0.21"
+capnpc = "0.28.5"
 
 [dependencies]
-capnp = "0.21"
+capnp = "0.28.7"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rmcp = { version = "3.16", features = ["server", "transport-io", "macros", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
