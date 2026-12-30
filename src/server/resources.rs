@@ -269,9 +269,10 @@ pub(crate) fn get_prompt(
     );
 
     Ok(
-        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
-            .with_description(format!(
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)]).with_description(
+            format!(
             "Verified citation checklist and adaptive OokCite badge workflow for {project_name}."
-        )),
+        ),
+        ),
     )
 }
