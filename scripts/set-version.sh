@@ -19,3 +19,10 @@ if ((${#version_files[@]})); then
     VERSION="$version" perl -0pi -e 's/"version": "[^"]*"/"version": "$ENV{VERSION}"/' \
         "${version_files[@]}"
 fi
+if [ -f CITATION.cff ]; then
+    today="$(date -u +%Y-%m-%d)"
+    VERSION="$version" TODAY="$today" perl -0pi -e 's/^version: "[^"]*"/version: "$ENV{VERSION}"/m; s/^date-released: "[^"]*"/date-released: "$ENV{TODAY}"/m' CITATION.cff
+fi
+if [ -f codemeta.json ]; then
+    VERSION="$version" perl -0pi -e 's/"version": "[^"]*"/"version": "$ENV{VERSION}"/' codemeta.json
+fi

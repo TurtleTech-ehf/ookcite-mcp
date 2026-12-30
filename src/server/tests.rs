@@ -1776,6 +1776,131 @@ fn get_info_instructions_cover_batch_and_destructive_guidance() {
     assert_eq!(info.server_info.name, "ookcite-mcp");
     assert_eq!(info.protocol_version.as_str(), "2026-07-28");
     assert!(info.capabilities.tools.is_some());
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.prompts.is_some());
+    // Static resources/prompts do not emit change notifications or subscriptions.
+    assert_eq!(
+        info.capabilities
+            .resources
+            .as_ref()
+            .and_then(|r| r.subscribe),
+        None
+    );
+    assert_eq!(
+        info.capabilities
+            .resources
+            .as_ref()
+            .and_then(|r| r.list_changed),
+        None
+    );
+    assert_eq!(
+        info.capabilities
+            .prompts
+            .as_ref()
+            .and_then(|p| p.list_changed),
+        None
+    );
+}
+
+#[test]
+fn static_resources_cover_guides_and_citation_metadata() {
+    let listed = resources::list_resources();
+    let uris: Vec<&str> = listed.iter().map(|r| r.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        vec![
+            resources::GUIDE_URI,
+            resources::BADGES_URI,
+            resources::CITATION_CFF_URI,
+            resources::CODEMETA_URI,
+        ]
+    );
+
+    for resource in &listed {
+        let contents = resources::read_resource(&resource.uri).expect("known URI reads");
+        match contents {
+            ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => {
+                assert_eq!(uri, resource.uri);
+                assert_eq!(mime_type, resource.mime_type);
+                assert_eq!(resource.size, Some(text.len() as u64));
+                assert!(!text.is_empty());
+            }
+            other => panic!("expected text resource contents, got {other:?}"),
+        }
+    }
+
+    let cff = resources::read_resource(resources::CITATION_CFF_URI).unwrap();
+    if let ResourceContents::TextResourceContents { text, .. } = cff {
+        assert!(text.contains("cff-version: 1.2.0"));
+        assert!(text.contains("0000-0002-2393-8056"));
+    }
+
+    let codemeta = resources::read_resource(resources::CODEMETA_URI).unwrap();
+    if let ResourceContents::TextResourceContents { text, .. } = codemeta {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("codemeta.json must be valid JSON");
+        assert_eq!(parsed["@context"], "https://w3id.org/codemeta/3.0");
+        assert_eq!(parsed["@type"], "SoftwareSourceCode");
+        assert_eq!(parsed["name"], "ookcite-mcp");
+    }
+
+    let badges = resources::read_resource(resources::BADGES_URI).unwrap();
+    if let ResourceContents::TextResourceContents { text, .. } = badges {
+        assert!(text.contains("ookcite-badge-light.svg"));
+        assert!(text.contains("ookcite-shield-light.svg"));
+        assert!(text.contains("ookcite-styles-shield.svg"));
+        assert!(text.contains("badge-endpoint.json"));
+    }
+
+    let err = resources::read_resource("ookcite://unknown/uri").unwrap_err();
+    assert_eq!(err.code, ErrorCode::RESOURCE_NOT_FOUND);
+}
+
+#[test]
+fn static_prompt_generates_verified_citation_and_badge_checklist() {
+    let prompts = resources::list_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].name, resources::CITE_AND_BADGE_PROMPT);
+
+    let default_prompt =
+        resources::get_prompt(resources::CITE_AND_BADGE_PROMPT, None).expect("default args work");
+    assert_eq!(default_prompt.messages.len(), 1);
+    let default_json = serde_json::to_string(&default_prompt.messages[0]).unwrap();
+    assert!(default_json.contains("audit_bibliography"));
+    assert!(default_json.contains("https://ookcite.turtletech.us/ookcite-badge-light.svg"));
+    assert!(default_json.contains("CSL style `apa`"));
+
+    let mut args = JsonObject::new();
+    args.insert("project_name".into(), serde_json::json!("capnp-fortran"));
+    args.insert("share_token".into(), serde_json::json!("abc_123-XYZ"));
+    args.insert("style".into(), serde_json::json!("ieee"));
+    let custom = resources::get_prompt(resources::CITE_AND_BADGE_PROMPT, Some(&args))
+        .expect("custom args work");
+    let custom_json = serde_json::to_string(&custom.messages[0]).unwrap();
+    assert!(custom_json.contains("capnp-fortran"));
+    assert!(custom_json.contains("https://ookcite.turtletech.us/s/abc_123-XYZ"));
+    assert!(custom_json.contains("CSL style `ieee`"));
+
+    let mut bad_token = JsonObject::new();
+    bad_token.insert("share_token".into(), serde_json::json!("../evil"));
+    assert_eq!(
+        resources::get_prompt(resources::CITE_AND_BADGE_PROMPT, Some(&bad_token))
+            .unwrap_err()
+            .code,
+        ErrorCode::INVALID_PARAMS
+    );
+
+    assert_eq!(
+        resources::get_prompt("unknown_prompt", None)
+            .unwrap_err()
+            .code,
+        ErrorCode::INVALID_PARAMS
+    );
 }
 
 /// The instructions field rides in every request. Enumerating each tool's
