@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 mod discovery;
 mod probes;
 mod providers_io;
+mod resources;
 
 use probes::{
     classify_write_probe, probe_collection_id, probe_entry_id, read_probe_body,
@@ -6139,11 +6140,105 @@ impl ServerHandler for Server {
         self.tool_router.get(name).cloned()
     }
 
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
+        if request.as_ref().and_then(|r| r.cursor.as_deref()).is_some() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "invalid pagination cursor",
+                None,
+            ));
+        }
+        let mut listed = ListResourcesResult::with_all_items(resources::list_resources());
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            listed = listed.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
+        }
+        Ok(listed)
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, rmcp::ErrorData> {
+        if request.as_ref().and_then(|r| r.cursor.as_deref()).is_some() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "invalid pagination cursor",
+                None,
+            ));
+        }
+        let mut listed = ListResourceTemplatesResult::with_all_items(Vec::new());
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            listed = listed.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
+        }
+        Ok(listed)
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+        let contents = resources::read_resource(&request.uri)?;
+        let mut result = ReadResourceResult::new(vec![contents]);
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            result = result.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
+        }
+        Ok(result.into())
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, rmcp::ErrorData> {
+        if request.as_ref().and_then(|r| r.cursor.as_deref()).is_some() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "invalid pagination cursor",
+                None,
+            ));
+        }
+        let mut listed = ListPromptsResult::with_all_items(resources::list_prompts());
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            listed = listed.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
+        }
+        Ok(listed)
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, rmcp::ErrorData> {
+        let result = resources::get_prompt(&request.name, request.arguments.as_ref())?;
+        Ok(result.into())
+    }
+
     fn get_info(&self) -> ServerConfig {
         // `ProtocolVersion::LATEST` is `2026-07-28`, which has no initialize
         // handshake. Negotiation still echoes a supported older version when
         // the client opens with one.
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
             .with_server_info(Implementation::new(
                 "ookcite-mcp",
                 env!("CARGO_PKG_VERSION"),
