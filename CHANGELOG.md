@@ -2,6 +2,22 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.10.0 - 2026-12-30
+#### Features
+- (**mcp**) expose static citation/badge resources and integration prompt - (0a99048) - Rohit Goswami
+#### Tests
+- (**mcp**) send Mcp-Name header on 2026-07-28 resources/read and prompts/get - (145aafe) - Rohit Goswami
+- (**mcp**) include 2026-07-28 protocol _meta fields in HTTP test - (2a7b5f2) - Rohit Goswami
+- (**mcp**) send Mcp-Method header on 2026-07-28 HTTP requests - (3bfb884) - Rohit Goswami
+#### Maintenance
+- (**merge**) land static MCP resources, integration prompt, and citation metadata - (f4d1d17) - Rohit Goswami
+- (**release**) merge develop into main - (4ce86c8) - Rohit Goswami
+- (**release**) merge v0.9.3 back into develop - (7fa24b7) - Rohit Goswami
+#### Style
+- (**mcp**) format get_prompt builder call - (2c5d1fc) - Rohit Goswami
+
+- - -
+
 ## [v0.9.3](https://github.com/TurtleTech-ehf/ookcite-mcp/compare/v0.9.2..v0.9.3) - 2026-12-25
 - `doctor` said "collection writes: unchecked" for every working key: the API answered its question before it looked at the write lock. It now asks the API to remove an entry from a collection that does not exist. That request reaches the lock, changes nothing, and the report says `allowed`, `refused` with the reason of the API, or `unchecked`.
 - `doctor` no longer imports a file and deletes a collection to find out.
