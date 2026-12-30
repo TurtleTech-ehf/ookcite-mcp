@@ -61,14 +61,16 @@ async fn resources_and_prompts_serve_over_mcp_http() {
         let url = url.clone();
         let version = version.to_string();
         async move {
-            let resp = client
+            let mut req = client
                 .post(&url)
                 .header("accept", "application/json, text/event-stream")
-                .header("mcp-protocol-version", &version)
-                .json(&payload)
-                .send()
-                .await
-                .unwrap();
+                .header("mcp-protocol-version", &version);
+            if version == "2026-07-28" {
+                if let Some(method) = payload["method"].as_str() {
+                    req = req.header("mcp-method", method);
+                }
+            }
+            let resp = req.json(&payload).send().await.unwrap();
             let status = resp.status();
             let body = resp.text().await.unwrap();
             (status, parse_jsonrpc_body(&body))
