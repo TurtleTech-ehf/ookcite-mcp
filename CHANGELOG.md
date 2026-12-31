@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.11.0 - 2026-12-30
+#### Features
+- (**mcp**) prompt anonymous callers to connect a free account and gate batch verify_references - (50f8060) - Rohit Goswami
+#### Bugfixes
+- (**resolve**) preserve ambiguity, conflicts, and incomplete status - (a56dc2a) - Rohit Goswami
+- (**mcp**) reference pricing_contract via ookcite_mcp library crate - (de0314a) - Rohit Goswami
+#### Documentation
+- (**citation**) record the Zenodo concept DOI - (c48215d) - Rohit Goswami
+#### Maintenance
+- (**deps**) update curve25519-dalek to 4.1.4 for RUSTSEC-2026-0098 - (44a7a9e) - Rohit Goswami
+- (**ci**) declare public actions marker and document test-only rsa exception - (206b481) - Rohit Goswami
+
+- - -
 ## v0.10.0 - 2026-12-30
 #### Features
 - (**mcp**) expose static citation/badge resources and integration prompt - (0a99048) - Rohit Goswami

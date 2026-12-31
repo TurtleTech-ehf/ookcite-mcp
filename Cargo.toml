@@ -1,6 +1,6 @@
 [package]
 name = "ookcite-mcp"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "MIT"
 description = "MCP server for OokCite citation validation and formatting"
