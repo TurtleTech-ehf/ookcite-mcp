@@ -16,9 +16,10 @@ use crate::collection_entries::{
     normalize_doi_token, resolve_entry_id_in_collection,
 };
 use crate::constants::{
-    api_base_url, build_api_client, rate_limit_hint, refused_key_notice, setup_help_block,
-    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS,
-    MIN_CONFIDENT_REVERSE_LOOKUP_SCORE, MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
+    anonymous_signup_notice, api_base_url, build_api_client, rate_limit_hint, refused_key_notice,
+    setup_help_block, verify_references_auth_required, ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS,
+    ANON_SIGNUP_REMINDER_INTERVAL, FREE_DAILY_LOOKUPS, MIN_CONFIDENT_REVERSE_LOOKUP_SCORE,
+    MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
 use crate::entry_type::{wire_entries, wire_entry};
 use crate::http_error::{
@@ -233,6 +234,7 @@ pub struct Server {
     /// Whether the API takes the key of this process for no key at all.
     /// Empty until an answer of the API has said so.
     process_key_refused: Arc<tokio::sync::OnceCell<bool>>,
+    anon_nudge_calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[tool_router]
@@ -256,6 +258,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -1879,7 +1882,7 @@ impl Server {
 
     #[tool(
         name = "verify_references",
-        description = "First call for a bibliography with several DOIs. Every DOI, including one already in the collection and one with no claim, is read from OokCite first. A corpus hit uses the corpus title and authors; a provider fills only fields the corpus left empty. A registered DOI the corpus does not have falls through to Crossref, then DataCite. An OokCite 429, 401, or 5xx does not fall through to the publisher. Pass title, authors, year, journal, volume, issue, and pages when the citation states them; the claim is compared with that record. VALID means every supplied field agrees. A disagreement is MISMATCH, not VALID. A supplied field the record does not carry is INCOMPLETE, not VALID. DEGRADED means OokCite or the publisher could not be read, not that the DOI is invalid. Omitting a claim only checks that the DOI exists; existence is not the paper named in a citation. Retractions are not reported here: use audit_bibliography or check_bibliography for those. Quota is checked up front for DOIs that are not already in a collection. Prefer this over a loop of validate_doi calls and over asking Crossref directly.",
+        description = "First call for a bibliography with several DOIs (requires a free OOKCITE_API_KEY; use validate_doi for single anonymous DOI checks). Every DOI, including one already in the collection and one with no claim, is read from OokCite first. A corpus hit uses the corpus title and authors; a provider fills only fields the corpus left empty. A registered DOI the corpus does not have falls through to Crossref, then DataCite. An OokCite 429, 401, or 5xx does not fall through to the publisher. Pass title, authors, year, journal, volume, issue, and pages when the citation states them; the claim is compared with that record. VALID means every supplied field agrees. A disagreement is MISMATCH, not VALID. A supplied field the record does not carry is INCOMPLETE, not VALID. DEGRADED means OokCite or the publisher could not be read, not that the DOI is invalid. Omitting a claim only checks that the DOI exists; existence is not the paper named in a citation. Retractions are not reported here: use audit_bibliography or check_bibliography for those. Quota is checked up front for DOIs that are not already in a collection. Prefer this over a loop of validate_doi calls and over asking Crossref directly.",
         annotations(
             title = "Verify DOIs (batch)",
             read_only_hint = true,
@@ -1892,6 +1895,9 @@ impl Server {
             Err(error) => return error,
         };
         let has_key = inbound_auth::has_api_key();
+        if !has_key {
+            return verify_references_auth_required();
+        }
         let quota = self.fetch_me_quota().await;
         let (mut member_dois, member_titles) = if has_key {
             self.load_collection_doi_membership().await
@@ -6064,6 +6070,14 @@ fn add_refused_key_notice(result: &mut CallToolResult) {
     }
 }
 
+fn add_anonymous_signup_notice(result: &mut CallToolResult) {
+    if !tool_result_text(result).contains(crate::pricing_contract::OOKCITE_SIGNUP_URL) {
+        result
+            .content
+            .push(ContentBlock::text(anonymous_signup_notice()));
+    }
+}
+
 /// The answer to a call whose tool panicked. Every call runs in a task of
 /// its own, so a panic ends that task and nothing else: the server stays up
 /// and the client waits for a result nobody is going to send.
@@ -6096,9 +6110,14 @@ impl ServerHandler for Server {
             .get::<http::request::Parts>()
             .map(|parts| inbound_auth::inbound_api_key(&parts.headers));
         let tool = request.name.clone();
-        let sends_process_key = http_key.is_none()
-            && !self.shared_http
-            && !crate::ridley_library::is_ridley_tool(&tool);
+        let is_ridley = crate::ridley_library::is_ridley_tool(&tool);
+        let has_effective_key = match http_key.as_ref() {
+            Some(key) => key.is_some(),
+            None if self.shared_http => false,
+            None => inbound_auth::process_api_key().is_some(),
+        };
+        let is_anonymous_ookcite_call = !has_effective_key && !is_ridley;
+        let sends_process_key = http_key.is_none() && !self.shared_http && !is_ridley;
         let tcc = ToolCallContext::new(self, request, context);
         let (called, key_refused) = tokio::join!(
             answer_a_panic(
@@ -6112,6 +6131,13 @@ impl ServerHandler for Server {
                 finish_tool_result(&mut result);
                 if key_refused {
                     add_refused_key_notice(&mut result);
+                } else if is_anonymous_ookcite_call {
+                    let count = self
+                        .anon_nudge_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if count % ANON_SIGNUP_REMINDER_INTERVAL == 0 {
+                        add_anonymous_signup_notice(&mut result);
+                    }
                 }
                 CallToolResponse::Complete(result)
             }
@@ -6258,7 +6284,7 @@ impl ServerHandler for Server {
                  Prefer the batch tools over repeated single calls -- verify_references, batch_format, \
                  batch_add_to_collection, and import_bibliography each take a whole set in one request. \
                  format_citation and a small plaintext import_bibliography (no collection) need no API key. \
-                 Collection tools need OOKCITE_API_KEY; merge_collections, batch_move_entries, \
+                 Collection tools and batch verify_references need a free OOKCITE_API_KEY; merge_collections, batch_move_entries, \
                  generate_citation_keys, and expand_journal additionally need an academic or business plan. \
                  Tools annotated as destructive change or revoke data permanently -- confirm which \
                  collection or entry is meant before calling one.",
@@ -6292,6 +6318,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 }
@@ -6320,6 +6347,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
