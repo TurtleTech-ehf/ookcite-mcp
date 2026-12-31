@@ -142,6 +142,32 @@ pub fn refused_key_notice() -> String {
     )
 }
 
+/// Interval (in anonymous OokCite tool calls) between free-account reminders
+/// after the first-run prompt (calls 1, 6, 11, ...).
+pub const ANON_SIGNUP_REMINDER_INTERVAL: u64 = 5;
+
+/// Ordinary-path prompt shown on the first anonymous OokCite tool call and
+/// every [`ANON_SIGNUP_REMINDER_INTERVAL`] calls thereafter.
+pub fn anonymous_signup_notice() -> String {
+    format!(
+        "Tip: running anonymously ({ANON_DAILY_LOOKUPS} lookups/day). A free OokCite account \
+         unlocks {FREE_DAILY_LOOKUPS} lookups/day, collections, and batch verify_references: \
+         {} -- then run `ookcite-mcp setup --connect` (or `ookcite-mcp setup --key YOUR_KEY`).",
+        ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL
+    )
+}
+
+/// Refusal returned when an anonymous caller invokes batch `verify_references`.
+pub fn verify_references_auth_required() -> String {
+    format!(
+        "AUTH REQUIRED: verify_references requires a free OokCite API key (OOKCITE_API_KEY). \
+         A free account unlocks batch verify_references, {FREE_DAILY_LOOKUPS} lookups/day, and \
+         collections: {} -- then run `ookcite-mcp setup --connect` (or `ookcite-mcp setup --key YOUR_KEY`). \
+         For a single DOI without an account, call validate_doi instead.",
+        ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL
+    )
+}
+
 /// Install and authentication guidance appended to client-facing errors.
 pub fn setup_help_block() -> String {
     format!(
@@ -477,6 +503,19 @@ mod unlimited_tests {
         assert!(quota_soft_hint(u32::MAX, u32::MAX).is_none());
         assert!(quota_soft_hint(0, u32::MAX).is_none());
         assert!(quota_soft_hint(1, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn anonymous_notices_carry_signup_url_and_caps() {
+        let prompt = anonymous_signup_notice();
+        assert!(prompt.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL));
+        assert!(prompt.contains("verify_references"));
+        assert!(prompt.contains("setup --connect"));
+
+        let gate = verify_references_auth_required();
+        assert!(gate.starts_with("AUTH REQUIRED:"));
+        assert!(gate.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL));
+        assert!(gate.contains("validate_doi"));
     }
 
     #[test]

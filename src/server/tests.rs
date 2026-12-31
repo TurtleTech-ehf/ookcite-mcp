@@ -2873,6 +2873,7 @@ async fn test_verify_references_preserves_client_error_status() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_client_error");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -2883,6 +2884,42 @@ async fn test_verify_references_preserves_client_error_status() {
 
     assert!(result.contains("CLIENT ERROR 10.1038/187493a0"));
     assert!(!result.contains("INVALID 10.1038/187493a0"));
+}
+
+#[tokio::test]
+async fn verify_references_requires_api_key_when_anonymous_without_upstream_requests() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let _env = EnvScope::apply(&[
+        ("OOKCITE_API_KEY", None),
+        ("OOKCITE_API_KEY_COMMAND", None),
+        ("OOKCITE_API_KEY_FILE", None),
+        ("OOKCITE_CREDENTIAL_STORE", None),
+    ]);
+    let s = test_server(&mock.uri());
+    let result = s
+        .verify_references(Parameters(VerifyArgs {
+            dois: vec!["10.1038/187493a0".into(), "10.1038/nature12373".into()],
+            ..Default::default()
+        }))
+        .await;
+
+    assert!(result.starts_with("AUTH REQUIRED:"), "{result}");
+    assert!(
+        result.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL),
+        "{result}"
+    );
+    assert!(result.contains("validate_doi"), "{result}");
 }
 
 #[tokio::test]
@@ -4199,6 +4236,7 @@ async fn verify_references_outlasts_a_restart_window() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_restart");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4227,6 +4265,7 @@ async fn verify_references_reports_a_503_after_three_attempts() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_503");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4802,6 +4841,7 @@ async fn test_verify_references_parallel() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_parallel");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4831,6 +4871,7 @@ async fn verify_references_compares_a_bibliographic_claim() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_claim");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6054,6 +6095,7 @@ async fn test_verify_references_retries_transient_lookup_failure() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_retry");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6079,6 +6121,7 @@ async fn test_verify_references_preserves_rate_limit_status() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_rate_limit");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6153,6 +6196,7 @@ async fn test_verify_references_preserves_mixed_statuses() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_mixed");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -9441,6 +9485,7 @@ async fn providers_off_reaches_incomplete_without_an_outside_request() {
     let pairs = provider_env(&[
         ("OOKCITE_PROVIDERS", Some("off")),
         ("OOKCITE_API", Some(uri.as_str())),
+        ("OOKCITE_API_KEY", Some("ookc_offline_incomplete")),
         ("OOKCITE_CROSSREF_API", Some("https://api.crossref.org")),
         ("OOKCITE_DATACITE_API", Some("https://api.datacite.org")),
         ("OOKCITE_ZENODO_API", Some("https://zenodo.org/api")),
@@ -9463,7 +9508,10 @@ async fn providers_off_reaches_incomplete_without_an_outside_request() {
     assert_incomplete(&result);
     assert_no_outside_name(&seen);
     let requests = mock.received_requests().await.expect("recorded requests");
-    assert_fixture_only(&requests, &["/api/v1/lookup/doi"]);
+    assert_fixture_only(
+        &requests,
+        &["/api/v1/me", "/api/v1/collections", "/api/v1/lookup/doi"],
+    );
 }
 
 #[tokio::test]

@@ -139,3 +139,135 @@ fn the_shipped_configuration_also_works_without_a_key() {
     let settings = &configuration["mcpServers"]["ookcite"]["env"];
     assert_eq!(settings["OOKCITE_API_KEY"], "${OOKCITE_API_KEY:-}");
 }
+
+async fn anonymous_calls(requests: Vec<serde_json::Value>) -> Vec<(Vec<String>, bool)> {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/styles/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "ieee", "title": "IEEE", "category": "Numeric"}
+        ])))
+        .mount(&api)
+        .await;
+
+    let mut running = server()
+        .env("OOKCITE_API", api.uri())
+        .env("OOKCITE_PROVIDERS", "off")
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut to_server = running.stdin.take().unwrap();
+    let mut from_server = BufReader::new(running.stdout.take().unwrap()).lines();
+    let mut ask = vec![
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "anon-test", "version": "0"}
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    ask.extend(requests);
+    let mut said = Vec::new();
+    for message in ask {
+        to_server
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        while message["id"].is_i64() {
+            let line = tokio::time::timeout(Duration::from_secs(20), from_server.next_line())
+                .await
+                .expect("the server does not answer")
+                .unwrap()
+                .expect("the server ended");
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if answer["id"] == message["id"] {
+                if message["id"] != 0 {
+                    let blocks: Vec<String> = answer["result"]["content"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item["text"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let is_error = answer["result"]["isError"].as_bool().unwrap_or(false);
+                    said.push((blocks, is_error));
+                }
+                break;
+            }
+        }
+    }
+    said
+}
+
+#[tokio::test]
+async fn anonymous_session_prompts_on_first_call_and_periodically_thereafter() {
+    let calls: Vec<_> = (1..=6)
+        .map(|id| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "search_styles", "arguments": {"query": "ieee"}}
+            })
+        })
+        .collect();
+    let said = anonymous_calls(calls).await;
+    assert_eq!(said.len(), 6);
+    let signup = ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL;
+    for (idx, (blocks, is_error)) in said.iter().enumerate() {
+        let joined = blocks.join("\n");
+        assert!(!is_error, "call {}: {joined}", idx + 1);
+        assert!(joined.contains("IEEE"), "call {}: {joined}", idx + 1);
+        if idx == 0 || idx == 5 {
+            assert!(
+                joined.contains(signup),
+                "call {} should carry free-account prompt: {joined}",
+                idx + 1
+            );
+            assert!(
+                joined.contains("verify_references"),
+                "call {} should name batch verify_references benefit: {joined}",
+                idx + 1
+            );
+        } else {
+            assert!(
+                !joined.contains(signup),
+                "call {} should stay quiet between reminders: {joined}",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn anonymous_verify_references_requires_key_without_duplicate_prompt() {
+    let said = anonymous_calls(vec![serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "verify_references",
+            "arguments": {"dois": ["10.1038/187493a0"]}
+        }
+    })])
+    .await;
+    assert_eq!(said.len(), 1);
+    let (blocks, is_error) = &said[0];
+    let signup = ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL;
+    assert!(
+        *is_error,
+        "anonymous verify_references must error: {blocks:?}"
+    );
+    assert_eq!(
+        blocks.len(),
+        1,
+        "auth-required message already carries signup URL; must not duplicate: {blocks:?}"
+    );
+    assert!(blocks[0].starts_with("AUTH REQUIRED:"), "{blocks:?}");
+    assert!(blocks[0].contains(signup), "{blocks:?}");
+    assert!(blocks[0].contains("validate_doi"), "{blocks:?}");
+}
