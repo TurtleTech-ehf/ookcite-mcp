@@ -6071,7 +6071,7 @@ fn add_refused_key_notice(result: &mut CallToolResult) {
 }
 
 fn add_anonymous_signup_notice(result: &mut CallToolResult) {
-    if !tool_result_text(result).contains(crate::pricing_contract::OOKCITE_SIGNUP_URL) {
+    if !tool_result_text(result).contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL) {
         result
             .content
             .push(ContentBlock::text(anonymous_signup_notice()));

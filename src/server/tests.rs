@@ -2916,7 +2916,7 @@ async fn verify_references_requires_api_key_when_anonymous_without_upstream_requ
 
     assert!(result.starts_with("AUTH REQUIRED:"), "{result}");
     assert!(
-        result.contains(crate::pricing_contract::OOKCITE_SIGNUP_URL),
+        result.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL),
         "{result}"
     );
     assert!(result.contains("validate_doi"), "{result}");

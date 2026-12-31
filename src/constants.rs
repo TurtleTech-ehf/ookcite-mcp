@@ -153,7 +153,7 @@ pub fn anonymous_signup_notice() -> String {
         "Tip: running anonymously ({ANON_DAILY_LOOKUPS} lookups/day). A free OokCite account \
          unlocks {FREE_DAILY_LOOKUPS} lookups/day, collections, and batch verify_references: \
          {} -- then run `ookcite-mcp setup --connect` (or `ookcite-mcp setup --key YOUR_KEY`).",
-        crate::pricing_contract::OOKCITE_SIGNUP_URL
+        ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL
     )
 }
 
@@ -164,7 +164,7 @@ pub fn verify_references_auth_required() -> String {
          A free account unlocks batch verify_references, {FREE_DAILY_LOOKUPS} lookups/day, and \
          collections: {} -- then run `ookcite-mcp setup --connect` (or `ookcite-mcp setup --key YOUR_KEY`). \
          For a single DOI without an account, call validate_doi instead.",
-        crate::pricing_contract::OOKCITE_SIGNUP_URL
+        ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL
     )
 }
 
@@ -508,13 +508,13 @@ mod unlimited_tests {
     #[test]
     fn anonymous_notices_carry_signup_url_and_caps() {
         let prompt = anonymous_signup_notice();
-        assert!(prompt.contains(crate::pricing_contract::OOKCITE_SIGNUP_URL));
+        assert!(prompt.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL));
         assert!(prompt.contains("verify_references"));
         assert!(prompt.contains("setup --connect"));
 
         let gate = verify_references_auth_required();
         assert!(gate.starts_with("AUTH REQUIRED:"));
-        assert!(gate.contains(crate::pricing_contract::OOKCITE_SIGNUP_URL));
+        assert!(gate.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL));
         assert!(gate.contains("validate_doi"));
     }
 
