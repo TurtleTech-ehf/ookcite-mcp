@@ -6135,7 +6135,7 @@ impl ServerHandler for Server {
                     let count = self
                         .anon_nudge_calls
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if count % ANON_SIGNUP_REMINDER_INTERVAL == 0 {
+                    if count.is_multiple_of(ANON_SIGNUP_REMINDER_INTERVAL) {
                         add_anonymous_signup_notice(&mut result);
                     }
                 }
