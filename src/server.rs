@@ -16,9 +16,10 @@ use crate::collection_entries::{
     normalize_doi_token, resolve_entry_id_in_collection,
 };
 use crate::constants::{
-    api_base_url, build_api_client, rate_limit_hint, refused_key_notice, setup_help_block,
-    ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS, FREE_DAILY_LOOKUPS,
-    MIN_CONFIDENT_REVERSE_LOOKUP_SCORE, MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
+    anonymous_signup_notice, api_base_url, build_api_client, rate_limit_hint, refused_key_notice,
+    setup_help_block, verify_references_auth_required, ANON_BATCH_SOFT_CAP, ANON_DAILY_LOOKUPS,
+    ANON_SIGNUP_REMINDER_INTERVAL, FREE_DAILY_LOOKUPS, MIN_CONFIDENT_REVERSE_LOOKUP_SCORE,
+    MUTATE_BATCH_CONCURRENCY, SYNC_BATCH_RESOLVE_LIMIT,
 };
 use crate::entry_type::{wire_entries, wire_entry};
 use crate::http_error::{
@@ -35,10 +36,12 @@ use crate::plaintext::{
 };
 use crate::policy::{self, block_mutate};
 use crate::resolve_helpers::{
-    batch_resolve_request_body, classify_reverse_lookup_response, excerpt,
-    format_batch_resolve_results, format_resolve_candidates, lookup_doi_with_retry,
+    batch_resolve_request_body, classify_reverse_lookup_response,
+    classify_reverse_lookup_response_with_status, excerpt, format_batch_resolve_results,
+    format_resolve_candidates, lookup_doi_with_retry, payload_is_incomplete,
     resolve_payload_metadata, resolve_text_body, resolver_answer_agrees_with_ranking,
     reverse_lookup_resolve_body, send_reverse_with_one_retry, BatchItem, BatchOutcome,
+    INCOMPLETE_RETRY_HINT,
 };
 use crate::tool_args::*;
 use futures::{stream, FutureExt, StreamExt};
@@ -233,6 +236,7 @@ pub struct Server {
     /// Whether the API takes the key of this process for no key at all.
     /// Empty until an answer of the API has said so.
     process_key_refused: Arc<tokio::sync::OnceCell<bool>>,
+    anon_nudge_calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[tool_router]
@@ -256,6 +260,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -1441,25 +1446,19 @@ impl Server {
                 // matches found" used to erase both lists and leave the agent
                 // nothing to pick from.
                 let live = self.live_reverse_lookup(&args).await;
-                let (better, confident) = match live {
-                    Ok(Some(live_match)) if live_match.top_score > local_match.top_score => {
-                        // A live hit that also clears the confidence
-                        // threshold is a real improvement over the weak
-                        // local list: print it clean, without the LOW
-                        // CONFIDENCE header the local hit would have
-                        // earned. The old default path always prepended
-                        // the header, so a live score of 88 was labelled
-                        // "below threshold 25".
+                let (better, confident, live_incomplete_without_replacement) = match live {
+                    Ok((Some(live_match), _)) if live_match.top_score > local_match.top_score => {
                         let confident = live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE;
-                        (live_match, confident)
+                        (live_match, confident, false)
                     }
-                    Ok(_) => (local_match, false),
-                    // A live 429 or 5xx is the answer. The weak local hit
-                    // must not hide it.
+                    Ok((_, live_incomplete)) => (local_match, false, live_incomplete),
                     Err(message) => return message,
                 };
                 match self.finish_reverse_hit(better).await {
-                    Ok(text) => {
+                    Ok(mut text) => {
+                        if live_incomplete_without_replacement {
+                            text.push_str(&format!("\nNote: {INCOMPLETE_RETRY_HINT}."));
+                        }
                         if confident {
                             text
                         } else {
@@ -1470,11 +1469,6 @@ impl Server {
                 }
             }
             Ok(Some(local_match)) if args.use_live_queries => {
-                // Caller asked for live on first pass: still prefer reverse
-                // hits when confident; otherwise try resolve+live. A live
-                // hit at or above the threshold replaces a weak local one;
-                // otherwise the better-scored of the two is kept with a
-                // LOW CONFIDENCE marker so the ranking is still visible.
                 if local_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE {
                     match self.finish_reverse_hit(local_match).await {
                         Ok(text) => text,
@@ -1482,20 +1476,26 @@ impl Server {
                     }
                 } else {
                     let live = self.live_reverse_lookup(&args).await;
-                    let (match_to_use, confident) = match live {
-                        Ok(Some(live_match))
+                    let (match_to_use, confident, live_incomplete_without_replacement) = match live
+                    {
+                        Ok((Some(live_match), _))
                             if live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE =>
                         {
-                            (live_match, true)
+                            (live_match, true, false)
                         }
-                        Ok(Some(live_match)) if live_match.top_score > local_match.top_score => {
-                            (live_match, false)
+                        Ok((Some(live_match), _))
+                            if live_match.top_score > local_match.top_score =>
+                        {
+                            (live_match, false, false)
                         }
-                        Ok(_) => (local_match, false),
+                        Ok((_, live_incomplete)) => (local_match, false, live_incomplete),
                         Err(message) => return message,
                     };
                     match self.finish_reverse_hit(match_to_use).await {
-                        Ok(text) => {
+                        Ok(mut text) => {
+                            if live_incomplete_without_replacement {
+                                text.push_str(&format!("\nNote: {INCOMPLETE_RETRY_HINT}."));
+                            }
                             if confident {
                                 text
                             } else {
@@ -1510,10 +1510,8 @@ impl Server {
                 Ok(text) => text,
                 Err(message) => return message,
             },
-            // An empty local list tries live whether or not the caller set
-            // use_live_queries. The flag used to skip that search.
             Ok(None) => match self.live_reverse_lookup(&args).await {
-                Ok(Some(live_match))
+                Ok((Some(live_match), _))
                     if live_match.top_score >= MIN_CONFIDENT_REVERSE_LOOKUP_SCORE =>
                 {
                     match self.finish_reverse_hit(live_match).await {
@@ -1521,14 +1519,12 @@ impl Server {
                         Err(message) => return message,
                     }
                 }
-                // A live hit under the threshold is still the only ranked
-                // list the agent has; keep it with the LOW CONFIDENCE
-                // marker rather than erase it with "No matches found".
-                Ok(Some(live_match)) => match self.finish_reverse_hit(live_match).await {
+                Ok((Some(live_match), _)) => match self.finish_reverse_hit(live_match).await {
                     Ok(text) => low_confidence_header(&text),
                     Err(message) => return message,
                 },
-                Ok(None) => "No matches found".into(),
+                Ok((None, true)) => format!("No matches found ({INCOMPLETE_RETRY_HINT})."),
+                Ok((None, false)) => "No matches found".into(),
                 Err(message) => return message,
             },
             Err(message) => return message,
@@ -1536,18 +1532,15 @@ impl Server {
         attach_original_query(&args.text, &body)
     }
 
-    /// Live `/resolve` after a reverse miss or a weak local hit.
-    /// This read uses the shared three-attempt schedule. A failure here
-    /// is returned to the caller; it is not replaced by the weak hit.
     async fn live_reverse_lookup(
         &self,
         args: &crate::tool_args::ReverseArgs,
-    ) -> Result<Option<crate::resolve_helpers::ReverseLookupMatch>, String> {
+    ) -> Result<(Option<crate::resolve_helpers::ReverseLookupMatch>, bool), String> {
         let live_body = reverse_lookup_resolve_body(args, true);
         let live = self
             .send_read(|| self.request(endpoints::RESOLVE, &[]).json(&live_body))
             .await;
-        classify_reverse_lookup_response(live).await
+        classify_reverse_lookup_response_with_status(live).await
     }
 
     #[tool(
@@ -1677,6 +1670,9 @@ impl Server {
                     let doi = paper.get("doi").and_then(|d| d.as_str()).unwrap_or("?");
                     out.push(format!("\nMatched: {title}"));
                     out.push(format!("DOI: {doi}"));
+                    if payload_is_incomplete(&body["final_response"]) {
+                        out.push(format!("Incomplete: true ({INCOMPLETE_RETRY_HINT})"));
+                    }
                 } else if let Some(candidates) = body["final_response"]["candidates"]
                     .as_array()
                     .filter(|candidates| !candidates.is_empty())
@@ -1698,6 +1694,9 @@ impl Server {
                             out.push(format!("Verification: {status}"));
                         }
                     }
+                    if payload_is_incomplete(final_response) {
+                        out.push(format!("Incomplete: true ({INCOMPLETE_RETRY_HINT})"));
+                    }
 
                     out.push(format!("Candidates for '{cleaned}':"));
                     for (index, candidate) in candidates.iter().take(5).enumerate() {
@@ -1718,6 +1717,9 @@ impl Server {
                     }
                 } else {
                     out.push("\nNo match found".into());
+                    if payload_is_incomplete(&body["final_response"]) {
+                        out.push(format!("Incomplete: true ({INCOMPLETE_RETRY_HINT})"));
+                    }
                 }
 
                 // Per-backend candidates
@@ -1879,7 +1881,7 @@ impl Server {
 
     #[tool(
         name = "verify_references",
-        description = "First call for a bibliography with several DOIs. Every DOI, including one already in the collection and one with no claim, is read from OokCite first. A corpus hit uses the corpus title and authors; a provider fills only fields the corpus left empty. A registered DOI the corpus does not have falls through to Crossref, then DataCite. An OokCite 429, 401, or 5xx does not fall through to the publisher. Pass title, authors, year, journal, volume, issue, and pages when the citation states them; the claim is compared with that record. VALID means every supplied field agrees. A disagreement is MISMATCH, not VALID. A supplied field the record does not carry is INCOMPLETE, not VALID. DEGRADED means OokCite or the publisher could not be read, not that the DOI is invalid. Omitting a claim only checks that the DOI exists; existence is not the paper named in a citation. Retractions are not reported here: use audit_bibliography or check_bibliography for those. Quota is checked up front for DOIs that are not already in a collection. Prefer this over a loop of validate_doi calls and over asking Crossref directly.",
+        description = "First call for a bibliography with several DOIs (requires a free OOKCITE_API_KEY; use validate_doi for single anonymous DOI checks). Every DOI, including one already in the collection and one with no claim, is read from OokCite first. A corpus hit uses the corpus title and authors; a provider fills only fields the corpus left empty. A registered DOI the corpus does not have falls through to Crossref, then DataCite. An OokCite 429, 401, or 5xx does not fall through to the publisher. Pass title, authors, year, journal, volume, issue, and pages when the citation states them; the claim is compared with that record. VALID means every supplied field agrees. A disagreement is MISMATCH, not VALID. A supplied field the record does not carry is INCOMPLETE, not VALID. DEGRADED means OokCite or the publisher could not be read, not that the DOI is invalid. Omitting a claim only checks that the DOI exists; existence is not the paper named in a citation. Retractions are not reported here: use audit_bibliography or check_bibliography for those. Quota is checked up front for DOIs that are not already in a collection. Prefer this over a loop of validate_doi calls and over asking Crossref directly.",
         annotations(
             title = "Verify DOIs (batch)",
             read_only_hint = true,
@@ -1892,6 +1894,9 @@ impl Server {
             Err(error) => return error,
         };
         let has_key = inbound_auth::has_api_key();
+        if !has_key {
+            return verify_references_auth_required();
+        }
         let quota = self.fetch_me_quota().await;
         let (mut member_dois, member_titles) = if has_key {
             self.load_collection_doi_membership().await
@@ -2374,7 +2379,7 @@ impl Server {
             Err(e) => return e,
         };
 
-        let metadata = {
+        let (metadata, resolve_incomplete) = {
             let q = args.query.trim();
             if crate::collection_entries::doi_shaped(q) {
                 let doi = match crate::collection_entries::accepted_doi(q) {
@@ -2382,7 +2387,7 @@ impl Server {
                     Err(error) => return error,
                 };
                 match self.metadata_for_query(&doi, args.use_live_queries).await {
-                    Ok(metadata) => metadata,
+                    Ok(metadata) => (metadata, false),
                     Err(error) => return error,
                 }
             } else {
@@ -2399,22 +2404,32 @@ impl Server {
                                 Ok(payload) => payload,
                                 Err(error) => return format!("Could not resolve: {error}"),
                             };
+                        let incomplete = payload_is_incomplete(&payload);
                         let candidates = payload["candidates"].as_array();
                         match named_record::taken_answer(q, &payload) {
-                            Some(answer) if named_record::doubt(q, &answer).is_none() => answer,
-                            // The ranking may hold the work that fits better.
+                            Some(answer) if named_record::doubt(q, &answer).is_none() => {
+                                (answer, incomplete)
+                            }
                             Some(answer) => {
                                 let ranked = self.ranking(q).await.unwrap_or_default();
                                 match named_record::choose(q, &payload, &ranked) {
-                                    TextMatch::Named(record) => record,
-                                    TextMatch::Closest(_) | TextMatch::Missing => answer,
+                                    TextMatch::Named(record) => (record, incomplete),
+                                    TextMatch::Closest(_) | TextMatch::Missing => {
+                                        (answer, incomplete)
+                                    }
                                 }
                             }
                             None => match candidates.filter(|rows| !rows.is_empty()) {
-                                Some(rows) => return format_resolve_candidates(&args.query, rows),
+                                Some(rows) => {
+                                    return format_resolve_candidates(
+                                        &args.query,
+                                        rows,
+                                        incomplete,
+                                    );
+                                }
                                 None => {
                                     match self.metadata_for_query(q, args.use_live_queries).await {
-                                        Ok(metadata) => metadata,
+                                        Ok(metadata) => (metadata, incomplete),
                                         Err(error) => return error,
                                     }
                                 }
@@ -2425,7 +2440,7 @@ impl Server {
                         return failure_text(r, "Could not resolve").await;
                     }
                     _ => match self.metadata_for_query(q, args.use_live_queries).await {
-                        Ok(metadata) => metadata,
+                        Ok(metadata) => (metadata, false),
                         Err(error) => return error,
                     },
                 }
@@ -2443,6 +2458,9 @@ impl Server {
                 let mut out = format!("Added to {}: {title}", args.collection);
                 if let Some(doubt) = record_doubt(&args.query, &metadata) {
                     out.push_str(&format!("\nCheck: {doubt}"));
+                }
+                if resolve_incomplete {
+                    out.push_str(&format!("\nNote: {INCOMPLETE_RETRY_HINT}."));
                 }
                 out
             }
@@ -2853,25 +2871,30 @@ impl Server {
         }
     }
 
-    /// The record a query leads to. A throttle, a timeout, or a restart is
-    /// `Err`, so a batch cannot report that citation as "Not found".
     async fn match_text(&self, query: &str, use_live_queries: bool) -> Result<TextMatch, String> {
+        self.match_text_with_incomplete(query, use_live_queries)
+            .await
+            .map(|(matched, _)| matched)
+    }
+
+    async fn match_text_with_incomplete(
+        &self,
+        query: &str,
+        use_live_queries: bool,
+    ) -> Result<(TextMatch, bool), String> {
         let compact = crate::collection_entries::compact_tool_doi(query);
         if crate::collection_entries::doi_shaped(&compact) {
             let q = match crate::collection_entries::accepted_doi(query) {
                 Ok(doi) => doi,
                 Err(error) => return Err(error),
             };
-            // A DOI lookup only reads. The same three-attempt schedule as a
-            // collection list keeps a restart from dropping the citation
-            // before a batch add is posted.
             let r = lookup_doi_with_retry(&self.http, &self.api_base, &q).await;
             return match r {
                 Ok(r) if r.status().is_success() => read_capped_api_json(r, API_JSON_BODY_LIMIT)
                     .await
-                    .map(TextMatch::Named)
+                    .map(|record| (TextMatch::Named(record), false))
                     .map_err(|error| format!("ERROR {q} : {error}")),
-                Ok(r) if r.status().as_u16() == 404 => Ok(TextMatch::Missing),
+                Ok(r) if r.status().as_u16() == 404 => Ok((TextMatch::Missing, false)),
                 Ok(r) => Err(classify_lookup_doi_failure(r, &q).await),
                 Err(error) => Err(format!("ERROR {q} : {}", policy::scrub_error(&error))),
             };
@@ -2904,6 +2927,7 @@ impl Server {
                 serde_json::Value::Null
             }
         };
+        let incomplete = payload_is_incomplete(&payload);
         let ranked = match self.ranking(q).await {
             Ok(rows) => rows,
             Err(error) => {
@@ -2919,20 +2943,13 @@ impl Server {
                         eprintln!("{}", resolver_disagreement_note(q, &answer));
                     }
                 }
-                Ok(TextMatch::Named(record))
+                Ok((TextMatch::Named(record), incomplete))
             }
-            other if failures.is_empty() => Ok(other),
+            other if failures.is_empty() => Ok((other, incomplete)),
             _ => Err(severe_lookup_message(&failures).unwrap_or_else(|| failures.join("\n"))),
         }
     }
 
-    /// The rows of `/api/v1/reverse` for a citation, best first, or why they
-    /// could not be read.
-    ///
-    /// The route ranks the local corpus; it is not a live upstream provider,
-    /// so it runs whatever `use_live_queries` says. Gating it behind that flag
-    /// made the default path skip the one ranker that had the paper, and
-    /// citations came back "Not found" for papers the corpus ranks well.
     async fn ranking(&self, citation: &str) -> Result<Vec<serde_json::Value>, String> {
         let response = crate::resolve_helpers::send_idempotent_with_retry(|| {
             self.request(endpoints::REVERSE, &[])
@@ -2949,22 +2966,29 @@ impl Server {
         }
     }
 
-    /// `Ok(None)` is a genuine miss. A record the citation does not name is
-    /// `Err` with that record in the text, so nothing is stored under it.
     async fn resolve_query_to_metadata(
         &self,
         query: &str,
         use_live_queries: bool,
     ) -> Result<Option<serde_json::Value>, String> {
-        match self.match_text(query, use_live_queries).await? {
-            TextMatch::Named(record) => Ok(Some(record)),
-            TextMatch::Closest(record) => Err(named_record::not_named(query, &record)),
-            TextMatch::Missing => Ok(None),
+        match self
+            .match_text_with_incomplete(query, use_live_queries)
+            .await?
+        {
+            (TextMatch::Named(record), _) => Ok(Some(record)),
+            (TextMatch::Closest(record), true) => Err(format!(
+                "{} ({INCOMPLETE_RETRY_HINT})",
+                named_record::not_named(query, &record)
+            )),
+            (TextMatch::Closest(record), false) => Err(named_record::not_named(query, &record)),
+            (TextMatch::Missing, true) => Err(format!(
+                "Could not resolve: {} ({INCOMPLETE_RETRY_HINT})",
+                excerpt(query)
+            )),
+            (TextMatch::Missing, false) => Ok(None),
         }
     }
 
-    /// One citation of a batch. `position` is its number in the caller's
-    /// list, and `missing` the words for a citation without any record.
     async fn resolve_batch_item(
         &self,
         position: usize,
@@ -2972,19 +2996,39 @@ impl Server {
         use_live_queries: bool,
         missing: &str,
     ) -> Result<BatchItem, String> {
-        match self.match_text(citation, use_live_queries).await {
-            Ok(TextMatch::Named(record)) => {
-                let doubt = record_doubt(citation, &record);
+        match self
+            .match_text_with_incomplete(citation, use_live_queries)
+            .await
+        {
+            Ok((TextMatch::Named(record), incomplete)) => {
+                let mut notes = Vec::new();
+                if let Some(doubt) = record_doubt(citation, &record) {
+                    notes.push(doubt);
+                }
+                if incomplete {
+                    notes.push(INCOMPLETE_RETRY_HINT.to_string());
+                }
                 Ok(BatchItem {
                     record,
-                    doubt: doubt.map(|doubt| format!("[{position}] {doubt}")),
+                    doubt: (!notes.is_empty())
+                        .then(|| format!("[{position}] {}", notes.join("; "))),
                 })
             }
-            Ok(TextMatch::Closest(record)) => Err(format!(
+            Ok((TextMatch::Closest(record), true)) => Err(format!(
+                "[{position}] {} ({INCOMPLETE_RETRY_HINT})",
+                named_record::not_named(citation, &record)
+            )),
+            Ok((TextMatch::Closest(record), false)) => Err(format!(
                 "[{position}] {}",
                 named_record::not_named(citation, &record)
             )),
-            Ok(TextMatch::Missing) => Err(format!("[{position}] {missing}: {}", excerpt(citation))),
+            Ok((TextMatch::Missing, true)) => Err(format!(
+                "[{position}] {missing}: {} ({INCOMPLETE_RETRY_HINT})",
+                excerpt(citation)
+            )),
+            Ok((TextMatch::Missing, false)) => {
+                Err(format!("[{position}] {missing}: {}", excerpt(citation)))
+            }
             Err(error) => Err(format!("[{position}] {error}")),
         }
     }
@@ -6064,6 +6108,14 @@ fn add_refused_key_notice(result: &mut CallToolResult) {
     }
 }
 
+fn add_anonymous_signup_notice(result: &mut CallToolResult) {
+    if !tool_result_text(result).contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL) {
+        result
+            .content
+            .push(ContentBlock::text(anonymous_signup_notice()));
+    }
+}
+
 /// The answer to a call whose tool panicked. Every call runs in a task of
 /// its own, so a panic ends that task and nothing else: the server stays up
 /// and the client waits for a result nobody is going to send.
@@ -6096,9 +6148,14 @@ impl ServerHandler for Server {
             .get::<http::request::Parts>()
             .map(|parts| inbound_auth::inbound_api_key(&parts.headers));
         let tool = request.name.clone();
-        let sends_process_key = http_key.is_none()
-            && !self.shared_http
-            && !crate::ridley_library::is_ridley_tool(&tool);
+        let is_ridley = crate::ridley_library::is_ridley_tool(&tool);
+        let has_effective_key = match http_key.as_ref() {
+            Some(key) => key.is_some(),
+            None if self.shared_http => false,
+            None => inbound_auth::process_api_key().is_some(),
+        };
+        let is_anonymous_ookcite_call = !has_effective_key && !is_ridley;
+        let sends_process_key = http_key.is_none() && !self.shared_http && !is_ridley;
         let tcc = ToolCallContext::new(self, request, context);
         let (called, key_refused) = tokio::join!(
             answer_a_panic(
@@ -6112,6 +6169,13 @@ impl ServerHandler for Server {
                 finish_tool_result(&mut result);
                 if key_refused {
                     add_refused_key_notice(&mut result);
+                } else if is_anonymous_ookcite_call {
+                    let count = self
+                        .anon_nudge_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if count.is_multiple_of(ANON_SIGNUP_REMINDER_INTERVAL) {
+                        add_anonymous_signup_notice(&mut result);
+                    }
                 }
                 CallToolResponse::Complete(result)
             }
@@ -6258,7 +6322,7 @@ impl ServerHandler for Server {
                  Prefer the batch tools over repeated single calls -- verify_references, batch_format, \
                  batch_add_to_collection, and import_bibliography each take a whole set in one request. \
                  format_citation and a small plaintext import_bibliography (no collection) need no API key. \
-                 Collection tools need OOKCITE_API_KEY; merge_collections, batch_move_entries, \
+                 Collection tools and batch verify_references need a free OOKCITE_API_KEY; merge_collections, batch_move_entries, \
                  generate_citation_keys, and expand_journal additionally need an academic or business plan. \
                  Tools annotated as destructive change or revoke data permanently -- confirm which \
                  collection or entry is meant before calling one.",
@@ -6292,6 +6356,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 }
@@ -6320,6 +6385,7 @@ impl Server {
             overrides: overrides::OverrideStore::Disabled,
             shared_http: false,
             process_key_refused: Arc::default(),
+            anon_nudge_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 

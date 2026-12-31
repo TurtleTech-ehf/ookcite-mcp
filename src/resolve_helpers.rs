@@ -4,9 +4,19 @@ use tokio::time::{sleep, Duration};
 
 use crate::constants::rate_limit_hint;
 use crate::http_error::{error_detail, failure_rank};
-use crate::named_record::{choose, describe, TextMatch};
+use crate::named_record::{choose, describe, field_validation_disagreements, TextMatch};
 use crate::tool_args::ReverseArgs;
 use ookcite_mcp::endpoints;
+
+pub const INCOMPLETE_RETRY_HINT: &str =
+    "incomplete: a source failed or timed out; retrying the same request may find more";
+
+pub fn payload_is_incomplete(payload: &serde_json::Value) -> bool {
+    payload["incomplete"].as_bool() == Some(true)
+        || payload["match_type"]
+            .as_str()
+            .is_some_and(|mt| mt.eq_ignore_ascii_case("partial_candidate_list"))
+}
 
 #[derive(Debug)]
 pub struct ReverseLookupMatch {
@@ -95,6 +105,9 @@ pub fn format_reverse_lookup_payload(payload: &serde_json::Value) -> Option<Reve
     if out.is_empty() {
         None
     } else {
+        if payload_is_incomplete(payload) {
+            out.push(format!("Note: {INCOMPLETE_RETRY_HINT}."));
+        }
         if !top_score.is_finite() {
             top_score = 0.0;
         }
@@ -178,12 +191,21 @@ fn format_author_list(meta: &serde_json::Value) -> String {
 pub async fn classify_reverse_lookup_response(
     response: Result<reqwest::Response, reqwest::Error>,
 ) -> Result<Option<ReverseLookupMatch>, String> {
+    classify_reverse_lookup_response_with_status(response)
+        .await
+        .map(|(hit, _)| hit)
+}
+
+pub async fn classify_reverse_lookup_response_with_status(
+    response: Result<reqwest::Response, reqwest::Error>,
+) -> Result<(Option<ReverseLookupMatch>, bool), String> {
     match response {
         Ok(resp) if resp.status().is_success() => {
             let bytes = crate::server::read_capped_api_body(resp, "reverse lookup").await?;
             let payload: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|_| "ERROR reverse lookup : response was not valid JSON".to_string())?;
-            Ok(format_reverse_lookup_payload(&payload))
+            let incomplete = payload_is_incomplete(&payload);
+            Ok((format_reverse_lookup_payload(&payload), incomplete))
         }
         Ok(r) if r.status().as_u16() == 429 => Err(format!(
             "RATE LIMITED: {}\n{}",
@@ -274,7 +296,11 @@ pub fn excerpt(citation: &str) -> &str {
         .map_or(citation, |(end, _)| &citation[..end])
 }
 
-pub fn format_resolve_candidates(query: &str, candidates: &[serde_json::Value]) -> String {
+pub fn format_resolve_candidates(
+    query: &str,
+    candidates: &[serde_json::Value],
+    incomplete: bool,
+) -> String {
     let mut lines = vec![format!("Ambiguous match for '{}'. Top candidates:", query)];
     for (idx, candidate) in candidates.iter().take(5).enumerate() {
         let meta = candidate.get("metadata").unwrap_or(candidate);
@@ -293,6 +319,9 @@ pub fn format_resolve_candidates(query: &str, candidates: &[serde_json::Value]) 
             journal,
             doi
         ));
+    }
+    if incomplete {
+        lines.push(format!("Note: {INCOMPLETE_RETRY_HINT}."));
     }
     lines.join("\n")
 }
@@ -434,6 +463,17 @@ pub fn format_batch_resolve_results(
                 let msg = result["message"].as_str().unwrap_or("resolve failed");
                 return format!("{n}. ERROR | {citation} | {msg}");
             }
+            let incomplete = payload_is_incomplete(result);
+            let service_status = result["verification"]["status"].as_str();
+            let match_type = result["match_type"].as_str();
+            let disagreements = field_validation_disagreements(result);
+            let explicit_ambiguous = service_status
+                .is_some_and(|status| status.eq_ignore_ascii_case("ambiguous"))
+                || (service_status.is_none()
+                    && match_type.is_some_and(|mt| {
+                        mt.eq_ignore_ascii_case("candidate_list")
+                            || mt.eq_ignore_ascii_case("partial_candidate_list")
+                    }));
             match choose(citation, result, &[]) {
                 TextMatch::Named(meta) => {
                     let title = meta["title"].as_str().unwrap_or("?");
@@ -444,13 +484,48 @@ pub fn format_batch_resolve_results(
                         .map(|y| format!(" ({y})"))
                         .unwrap_or_default();
                     let authors = format_author_list(&meta);
-                    format!("{n}. RESOLVED | {title}{year} | {authors} | {journal} | doi:{doi}")
+                    let mut line = format!(
+                        "{n}. RESOLVED | {title}{year} | {authors} | {journal} | doi:{doi}"
+                    );
+                    if incomplete {
+                        line.push_str(&format!(" | {INCOMPLETE_RETRY_HINT}"));
+                    }
+                    line
                 }
-                TextMatch::Closest(record) => format!(
-                    "{n}. NO CONFIDENT MATCH | {citation} | closest record: {}",
-                    describe(&record)
-                ),
-                TextMatch::Missing => format!("{n}. NO CONFIDENT MATCH | {citation}"),
+                TextMatch::Closest(record) => {
+                    let mut line = if explicit_ambiguous {
+                        let conf = result["verification"]["confidence"]
+                            .as_f64()
+                            .map(|c| format!(" (confidence: {c:.3})"))
+                            .unwrap_or_default();
+                        format!(
+                            "{n}. AMBIGUOUS | {citation} | top candidate: {}{conf}",
+                            describe(&record)
+                        )
+                    } else {
+                        format!(
+                            "{n}. NO CONFIDENT MATCH | {citation} | closest record: {}",
+                            describe(&record)
+                        )
+                    };
+                    if !disagreements.is_empty() {
+                        line.push_str(&format!(" | disagrees: {}", disagreements.join(", ")));
+                    }
+                    if incomplete {
+                        line.push_str(&format!(" | {INCOMPLETE_RETRY_HINT}"));
+                    }
+                    line
+                }
+                TextMatch::Missing => {
+                    let mut line = format!("{n}. NO CONFIDENT MATCH | {citation}");
+                    if !disagreements.is_empty() {
+                        line.push_str(&format!(" | disagrees: {}", disagreements.join(", ")));
+                    }
+                    if incomplete {
+                        line.push_str(&format!(" | {INCOMPLETE_RETRY_HINT}"));
+                    }
+                    line
+                }
             }
         })
         .collect()
