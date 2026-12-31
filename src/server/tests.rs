@@ -2873,6 +2873,7 @@ async fn test_verify_references_preserves_client_error_status() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_client_error");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -2883,6 +2884,42 @@ async fn test_verify_references_preserves_client_error_status() {
 
     assert!(result.contains("CLIENT ERROR 10.1038/187493a0"));
     assert!(!result.contains("INVALID 10.1038/187493a0"));
+}
+
+#[tokio::test]
+async fn verify_references_requires_api_key_when_anonymous_without_upstream_requests() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let _env = EnvScope::apply(&[
+        ("OOKCITE_API_KEY", None),
+        ("OOKCITE_API_KEY_COMMAND", None),
+        ("OOKCITE_API_KEY_FILE", None),
+        ("OOKCITE_CREDENTIAL_STORE", None),
+    ]);
+    let s = test_server(&mock.uri());
+    let result = s
+        .verify_references(Parameters(VerifyArgs {
+            dois: vec!["10.1038/187493a0".into(), "10.1038/nature12373".into()],
+            ..Default::default()
+        }))
+        .await;
+
+    assert!(result.starts_with("AUTH REQUIRED:"), "{result}");
+    assert!(
+        result.contains(ookcite_mcp::pricing_contract::OOKCITE_SIGNUP_URL),
+        "{result}"
+    );
+    assert!(result.contains("validate_doi"), "{result}");
 }
 
 #[tokio::test]
@@ -4199,6 +4236,7 @@ async fn verify_references_outlasts_a_restart_window() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_restart");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4227,6 +4265,7 @@ async fn verify_references_reports_a_503_after_three_attempts() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_503");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4802,6 +4841,7 @@ async fn test_verify_references_parallel() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_parallel");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -4831,6 +4871,7 @@ async fn verify_references_compares_a_bibliographic_claim() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_claim");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6054,6 +6095,7 @@ async fn test_verify_references_retries_transient_lookup_failure() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_retry");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6079,6 +6121,7 @@ async fn test_verify_references_preserves_rate_limit_status() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_rate_limit");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -6153,6 +6196,7 @@ async fn test_verify_references_preserves_mixed_statuses() {
         .mount(&mock)
         .await;
 
+    let _key = EnvGuard::set("OOKCITE_API_KEY", "ookc_test_verify_mixed");
     let s = test_server(&mock.uri());
     let result = s
         .verify_references(Parameters(VerifyArgs {
@@ -9441,6 +9485,7 @@ async fn providers_off_reaches_incomplete_without_an_outside_request() {
     let pairs = provider_env(&[
         ("OOKCITE_PROVIDERS", Some("off")),
         ("OOKCITE_API", Some(uri.as_str())),
+        ("OOKCITE_API_KEY", Some("ookc_offline_incomplete")),
         ("OOKCITE_CROSSREF_API", Some("https://api.crossref.org")),
         ("OOKCITE_DATACITE_API", Some("https://api.datacite.org")),
         ("OOKCITE_ZENODO_API", Some("https://zenodo.org/api")),
@@ -9463,7 +9508,10 @@ async fn providers_off_reaches_incomplete_without_an_outside_request() {
     assert_incomplete(&result);
     assert_no_outside_name(&seen);
     let requests = mock.received_requests().await.expect("recorded requests");
-    assert_fixture_only(&requests, &["/api/v1/lookup/doi"]);
+    assert_fixture_only(
+        &requests,
+        &["/api/v1/me", "/api/v1/collections", "/api/v1/lookup/doi"],
+    );
 }
 
 #[tokio::test]
@@ -10868,4 +10916,340 @@ async fn overrides_async_load_and_update_round_trip_off_worker() {
         entry.fields.get("title").and_then(|v| v.as_deref()),
         Some("Unblocked write")
     );
+}
+
+#[tokio::test]
+async fn batch_resolve_preserves_ambiguous_conflict_disagreement_and_order_for_preprint_cases() {
+    let cases = [
+        (
+            "Preprint One Benchmarking Reasoning Under Shift",
+            serde_json::json!({
+                "status": "ok",
+                "query_type": "text",
+                "match_type": "candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.630},
+                "candidates": [{
+                    "score": 0.630,
+                    "metadata": work(
+                        "Preprint One Benchmarking Reasoning Under Shift",
+                        "Chen",
+                        2024,
+                        "10.18653/v1/2024.emnlp-main.840"
+                    )
+                }],
+                "field_validation": [{"field": "year", "outcome": "disagree"}]
+            }),
+            "10.18653/v1/2024.emnlp-main.840",
+            Some("0.630"),
+            true,
+        ),
+        (
+            "Preprint Two Structured Citation Extraction",
+            serde_json::json!({
+                "status": "ok",
+                "query_type": "text",
+                "match_type": "candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.630},
+                "candidates": [{
+                    "score": 0.630,
+                    "metadata": work(
+                        "Preprint Two Structured Citation Extraction",
+                        "Patel",
+                        2021,
+                        "10.1109/jcdl52503.2021.00029"
+                    )
+                }],
+                "field_validation": [{"field": "year", "outcome": "disagree"}]
+            }),
+            "10.1109/jcdl52503.2021.00029",
+            Some("0.630"),
+            true,
+        ),
+        (
+            "Preprint Three Open Literature Synthesis",
+            serde_json::json!({
+                "status": "ok",
+                "query_type": "text",
+                "match_type": "candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.496},
+                "candidates": [{
+                    "score": 0.496,
+                    "metadata": work(
+                        "Unrelated Book Chapter",
+                        "Keller",
+                        2020,
+                        "10.5281/zenodo.4242134"
+                    )
+                }]
+            }),
+            "10.5281/zenodo.4242134",
+            Some("0.496"),
+            false,
+        ),
+        (
+            "Preprint Four Exact Title Matching Intended Work",
+            serde_json::json!({
+                "status": "ok",
+                "query_type": "text",
+                "match_type": "candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.630},
+                "candidates": [{
+                    "score": 0.630,
+                    "metadata": work(
+                        "Preprint Four Exact Title Matching Intended Work",
+                        "Singh",
+                        2023,
+                        "10.48550/arXiv.2310.04678"
+                    )
+                }]
+            }),
+            "10.48550/arxiv.2310.04678",
+            Some("0.630"),
+            false,
+        ),
+    ];
+
+    for reversed in [false, true] {
+        let mut ordered: Vec<_> = cases.iter().collect();
+        if reversed {
+            ordered.reverse();
+        }
+        let citations: Vec<String> = ordered
+            .iter()
+            .map(|(title, _, _, _, _)| (*title).to_string())
+            .chain([
+                "Preprint Four Exact Title Matching Intended Work 10.48550/arxiv.2612.23488"
+                    .to_string(),
+                "Missing Index Citation".to_string(),
+            ])
+            .collect();
+
+        let mut results: Vec<serde_json::Value> = ordered
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(idx, (_, body, _, _, _))| {
+                let mut item = body.clone();
+                item["index"] = serde_json::json!(idx);
+                item
+            })
+            .collect();
+        results.push(serde_json::json!({
+            "index": 4,
+            "status": "ok",
+            "match_type": "exact",
+            "verification": {"status": "verified", "confidence": 1.0},
+            "paper": work(
+                "Preprint Four Exact Title Matching Intended Work",
+                "Singh",
+                2023,
+                "10.48550/arXiv.2310.04678"
+            )
+        }));
+        results.push(serde_json::json!({
+            "index": 99,
+            "status": "ok",
+            "match_type": "exact",
+            "verification": {"status": "verified", "confidence": 1.0},
+            "paper": work("Out Of Range", "Ghost", 2020, "10.5555/out.of.range")
+        }));
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/resolve/batch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let out = test_server(&mock.uri())
+            .batch_resolve(Parameters(BatchResolveArgs {
+                citations: citations.clone(),
+                use_live_queries: false,
+            }))
+            .await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 6, "{out}");
+        for (idx, (title, _, expected_doi, conf, has_year_disagree)) in ordered.iter().enumerate() {
+            let line = lines[idx];
+            assert!(
+                line.starts_with(&format!(
+                    "{}. AMBIGUOUS | {title} | top candidate:",
+                    idx + 1
+                )),
+                "{line}"
+            );
+            assert!(!line.contains("RESOLVED"), "{line}");
+            assert!(line.contains(expected_doi), "{line}");
+            if let Some(conf) = conf {
+                assert!(line.contains(&format!("(confidence: {conf})")), "{line}");
+            }
+            assert_eq!(
+                line.contains("disagrees: year"),
+                *has_year_disagree,
+                "{line}"
+            );
+        }
+        assert!(
+            lines[4].starts_with("5. NO CONFIDENT MATCH | "),
+            "{}",
+            lines[4]
+        );
+        assert!(!lines[4].contains("RESOLVED"), "{}", lines[4]);
+        assert_eq!(lines[5], "6. NO RESULT | Missing Index Citation");
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_and_incomplete_resolve_never_auto_saves_and_surfaces_retry_hint() {
+    let hint = crate::resolve_helpers::INCOMPLETE_RETRY_HINT;
+    let candidate = work(
+        "Partial Match Candidate Title",
+        "Singh",
+        2026,
+        "10.48550/arxiv.2612.23488",
+    );
+    let ambiguous_partial = serde_json::json!({
+        "query_type": "text",
+        "match_type": "partial_candidate_list",
+        "verification": {"status": "ambiguous", "confidence": 0.630},
+        "incomplete": true,
+        "candidates": [{"score": 0.630, "metadata": candidate}],
+    });
+
+    let mock = MockServer::start().await;
+    mount_search(&mock, ambiguous_partial.clone(), serde_json::json!([])).await;
+    for route in [
+        "/api/v1/format",
+        "/api/v1/collections/col-1/entries",
+        "/api/v1/collections/col-1/entries/batch",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v1/resolve/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "index": 0,
+                "status": "ok",
+                "query_type": "text",
+                "match_type": "partial_candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.630},
+                "incomplete": true,
+                "candidates": [{"score": 0.630, "metadata": candidate}]
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/resolve/debug"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "cleaned_query": "Partial Match Candidate Title",
+            "search_query": "Partial Match Candidate Title",
+            "weight_source": "built_in",
+            "final_response": ambiguous_partial,
+            "backends": []
+        })))
+        .mount(&mock)
+        .await;
+
+    let server = test_server(&mock.uri());
+    let added_one = server
+        .add_to_collection(Parameters(AddToCollectionArgs {
+            collection: "Lab".into(),
+            query: "Partial Match Candidate Title".into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(added_one.starts_with("Ambiguous match for "), "{added_one}");
+    assert!(added_one.contains(hint), "{added_one}");
+
+    let batch_added = server
+        .batch_add_to_collection(Parameters(BatchAddArgs {
+            collection: "Lab".into(),
+            queries: vec!["Partial Match Candidate Title".into()],
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(
+        batch_added.starts_with("No citations resolved."),
+        "{batch_added}"
+    );
+    assert!(batch_added.contains(hint), "{batch_added}");
+
+    let formatted = server
+        .batch_format(Parameters(BatchArgs {
+            citations: vec!["Partial Match Candidate Title".into()],
+            style: "apa".into(),
+            locale: "en-US".into(),
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(
+        formatted.starts_with("No citations resolved."),
+        "{formatted}"
+    );
+    assert!(formatted.contains(hint), "{formatted}");
+
+    let batch_resolved = server
+        .batch_resolve(Parameters(BatchResolveArgs {
+            citations: vec!["Partial Match Candidate Title".into()],
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(
+        batch_resolved.starts_with("1. AMBIGUOUS | "),
+        "{batch_resolved}"
+    );
+    assert!(batch_resolved.contains(hint), "{batch_resolved}");
+
+    let debugged = server
+        .debug_resolve(Parameters(DebugResolveArgs {
+            text: "Partial Match Candidate Title".into(),
+        }))
+        .await;
+    assert!(debugged.contains("Incomplete: true"), "{debugged}");
+    assert!(debugged.contains(hint), "{debugged}");
+
+    let reverse_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/reverse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&reverse_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/resolve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query_type": "text",
+            "match_type": "partial_candidate_list",
+            "verification": {"status": "unresolved"},
+            "incomplete": true,
+            "candidates": []
+        })))
+        .expect(1)
+        .mount(&reverse_mock)
+        .await;
+    let empty_incomplete = test_server(&reverse_mock.uri())
+        .reverse_lookup(Parameters(ReverseArgs {
+            text: "Timed Out Query Title".into(),
+            author: None,
+            journal: None,
+            year: None,
+            orcid: None,
+            use_live_queries: false,
+        }))
+        .await;
+    assert!(
+        empty_incomplete.contains("No matches found"),
+        "{empty_incomplete}"
+    );
+    assert!(empty_incomplete.contains(hint), "{empty_incomplete}");
 }

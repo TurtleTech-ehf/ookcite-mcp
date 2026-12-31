@@ -8,19 +8,19 @@
     "source": "github"
   },
   "websiteUrl": "https://ookcite.turtletech.us",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@turtletech/ookcite-mcp",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "OOKCITE_API_KEY",
-          "description": "Optional. Raises the anonymous rate limit and enables the collection tools. Sign up at https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp",
+          "description": "Optional for single-DOI lookup and formatting. Free key raises the anonymous rate limit and unlocks batch verify_references and collection tools. Sign up at https://my.turtletech.us/signup?service=ookcite&source=ookcite_mcp",
           "isRequired": false,
           "isSecret": true
         }

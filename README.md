@@ -206,7 +206,7 @@ Optional env (stdio MCP, all clients):
 
 | Variable | Purpose |
 | -------- | ------- |
-| `OOKCITE_API_KEY` | Higher rate limits + collection tools (optional for basic lookup/format) |
+| `OOKCITE_API_KEY` | Higher rate limits, batch `verify_references`, and collection tools (optional for single-DOI lookup/format) |
 | `OOKCITE_API` | Override API base URL (default `https://ookcite-api.turtletech.us`). `setup` copies it into the client configuration |
 | `OOKCITE_DASHBOARD_API` | Dashboard for `setup --connect` and the remote Ridley tools (default `https://dashboard-api.turtletech.us/api/v1`). Has to be `https`; plain `http` works for this machine only. `setup` copies it too |
 | `OOKCITE_MCP_READ_ONLY` | `1` hard-disables collection mutations (review / CI automation) |
@@ -279,7 +279,7 @@ unset OOKCITE_API_KEY OOKCITE_API_KEY_COMMAND OOKCITE_API_KEY_FILE \
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"local","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_references","arguments":{"dois":["10.1038/187493a0"],"claims":[{"issue":"4736","year":1960}]}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"validate_doi","arguments":{"doi":"10.1038/187493a0","issue":"4736","year":1960}}}' \
   | ./target/debug/ookcite-mcp
 ```
 
@@ -412,7 +412,7 @@ Stop it with `SIGTERM` or Ctrl-C. It then takes no new connection and gives the 
 | Tool                | Purpose                                       |
 | ------------------- | --------------------------------------------- |
 | `format_citation`   | Format a DOI in any of 2900+ CSL styles (no API key for a single citation) |
-| `verify_references` | Batch-check DOIs, and any bibliographic claim passed with them |
+| `verify_references` | Batch-check DOIs and bibliographic claims (requires a free API key) |
 | `audit_bibliography` | Audit a manuscript `.bib` for broken DOIs and publisher retractions |
 | `batch_format`      | Format multiple citations at once             |
 | `search_styles`     | Find CSL style IDs by name                    |

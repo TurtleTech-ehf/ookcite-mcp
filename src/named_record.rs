@@ -130,6 +130,42 @@ pub enum TextMatch {
     Missing,
 }
 
+pub(crate) fn field_validation_disagreements(payload: &Value) -> Vec<String> {
+    payload["field_validation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["outcome"]
+                .as_str()
+                .is_some_and(|outcome| outcome.eq_ignore_ascii_case("disagree"))
+        })
+        .filter_map(|entry| entry["field"].as_str())
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(crate) fn service_refused_verification(payload: &Value) -> bool {
+    if payload.is_null() {
+        return false;
+    }
+    if let Some(status) = payload["verification"]["status"].as_str() {
+        if !status.eq_ignore_ascii_case("verified") {
+            return true;
+        }
+    } else if let Some(match_type) = payload["match_type"].as_str() {
+        if match_type.eq_ignore_ascii_case("candidate_list")
+            || match_type.eq_ignore_ascii_case("partial_candidate_list")
+            || match_type.eq_ignore_ascii_case("unresolved")
+        {
+            return true;
+        }
+    }
+    !field_validation_disagreements(payload).is_empty()
+}
+
 /// Compare the resolver's answer and the rows of the ranking with the
 /// citation. `payload` is the body of `/api/v1/resolve`, or null when that
 /// call failed; `ranking` holds the rows of `/api/v1/reverse`.
@@ -159,6 +195,12 @@ pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
     }
 
     let best = citation.best(&records);
+    if service_refused_verification(payload) {
+        return match best.or_else(|| records.first().copied()) {
+            Some(closest) => TextMatch::Closest(closest.clone()),
+            None => TextMatch::Missing,
+        };
+    }
     if let Some(answer) = answer.as_ref().filter(|_| citation.trusts(payload)) {
         // The service matches a title to the letter and can still answer
         // with another work that has the same one.
@@ -168,10 +210,17 @@ pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
             (other.author == Agreement::Yes && own.author != Agreement::Yes)
                 || (!agrees && other.closeness() > own.closeness())
         });
-        return TextMatch::Named(better.unwrap_or(answer).clone());
+        let selected = better.unwrap_or(answer);
+        if citation.has_conflicting_identifier(selected) {
+            return TextMatch::Closest(selected.clone());
+        }
+        return TextMatch::Named(selected.clone());
     }
     match (best, records.first()) {
-        (Some(best), _) => TextMatch::Named(best.clone()),
+        (Some(best), _) if !citation.has_conflicting_identifier(best) => {
+            TextMatch::Named(best.clone())
+        }
+        (Some(best), _) => TextMatch::Closest(best.clone()),
         (None, Some(closest)) => TextMatch::Closest((*closest).clone()),
         (None, None) => TextMatch::Missing,
     }
@@ -180,9 +229,14 @@ pub fn choose(citation: &str, payload: &Value, ranking: &[Value]) -> TextMatch {
 /// The resolver's own answer, when the service vouches for it or the
 /// citation names it.
 pub fn taken_answer(citation: &str, payload: &Value) -> Option<Value> {
+    if service_refused_verification(payload) {
+        return None;
+    }
     let citation = Citation::read(citation);
-    resolve_payload_metadata(payload)
-        .filter(|answer| citation.trusts(payload) || citation.names(answer))
+    resolve_payload_metadata(payload).filter(|answer| {
+        !citation.has_conflicting_identifier(answer)
+            && (citation.trusts(payload) || citation.names(answer))
+    })
 }
 
 /// What to look at in a record that was taken: the points in which the
@@ -521,6 +575,41 @@ impl Citation {
             let isbn = isbn.replace('-', "").to_lowercase();
             isbn.len() >= 10 && compact.contains(&isbn)
         })
+    }
+
+    fn explicit_doi_or_arxiv(&self) -> bool {
+        let has_doi = self.lower.match_indices("10.").any(|(at, _)| {
+            let before = self.lower[..at].chars().next_back();
+            if before.is_some_and(char::is_alphanumeric) {
+                return false;
+            }
+            let rest = &self.lower[at + 3..];
+            let registrant_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            registrant_len >= 4
+                && rest.as_bytes().get(registrant_len) == Some(&b'/')
+                && rest
+                    .as_bytes()
+                    .get(registrant_len + 1)
+                    .is_some_and(|b| !b.is_ascii_whitespace())
+        });
+        if has_doi {
+            return true;
+        }
+        self.lower.match_indices("arxiv:").any(|(at, _)| {
+            let before = self.lower[..at].chars().next_back();
+            if before.is_some_and(char::is_alphanumeric) {
+                return false;
+            }
+            let rest = self.lower[at + 6..].trim_start();
+            let prefix_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            prefix_len == 4
+                && rest.as_bytes().get(4) == Some(&b'.')
+                && rest[5..].bytes().take_while(u8::is_ascii_digit).count() >= 4
+        })
+    }
+
+    fn has_conflicting_identifier(&self, record: &Value) -> bool {
+        self.explicit_doi_or_arxiv() && self.doi_of(record).is_none()
     }
 
     fn is_only_an_identifier_of(&self, record: &Value) -> bool {
@@ -1202,7 +1291,133 @@ mod tests {
                 &payload,
                 &ranking
             ),
-            TextMatch::Named(live)
+            TextMatch::Closest(live)
+        );
+    }
+
+    #[test]
+    fn ambiguous_service_decision_is_never_promoted_even_when_title_matches() {
+        let cases = [
+            (
+                "Evaluating Reasoning Under Shifting Distributions",
+                record(
+                    "Evaluating Reasoning Under Shifting Distributions in Benchmarks",
+                    &[("Chen", "Lin")],
+                    2024,
+                    "EMNLP",
+                    "10.18653/v1/2024.emnlp-main.840",
+                ),
+            ),
+            (
+                "Citation Graph Extraction for Scholarly Documents",
+                record(
+                    "Citation Graph Extraction for Scholarly Documents",
+                    &[("Patel", "R.")],
+                    2021,
+                    "JCDL",
+                    "10.1109/jcdl52503.2021.00029",
+                ),
+            ),
+            (
+                "Open Benchmarks for Scientific Literature Synthesis",
+                record(
+                    "Open Benchmarks for Scientific Literature Synthesis",
+                    &[("Keller", "M.")],
+                    2020,
+                    "Zenodo",
+                    "10.5281/zenodo.4242134",
+                ),
+            ),
+            (
+                "Exact Title Matching Intended Preprint",
+                record(
+                    "Exact Title Matching Intended Preprint",
+                    &[("Singh", "A.")],
+                    2023,
+                    "arXiv",
+                    "10.48550/arXiv.2310.04678",
+                ),
+            ),
+        ];
+        for (title, candidate) in cases {
+            let payload = json!({
+                "query_type": "text",
+                "match_type": "candidate_list",
+                "verification": {"status": "ambiguous", "confidence": 0.630},
+                "candidates": [{"score": 0.630, "metadata": candidate}],
+            });
+            assert_eq!(
+                choose(title, &payload, &[]),
+                TextMatch::Closest(candidate.clone())
+            );
+            assert_eq!(taken_answer(title, &payload), None);
+        }
+    }
+
+    #[test]
+    fn unrecognized_decision_field_disagreement_and_conflicting_doi_refuse_acceptance() {
+        let candidate = record(
+            "Adaptive Sampling for Molecular Dynamics",
+            &[("Garcia", "M.")],
+            2021,
+            "JCP",
+            "10.1109/bibm52615.2021.9669779",
+        );
+        let unknown_status = json!({
+            "match_type": "candidate_list",
+            "verification": {"status": "needs_review"},
+            "paper": candidate,
+        });
+        assert_eq!(
+            choose(
+                "Adaptive Sampling for Molecular Dynamics",
+                &unknown_status,
+                &[]
+            ),
+            TextMatch::Closest(candidate.clone())
+        );
+        assert_eq!(
+            taken_answer("Adaptive Sampling for Molecular Dynamics", &unknown_status),
+            None
+        );
+
+        let disagreed = json!({
+            "match_type": "exact",
+            "verification": {"status": "verified", "confidence": 0.91},
+            "paper": candidate,
+            "field_validation": [
+                {"field": "author", "outcome": "disagree"},
+                {"field": "year", "outcome": "disagree"}
+            ],
+        });
+        assert_eq!(
+            choose("Adaptive Sampling for Molecular Dynamics", &disagreed, &[]),
+            TextMatch::Closest(candidate.clone())
+        );
+        assert_eq!(
+            taken_answer("Adaptive Sampling for Molecular Dynamics", &disagreed),
+            None
+        );
+
+        let verified = json!({
+            "match_type": "exact",
+            "verification": {"status": "verified", "confidence": 1.0},
+            "paper": candidate,
+        });
+        assert_eq!(
+            choose(
+                "Adaptive Sampling for Molecular Dynamics 10.48550/arxiv.2612.23488",
+                &verified,
+                &[]
+            ),
+            TextMatch::Closest(candidate.clone())
+        );
+        assert_eq!(
+            taken_answer(
+                "Adaptive Sampling for Molecular Dynamics 10.48550/arxiv.2612.23488",
+                &verified
+            ),
+            None
         );
     }
 
