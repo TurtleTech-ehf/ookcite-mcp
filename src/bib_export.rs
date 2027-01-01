@@ -3751,6 +3751,49 @@ mod tests {
     }
 
     #[test]
+    fn caller_set_fields_map_unicode_hyphens_to_ascii() {
+        use crate::overrides::{apply, EntryOverride};
+        let provider = json!({
+            "crossref": {
+                "type": "journal-article",
+                "title": ["Original Title"],
+                "author": [{"given": "Naveen", "family": "Michaud-Agrawal"}],
+                "DOI": "10.5555/hyphens"
+            }
+        });
+        let mut ov = EntryOverride::default();
+        ov.fields.insert(
+            "title".into(),
+            Some("Free\u{2010}energy and non\u{2011}local springs".into()),
+        );
+        ov.fields
+            .insert("pages".into(), Some("10\u{2010}20".into()));
+        ov.fields
+            .insert("note".into(), Some("Pre\u{2011}release note".into()));
+        ov.fields.insert(
+            "keywords".into(),
+            Some("coarse\u{2010}grained, non\u{2011}adiabatic".into()),
+        );
+        let stored = apply(&json!({"doi": "10.5555/hyphens"}), &ov);
+        let bib = render_works(
+            &[assemble(&stored, Some(&provider))],
+            &BibOptions::default(),
+        );
+        assert!(
+            bib.contains("title = {Free-energy and non-local springs}"),
+            "{bib}"
+        );
+        assert!(bib.contains("pages = {10-20}"), "{bib}");
+        assert!(bib.contains("note = {Pre-release note}"), "{bib}");
+        assert!(
+            bib.contains("keywords = {coarse-grained, non-adiabatic}"),
+            "{bib}"
+        );
+        assert!(!bib.contains('\u{2010}'), "{bib}");
+        assert!(!bib.contains('\u{2011}'), "{bib}");
+    }
+
+    #[test]
     fn readcon_fixture_renders_clean_text() {
         let providers: HashMap<String, Value> =
             serde_json::from_str(include_str!("../tests/fixtures/providers.json")).unwrap();

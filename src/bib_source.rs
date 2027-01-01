@@ -839,10 +839,16 @@ pub fn unicode_dashes_to_tex(value: &str) -> String {
         match ch {
             '—' | '―' => out.push_str("---"),
             '–' | '‒' => out.push_str("--"),
+            '\u{2010}' | '\u{2011}' => out.push('-'),
             _ => out.push(ch),
         }
     }
     out
+}
+
+/// Replaces Unicode hyphens (`U+2010`, `U+2011`) with ASCII `-` so TeX fonts do not drop them.
+pub(crate) fn unicode_hyphens_to_ascii(value: &str) -> String {
+    value.replace(['\u{2010}', '\u{2011}'], "-")
 }
 
 /// Field and type differences between two bibliographies.
@@ -852,7 +858,8 @@ pub fn unicode_dashes_to_tex(value: &str) -> String {
 /// A key change alone does not. Values are compared after collapsing
 /// whitespace. A source value is escaped before that comparison, except
 /// `doi`, `url`, `eprint`, and a bare macro, which are compared as written.
-/// A Unicode dash is compared as written.
+/// Unicode em and en dashes are compared as written; `U+2010` and `U+2011`
+/// outside address fields compare as `-`.
 #[cfg(test)]
 pub fn diff_bibliographies(source: &str, exported: &str) -> Result<BibliographyDiff, String> {
     compare_bibliographies(source, exported, true)
@@ -924,9 +931,15 @@ fn compare_bibliographies(
 fn values_equal(name: &str, source: &str, exported: &str, canonical: bool) -> bool {
     let source = collapse_whitespace(source);
     let exported = collapse_whitespace(exported);
-    let verbatim = matches!(name, "doi" | "url" | "eprint") || bare_expr(&source).is_some();
-    if canonical && !verbatim {
-        escape_latex_specials(&source) == exported
+    let address = matches!(name, "doi" | "url" | "eprint");
+    let bare = bare_expr(&source).is_some();
+    if canonical && !address {
+        let normalized = if bare {
+            unicode_hyphens_to_ascii(&source)
+        } else {
+            escape_latex_specials(&unicode_hyphens_to_ascii(&source))
+        };
+        normalized == exported
     } else {
         source == exported
     }
@@ -1001,7 +1014,7 @@ fn match_title(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '{' | '}' => {}
-            '—' | '―' | '–' | '‒' | '-' => {
+            '—' | '―' | '–' | '‒' | '\u{2010}' | '\u{2011}' | '-' => {
                 if !dash {
                     out.push('-');
                     dash = true;
@@ -1194,21 +1207,30 @@ pub(crate) fn text_value(value: &str) -> &str {
 
 /// One `name = {value}` line, or nothing for an empty value.
 pub(crate) fn format_field_line(name: &str, value: &str, separator: &str) -> Option<String> {
+    let folded = name.to_ascii_lowercase();
+    let address = matches!(folded.as_str(), "doi" | "url" | "eprint");
     if let Some(expr) = bare_expr(value).map(str::trim) {
         if expr.is_empty() {
             return None;
         }
         if is_closed_expression(expr) {
             let expr = print_file_commands(expr);
+            let expr = if address {
+                expr
+            } else {
+                unicode_hyphens_to_ascii(&expr)
+            };
             return Some(format!("  {name}{separator}{expr}"));
         }
     }
     let value = text_value(value).trim();
-    let folded = name.to_ascii_lowercase();
-    let value = if matches!(folded.as_str(), "doi" | "url" | "eprint") {
+    let value = if address {
         balance_braces(&encode_file_commands(value), true)
     } else {
-        balance_braces(&escape_latex_specials(&print_file_commands(value)), false)
+        balance_braces(
+            &escape_latex_specials(&print_file_commands(&unicode_hyphens_to_ascii(value))),
+            false,
+        )
     };
     if value.trim().is_empty() {
         return None;
@@ -1635,6 +1657,39 @@ mod tests {
         assert!(out.contains("pages = {1\u{2013}2}"), "{out}");
         assert!(!out.contains("---"), "{out}");
         assert!(!out.contains("--"), "{out}");
+    }
+
+    #[test]
+    fn unicode_dashes_to_tex_maps_unicode_hyphens_to_ascii() {
+        assert_eq!(
+            unicode_dashes_to_tex(
+                "Michaud\u{2010}Agrawal, non\u{2011}breaking, 1\u{2013}2, a\u{2014}b"
+            ),
+            "Michaud-Agrawal, non-breaking, 1--2, a---b"
+        );
+        assert_eq!(
+            prepare_field_value("Free\u{2010}energy & non\u{2011}local"),
+            r"Free-energy \& non-local"
+        );
+    }
+
+    #[test]
+    fn a_kept_source_maps_unicode_hyphens_while_keeping_em_and_en_dashes() {
+        let bib = "@article{michaud2011,\n  author = {Michaud\u{2010}Agrawal, Naveen},\n  title = {Non\u{2011}equilibrium Quartz\u{2014}A Tool for Free\u{2010}Energy},\n  pages = {1\u{2013}9},\n  month = jan # \" pre\u{2010}print\",\n  note = \"pre\u{2010}print\" # \" non\u{2011}final\",\n  year = {2011}\n}\n";
+        let out = round_trip(bib);
+        assert!(out.contains("author = {Michaud-Agrawal, Naveen}"), "{out}");
+        assert!(
+            out.contains("title = {Non-equilibrium Quartz\u{2014}A Tool for Free-Energy}"),
+            "{out}"
+        );
+        assert!(out.contains("pages = {1\u{2013}9}"), "{out}");
+        assert!(out.contains("month = jan # { pre-print}"), "{out}");
+        assert!(out.contains("note = {pre-print non-final}"), "{out}");
+        assert!(!out.contains('\u{2010}'), "{out}");
+        assert!(!out.contains('\u{2011}'), "{out}");
+        let diff = diff_bibliographies(bib, &out).unwrap();
+        assert_eq!(diff.entries_differing, 0, "{diff:?}");
+        assert_eq!(diff.value_changes, 0, "{diff:?}");
     }
 
     #[test]

@@ -3,18 +3,18 @@ name: CI
 on:
   push:
     # A landing branch is tested before it reaches develop.
-    branches: [main, develop, 'land/**']
+    branches: [main, 'land/**']
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
-# On a landing branch one run at a time: the newest push waits, and an older
-# push that is still waiting gives way to it.
+# Cancel superseded pull request runs; keep main runs distinct and serialize
+# landing branches so the newest push waits without dropping main checks.
 concurrency:
-  group: ci-${{ startsWith(github.ref, 'refs/heads/land/') && github.ref || github.run_id }}
-  cancel-in-progress: false
+  group: ci-${{ github.event.pull_request.number || (startsWith(github.ref, 'refs/heads/land/') && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
