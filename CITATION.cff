@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "ookcite-mcp: Model Context Protocol Server for Scholarly Citations"
 message: "If you use ookcite-mcp in academic or agentic workflows, please cite it using this metadata."
 type: software
-version: "0.11.0"
-date-released: "2026-12-31"
+version: "0.11.1"
+date-released: "2027-01-01"
 doi: "10.5281/zenodo.19515825"
 authors:
   - family-names: Goswami

@@ -2,6 +2,25 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.11.1 - 2027-01-01
+#### Bugfixes
+- (**bibtex**) map Unicode hyphens U+2010 and U+2011 to plain hyphens - (5222fce) - Rohit Goswami
+#### Documentation
+- (**citation**) add top-level concept DOI to CITATION.cff and codemeta.json - (1196712) - Rohit Goswami
+#### Tests
+- (**bibtex**) exercise both macro-expression and folded string hyphen mapping - (352ce88) - Rohit Goswami
+#### Continuous Integration
+- (**macos**) drop develop push trigger and add PR-keyed concurrency - (2bfb35a) - Rohit Goswami
+#### Maintenance
+- (**citation**) merge concept DOI metadata into main - (e29681c) - Rohit Goswami
+- (**citation**) sync main into develop - (88e4f52) - Rohit Goswami
+- (**merge**) land fix/tx4t-unicode-hyphens into develop - (c76b5a5) - Rohit Goswami
+- (**merge**) land ci/macos-runner-budget into develop - (d0b1489) - Rohit Goswami
+- (**release**) merge develop into main for v0.11.1 - (c37f7a9) - Rohit Goswami
+- (**release**) merge v0.11.0 back into develop - (cbddfa9) - Rohit Goswami
+
+- - -
+
 ## v0.11.0 - 2026-12-30
 #### Features
 - (**mcp**) prompt anonymous callers to connect a free account and gate batch verify_references - (50f8060) - Rohit Goswami
