@@ -1675,7 +1675,7 @@ mod tests {
 
     #[test]
     fn a_kept_source_maps_unicode_hyphens_while_keeping_em_and_en_dashes() {
-        let bib = "@article{michaud2011,\n  author = {Michaud\u{2010}Agrawal, Naveen},\n  title = {Non\u{2011}equilibrium Quartz\u{2014}A Tool for Free\u{2010}Energy},\n  pages = {1\u{2013}9},\n  note = \"pre\u{2010}print\" # \" non\u{2011}final\",\n  year = {2011}\n}\n";
+        let bib = "@article{michaud2011,\n  author = {Michaud\u{2010}Agrawal, Naveen},\n  title = {Non\u{2011}equilibrium Quartz\u{2014}A Tool for Free\u{2010}Energy},\n  pages = {1\u{2013}9},\n  month = jan # \" pre\u{2010}print\",\n  note = \"pre\u{2010}print\" # \" non\u{2011}final\",\n  year = {2011}\n}\n";
         let out = round_trip(bib);
         assert!(out.contains("author = {Michaud-Agrawal, Naveen}"), "{out}");
         assert!(
@@ -1683,10 +1683,8 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("pages = {1\u{2013}9}"), "{out}");
-        assert!(
-            out.contains("note = \"pre-print\" # \" non-final\""),
-            "{out}"
-        );
+        assert!(out.contains("month = jan # { pre-print}"), "{out}");
+        assert!(out.contains("note = {pre-print non-final}"), "{out}");
         assert!(!out.contains('\u{2010}'), "{out}");
         assert!(!out.contains('\u{2011}'), "{out}");
         let diff = diff_bibliographies(bib, &out).unwrap();
