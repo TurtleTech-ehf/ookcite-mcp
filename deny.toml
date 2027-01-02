@@ -8,6 +8,10 @@ all-features = true
 version = 2
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is a test-only dev-dependency used solely to mint ephemeral RS256 JWK keys in unit tests; never linked into shipped binaries." },
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0 is unmaintained and pulled transitively via age 0.10 -> i18n-embed-fl with no safe upgrade in age 0.10." },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml 0.1 is unmaintained and pulled transitively via age 0.10 -> i18n-embed-fl -> i18n-config with no safe upgrade in age 0.10." },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1 is unmaintained and pulled transitively via hyper 1.8 (axum, reqwest) with no safe upgrade yet." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 is unmaintained and pulled transitively via rmcp 3.17 and schemars 1.2 with no safe upgrade yet." },
 ]
 
 [licenses]
