@@ -65,6 +65,20 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  deny:
+    name: Supply-Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          command: check advisories bans sources
+
   # The npm package downloads and unpacks a release archive when it is installed
   npm-installer:
     runs-on: ubuntu-latest
