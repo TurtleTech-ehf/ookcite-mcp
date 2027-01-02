@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.11.2 - 2027-01-02
+#### Continuous Integration
+- (**deny**) enforce cargo-deny advisory check and document transitive unmaintained ignores - (01c6523) - Rohit Goswami
+#### Maintenance
+- (**merge**) land ci/cargo-deny into develop - (e492ad3) - Rohit Goswami
+- (**release**) merge develop into main for v0.11.2 - (4855db3) - Rohit Goswami
+- (**release**) merge v0.11.1 back into develop - (e2652dc) - Rohit Goswami
+
+- - -
+
 ## v0.11.1 - 2027-01-01
 #### Bugfixes
 - (**bibtex**) map Unicode hyphens U+2010 and U+2011 to plain hyphens - (5222fce) - Rohit Goswami
